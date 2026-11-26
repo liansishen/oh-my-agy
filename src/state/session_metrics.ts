@@ -319,6 +319,8 @@ const TRANSCRIPT_BG_TASK_DESC_RE =
 const TRANSCRIPT_BG_TASK_LOG_RE = /\bTask\s+logs\s+are\s+available\s+at:\s*([^\r\n]+)/i;
 const TRANSCRIPT_BG_TERMINAL_RE =
   /\bTask\s+id\s+["'`]?([A-Za-z0-9._:/-]+)["'`]?\s+(?:(?:was|has|is)\s+)?(finished|completed|exited|killed|cancelled|canceled|failed|stopped|terminated|aborted|errored|timed\s+out)\b/gi;
+const TRANSCRIPT_SUBAGENT_TERMINAL_RE =
+  /\bSubagent\s+["'`]?([A-Za-z0-9._:/-]+)["'`]?\s+(?:(?:was|has|is)\s+)?(finished|completed|failed|killed|cancelled|canceled|stopped|terminated|aborted|errored)\b/gi;
 const TRANSCRIPT_BG_STILL_RUNNING_RE =
   /\b(?:still\s+running|continues?\s+to\s+run|notification\s+timeout)\b/i;
 
@@ -676,6 +678,23 @@ function parseTranscriptLine(line: string): ParsedTranscriptLine | null {
         ...(endedAt !== undefined ? { endedAt } : {}),
       });
     }
+    TRANSCRIPT_SUBAGENT_TERMINAL_RE.lastIndex = 0;
+    while ((termMatch = TRANSCRIPT_SUBAGENT_TERMINAL_RE.exec(raw.content)) !== null) {
+      if (isLineNonTerminalRunningNotice(raw.content, termMatch.index, termMatch[0].length)) {
+        continue;
+      }
+      const taskId = termMatch[1]?.replace(/[.,;)]+$/, '');
+      const verb = termMatch[2];
+      if (!taskId || !verb) continue;
+      if (!backgroundTaskTerminals) {
+        backgroundTaskTerminals = [];
+      }
+      backgroundTaskTerminals.push({
+        taskId,
+        status: mapTranscriptTerminalVerb(verb),
+        ...(endedAt !== undefined ? { endedAt } : {}),
+      });
+    }
     TRANSCRIPT_SYSTEM_MESSAGE_BLOCK_RE.lastIndex = 0;
     let msgMatch: RegExpExecArray | null;
     while ((msgMatch = TRANSCRIPT_SYSTEM_MESSAGE_BLOCK_RE.exec(raw.content)) !== null) {
@@ -692,6 +711,21 @@ function parseTranscriptLine(line: string): ParsedTranscriptLine | null {
           status: mapTranscriptTerminalVerb(schedTerm[1]),
           ...(endedAt !== undefined ? { endedAt } : {}),
         });
+      } else if (!TRANSCRIPT_BG_STILL_RUNNING_RE.test(body)) {
+        const subTerm =
+          /\bsubagent\b[\s\S]*?\b(finished|completed|failed|killed|cancelled|canceled|stopped|terminated|aborted|errored)\b/i.exec(
+            body,
+          );
+        if (subTerm?.[1]) {
+          if (!backgroundTaskTerminals) {
+            backgroundTaskTerminals = [];
+          }
+          backgroundTaskTerminals.push({
+            taskId: senderId,
+            status: mapTranscriptTerminalVerb(subTerm[1]),
+            ...(endedAt !== undefined ? { endedAt } : {}),
+          });
+        }
       }
       if (!backgroundTaskMessageSenders) {
         backgroundTaskMessageSenders = [];

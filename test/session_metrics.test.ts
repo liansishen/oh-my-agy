@@ -1432,4 +1432,39 @@ describe('SessionMetricsTracker background task tracking & resume baseline', () 
       await rm(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test('extracts subagent terminal records from SYSTEM_MESSAGE notices and Message envelopes', async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'oma-subagent-metrics-'));
+    const transcriptFile = path.join(tmpDir, 'transcript.jsonl');
+    try {
+      const tracker = new SessionMetricsTracker({ transcriptPath: transcriptFile });
+      await writeFile(
+        transcriptFile,
+        [
+          JSON.stringify({
+            type: 'SYSTEM_MESSAGE',
+            source: 'SYSTEM',
+            step_index: 1,
+            created_at: '2026-11-26T17:01:00Z',
+            content: '<SYSTEM_MESSAGE>\nSubagent conv-sub-alpha finished with summary.\n</SYSTEM_MESSAGE>',
+          }),
+          JSON.stringify({
+            type: 'SYSTEM_MESSAGE',
+            source: 'SYSTEM',
+            step_index: 2,
+            created_at: '2026-11-26T17:02:00Z',
+            content:
+              '<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-26T17:02:00Z sender=conv-sub-beta priority=MESSAGE_PRIORITY_HIGH content=Subagent completed analysis.\n</SYSTEM_MESSAGE>',
+          }),
+        ].join('\n') + '\n',
+        'utf8',
+      );
+      await tracker.syncFromTranscript();
+      const tasks = tracker.getTranscriptBackgroundTasks();
+      expect(tasks.find(t => t.taskId === 'conv-sub-alpha')?.status).toBe('completed');
+      expect(tasks.find(t => t.taskId === 'conv-sub-beta')?.status).toBe('completed');
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

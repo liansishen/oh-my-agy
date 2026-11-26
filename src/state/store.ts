@@ -286,8 +286,12 @@ export interface AgentItem {
   readonly id: string;
   readonly name: string;
   readonly kind: 'builtin' | 'custom' | 'subagent' | 'swarm';
+  readonly agentType?: string;
   readonly description?: string;
+  readonly outputPreview?: string;
   readonly model?: string;
+  readonly workspace?: string;
+  readonly conversationId?: string;
   readonly status?: string;
   readonly path?: string;
 }

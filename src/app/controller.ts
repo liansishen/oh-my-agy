@@ -2991,7 +2991,13 @@ export class AppController {
     }
 
     if (name === 's' && key.alt && !key.ctrl && !key.meta) {
-      await this.#openSwarmBoard('');
+      const hasInspectableAgents =
+        this.store.transcript.getBackgroundJobsSnapshot().inspectableAgentCount > 0;
+      if (!state.hasSwarm && state.swarmSnapshot === null && hasInspectableAgents) {
+        await this.#openPicker('agents', '', { scope: 'session' });
+      } else {
+        await this.#openSwarmBoard('');
+      }
       return;
     }
 
@@ -3187,7 +3193,13 @@ export class AppController {
       return;
     }
 
-    if (picker.kind === 'swarm' && name === 's' && key.alt && !key.ctrl && !key.meta) {
+    if (
+      (picker.kind === 'swarm' || picker.kind === 'agents') &&
+      name === 's' &&
+      key.alt &&
+      !key.ctrl &&
+      !key.meta
+    ) {
       await this.#closePicker();
       return;
     }
@@ -4980,7 +4992,11 @@ export class AppController {
     this.scheduler.renderNow();
   }
 
-  async #openPicker(kind: ModalPickerKind, initialQuery: string): Promise<void> {
+  async #openPicker(
+    kind: ModalPickerKind,
+    initialQuery: string,
+    options?: { readonly scope?: string }
+  ): Promise<void> {
     if (kind === 'swarm') {
       await this.#openSwarmBoard(initialQuery);
       return;
@@ -5005,6 +5021,8 @@ export class AppController {
       kind === 'plugins' ||
       kind === 'skills' ||
       kind === 'agents';
+    const initialSessionAgents =
+      kind === 'agents' ? this.#collectSessionAgentItems() : undefined;
 
     let initialSelectedId: string | null | undefined;
     let initialModelThinking: string | undefined;
@@ -5055,9 +5073,15 @@ export class AppController {
     this.store.openPicker(kind, {
       initialQuery,
       loading: isAsyncKind,
+      ...(options?.scope !== undefined ? { scope: options.scope } : {}),
+      ...(initialSessionAgents !== undefined ? { agents: initialSessionAgents } : {}),
       ...(initialSelectedId !== undefined ? { selectedId: initialSelectedId } : {}),
       ...(initialModelThinking !== undefined ? { modelPickerThinking: initialModelThinking } : {}),
     });
+
+    if (kind === 'agents') {
+      this.#syncPickerSelectionAfterLoad();
+    }
 
     // Render modal picker first, then release editor focus to null (consistent with openHelp)
     this.scheduler.renderNow();
@@ -5339,6 +5363,58 @@ export class AppController {
     }
   }
 
+  #collectSessionAgentItems(): AgentItem[] {
+    const items: AgentItem[] = [];
+    const seenIds = new Set<string>();
+    const seenToolCallIds = new Set<string>();
+
+    for (const turn of this.store.transcript.turns) {
+      for (const sub of turn.agents) {
+        seenToolCallIds.add(sub.toolCallId);
+        const id = `sub:${sub.id}`;
+        if (seenIds.has(id)) continue;
+        seenIds.add(id);
+        items.push({
+          id,
+          name: sub.name,
+          kind: sub.kind === 'swarm' ? 'swarm' : 'subagent',
+          status: sub.status,
+          ...(sub.agentType ? { agentType: sub.agentType } : {}),
+          ...(sub.model ? { model: sub.model } : {}),
+          ...(sub.workspace ? { workspace: sub.workspace } : {}),
+          ...(sub.conversationId ? { conversationId: sub.conversationId } : {}),
+          ...(sub.task ? { description: sub.task } : {}),
+          ...(sub.outputPreview ? { outputPreview: sub.outputPreview } : {}),
+        });
+      }
+    }
+
+    for (const task of this.store.transcript.getDetachedBackgroundTasks()) {
+      if (task.agentKind !== 'subagent' || seenToolCallIds.has(task.toolCallId)) {
+        continue;
+      }
+      const id = `sub:${task.id}`;
+      if (seenIds.has(id)) continue;
+      seenIds.add(id);
+      const colonIdx = task.label.indexOf(':');
+      const name = colonIdx > 0 ? task.label.slice(0, colonIdx).trim() : task.label;
+      items.push({
+        id,
+        name: name || 'subagent',
+        kind: 'subagent',
+        status: task.status === 'completed' ? 'done' : task.status === 'cancelled' ? 'aborted' : task.status,
+        ...(task.agentType ? { agentType: task.agentType } : {}),
+        ...(task.model ? { model: task.model } : {}),
+        ...(task.workspace ? { workspace: task.workspace } : {}),
+        ...(task.conversationId ? { conversationId: task.conversationId } : {}),
+        ...(task.title ? { description: task.title } : {}),
+        ...(task.outputText ? { outputPreview: task.outputText.slice(0, 240) } : {}),
+      });
+    }
+
+    return items;
+  }
+
   async #loadAgentsPickerItems(loadToken: number): Promise<void> {
     const isStale = (): boolean =>
       this.#shuttingDown ||
@@ -5372,21 +5448,10 @@ export class AppController {
       }
 
       // Include subagents observed in current session transcript
-      for (const turn of this.store.transcript.turns) {
-        for (const sub of turn.agents) {
-          const id = `sub:${sub.id}`;
-          if (seen.has(id)) continue;
-          seen.add(id);
-          const desc = sub.task ?? sub.outputPreview;
-          items.push({
-            id,
-            name: sub.name,
-            kind: sub.kind === 'swarm' ? 'swarm' : 'subagent',
-            status: sub.status,
-            ...(sub.model ? { model: sub.model } : {}),
-            ...(desc ? { description: desc } : {}),
-          });
-        }
+      for (const subItem of this.#collectSessionAgentItems()) {
+        if (seen.has(subItem.id)) continue;
+        seen.add(subItem.id);
+        items.push(subItem);
       }
 
       if (!res.ok && items.length === 0) {
@@ -9237,6 +9302,9 @@ export class AppController {
           },
           onOpenSwarmBoard: () => {
             void this.#openSwarmBoard('');
+          },
+          onOpenAgents: () => {
+            void this.#openPicker('agents', '', { scope: 'session' });
           },
           onOpenJobs: () => {
             this.#openInfoOverlay('jobs');

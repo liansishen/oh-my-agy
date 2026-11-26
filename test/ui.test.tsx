@@ -13694,4 +13694,146 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
 
     await ctx.shutdown();
   });
+
+  test('non-swarm invoke_subagent renders <tool role="omp.tool.task"> + <agent>, keeps detached running state, routes HUD click / Alt+S to /agents session scope, and settles cleanly', async () => {
+    let clock = 1_700_000_000_000;
+    let promptResolver: ((res: { stopReason: string }) => void) | null = null;
+    const ctx = await createTestController({
+      newSessionId: 'sess-subagent-e2e',
+      controllerOptions: {
+        now: () => clock,
+        ecosystemRunner: async args => {
+          if (args.includes('agents') || args.includes('agent')) {
+            return { exitCode: 0, stdout: 'coder (builtin) - Default coding agent\n', stderr: '' };
+          }
+          return { exitCode: 0, stdout: '', stderr: '' };
+        },
+      },
+      onPrompt: (_rec, msg, acp) => {
+        new Promise<{ stopReason: string }>(resolve => {
+          promptResolver = resolve;
+        }).then(res => acp.reply(msg.id, res));
+        return true;
+      },
+    });
+    await ctx.boot();
+    const host = ctx.testHost!;
+    const sid = ctx.controller.store.getState().sessionId!;
+
+    await ctx.controller.submitInput('Research token refresh using a subagent');
+    await waitFor(() => promptResolver !== null);
+
+    // 1. Standard ACP tool_call omitting `name` with PascalCase rawInput (`TypeName`, `Role`, `Prompt`, `Model`, `Workspace`)
+    ctx.acp.sendUpdate(sid, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'tc-sub-e2e',
+      kind: 'other',
+      status: 'in_progress',
+      title: 'invoke_subagent',
+      rawInput: {
+        TypeName: 'research',
+        Role: 'Codebase Researcher',
+        Prompt: 'Inspect auth token refresh flow',
+        Model: 'flash',
+        Workspace: 'share',
+      },
+    });
+
+    await waitFor(() => ctx.replayWire().has('main.t0-tc-sub-e2e'));
+    let nodes = ctx.replayWire();
+    const taskNode = nodes.get('main.t0-tc-sub-e2e');
+    expect(taskNode?.p['role']).toBe('omp.tool.task');
+    expect(taskNode?.p['name']).toBe('task');
+    expect(taskNode?.p['status']).toBe('running');
+    expect(taskNode?.p['target']).toBe('Codebase Researcher (research)');
+
+    const agentNode = nodes.get('main.t0-tc-sub-e2e.tc-sub-e2e:Codebase Researcher');
+    expect(agentNode?.k).toBe('agent');
+    expect(agentNode?.p['name']).toBe('Codebase Researcher');
+    expect(agentNode?.p['agent']).toBe('research');
+    expect(agentNode?.p['model']).toBe('flash');
+    expect(agentNode?.p['status']).toBe('running');
+    expect(agentNode?.p['badges']).toEqual([{ text: 'share', tone: 'muted' }]);
+
+    expect(nodes.get('dock.activity.status.working.label')?.p['spans']).toEqual([
+      { t: 'Running subagent (Codebase Researcher)…', s: 'muted' },
+    ]);
+
+    // 2. Async subagent launch returns `Created At / Completed At` + `conversationId`, then turn hits `end_turn`
+    clock += 1000;
+    ctx.acp.sendUpdate(sid, {
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'tc-sub-e2e',
+      status: 'completed',
+      rawOutput: {
+        output: [
+          'Created At: 2026-11-26T17:00:00+08:00',
+          'Completed At: 2026-11-26T17:00:01+08:00',
+          'Subagent launched asynchronously.',
+          'conversationId: conv-sub-e2e-77',
+        ].join('\n'),
+      },
+    });
+    promptResolver!({ stopReason: 'end_turn' });
+    await waitFor(() => !ctx.controller.store.getState().isStreaming);
+
+    nodes = ctx.replayWire();
+    expect(nodes.get('main.t0-tc-sub-e2e')?.p['status']).toBe('running');
+    expect(nodes.get('main.t0-tc-sub-e2e.tc-sub-e2e:Codebase Researcher')?.p['status']).toBe('running');
+    expect(typeof nodes.get('main.t0-tc-sub-e2e.tc-sub-e2e:Codebase Researcher')?.p['stats']).toBe('object');
+    expect(nodes.get('dock.activity.status.working.label')?.p['spans']).toEqual([
+      { t: 'Subagent running (Codebase Researcher)…', s: 'muted' },
+    ]);
+    expect(nodes.get('dock.hud.running.agents.count')?.p['spans']).toEqual([{ t: '1', s: 'num' }]);
+    expect(String(nodes.get('dock.hud.running.agents')?.p['title'] ?? '')).toContain(
+      'Codebase Researcher: Inspect auth token refresh flow',
+    );
+    expect(nodes.has('dock.hud.running.jobs')).toBe(false);
+
+    // 3. Clicking `dock.hud.running.agents` opens `/agents` on `session` scope (NOT empty SwarmBoardView)
+    host.input.emitTspEvent({
+      ev: 'action',
+      sf: 'oma',
+      id: 'dock.hud.running.agents',
+      act: 'agents.open',
+    });
+    await waitFor(
+      () =>
+        ctx.controller.store.getState().picker?.kind === 'agents' &&
+        !ctx.controller.store.getState().picker?.loading,
+    );
+    expect(ctx.controller.store.getState().swarmBoardOpen).toBe(false);
+    expect(ctx.controller.store.getState().picker?.scope).toBe('session');
+    const pickerJson = JSON.stringify([...ctx.replayWire().entries()].filter(([id]) => id.startsWith('layer.modal')));
+    expect(pickerJson).toContain('Codebase Researcher');
+    expect(pickerJson).toContain('research');
+    expect(pickerJson).toContain('conv-sub-e2e-77');
+    expect(pickerJson).toContain('Inspect auth token refresh flow');
+
+    // Alt+S toggles `/agents` session inspector closed, then opens it again when no swarm exists
+    host.input.emit('\x1bs');
+    await waitFor(() => ctx.controller.store.getState().picker === null);
+    host.input.emit('\x1bs');
+    await waitFor(() => ctx.controller.store.getState().picker?.kind === 'agents');
+    expect(ctx.controller.store.getState().picker?.scope).toBe('session');
+    host.input.emit('\x1b');
+    await waitFor(() => ctx.controller.store.getState().picker === null);
+
+    // 4. Completion notice settles the detached subagent, freezes tookMs, and clears the active HUD count
+    clock += 4500;
+    ctx.acp.sendUpdate(sid, {
+      sessionUpdate: 'notice',
+      level: 'info',
+      message: 'Subagent conv-sub-e2e-77 finished with summary.',
+    });
+    await waitFor(() => !ctx.controller.store.getState().hasActiveBackgroundTasks);
+
+    nodes = ctx.replayWire();
+    expect(nodes.get('main.t0-tc-sub-e2e')?.p['status']).toBe('done');
+    expect(nodes.get('main.t0-tc-sub-e2e.tc-sub-e2e:Codebase Researcher')?.p['status']).toBe('done');
+    expect(nodes.has('dock.hud.running.agents.count')).toBe(false);
+    expect(nodes.get('dock.hud.running.agents.icon')?.p['tone']).toBe('muted');
+
+    await ctx.shutdown();
+  });
 });

@@ -258,10 +258,12 @@ export interface SubagentEntry {
   readonly toolCallId: string;
   readonly kind: 'swarm' | 'subagent';
   name: string;
+  agentType?: string;
   action?: string;
   task?: string;
   model?: string;
   workspace?: string;
+  conversationId?: string;
   status: SubagentTspStatus;
   readonly startedAt: number;
   endedAt?: number;
@@ -419,8 +421,10 @@ export interface BackgroundJobItem {
   /** Defined for subagent/swarm jobs so HUD `jobs` pill excludes them (`agentId === undefined`) per `omp`. */
   readonly agentId?: string;
   readonly agentKind?: 'swarm' | 'subagent';
+  readonly agentType?: string;
   readonly model?: string;
   readonly workspace?: string;
+  readonly conversationId?: string;
 }
 
 export interface BackgroundJobsSnapshot {
@@ -448,6 +452,10 @@ export interface BackgroundJobsSnapshot {
   readonly hasActiveBackgroundTasks: boolean;
   /** Concise single-line summaries for running non-agent jobs (used in HUD `jobs` tooltip). */
   readonly runningJobSummaries: readonly string[];
+  /** Concise single-line summaries for running non-swarm subagents (used in HUD `agents` tooltip). */
+  readonly runningSubagentSummaries: readonly string[];
+  /** Concise display names for running non-swarm subagents (used in composer status bar/placeholder). */
+  readonly runningSubagentNames: readonly string[];
 }
 
 export interface DetachedBackgroundTask {
@@ -461,7 +469,9 @@ export interface DetachedBackgroundTask {
   readonly command?: string;
   readonly title?: string;
   readonly agentKind?: 'subagent';
+  readonly agentType?: string;
   readonly model?: string;
+  readonly workspace?: string;
   isDaemon?: boolean;
   readonly startedAt: number;
   readonly turnIndex: number;
@@ -626,7 +636,11 @@ export function mapToolDisplayMeta(
   }
 
   const k = kind?.toLowerCase();
-  const n = rawName?.toLowerCase();
+  const n = rawName?.trim().toLowerCase();
+  const baseName = n?.replace(/^default_api:/, '');
+  if (baseName === 'invoke_subagent' || baseName === 'subagent') {
+    return { displayName: 'task', targetKind: 'text' };
+  }
 
   // Priority 1: ACP standard `kind` (DESIGN.md 4.5.1)
   if (k === 'execute') return { displayName: 'bash', targetKind: 'command' };
@@ -664,6 +678,29 @@ function asRecord(val: unknown): Record<string, unknown> | null {
   return typeof val === 'object' && val !== null && !Array.isArray(val)
     ? (val as Record<string, unknown>)
     : null;
+}
+
+function parseToolInputRecord(raw: unknown): Record<string, unknown> | null {
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed.startsWith('{')) return null;
+    try {
+      return asRecord(JSON.parse(trimmed));
+    } catch {
+      return null;
+    }
+  }
+  return asRecord(raw);
+}
+
+function getToolInputRecord(
+  tool: Pick<ToolCallFields, 'args' | 'rawInput'>,
+): Record<string, unknown> | null {
+  const argsRec = parseToolInputRecord(tool.args);
+  if (argsRec && Object.keys(argsRec).length > 0) return argsRec;
+  const rawRec = parseToolInputRecord(tool.rawInput);
+  if (rawRec && Object.keys(rawRec).length > 0) return rawRec;
+  return argsRec ?? rawRec;
 }
 
 function firstStringField(obj: Record<string, unknown> | null, keys: readonly string[]): string | undefined {
@@ -860,22 +897,110 @@ function classifyMcpCommandToken(token: string | undefined): BackgroundJobType |
   return lower === 'job_start' ? 'task' : 'bash';
 }
 
-function collapseSingleLine(text: string, maxLen = 96): string {
+export function collapseSingleLine(text: string, maxLen = 96): string {
   const oneLine = text.replace(/\s+/g, ' ').trim();
   if (oneLine.length <= maxLen) return oneLine;
   return `${oneLine.slice(0, maxLen - 1).trimEnd()}…`;
 }
 
-function isSwarmOrSubagentTool(tool: ToolCallItem): boolean {
-  const rawName = (tool.rawName ?? '').toLowerCase();
-  const titleLower = tool.title.toLowerCase();
+const GENERIC_SUBAGENT_TITLE_NAMES = new Set([
+  'invoke_subagent',
+  'run invoke_subagent',
+  'default_api:invoke_subagent',
+  'run default_api:invoke_subagent',
+  'subagent',
+  'run subagent',
+  'task',
+  'tool',
+  'other',
+]);
+
+function isManageSubagentsTool(
+  tool: Pick<ToolCallItem, 'rawName' | 'title' | 'args' | 'rawInput'>,
+): boolean {
+  const rawName = (tool.rawName ?? '').trim().toLowerCase();
+  const baseName = rawName.replace(/^default_api:/, '');
+  const titleLower = tool.title.trim().toLowerCase();
+  if (baseName === 'manage_subagents' || titleLower.includes('manage_subagents')) {
+    return true;
+  }
+  const inputRec = getToolInputRecord(tool);
+  if (!inputRec) return false;
+  const action = firstStringField(inputRec, ['Action', 'action'])?.toLowerCase();
+  const hasConvIds =
+    Array.isArray(inputRec.ConversationIds) || Array.isArray(inputRec.conversationIds);
   return (
-    rawName === 'swarm' ||
-    titleLower.startsWith('swarm') ||
-    rawName === 'invoke_subagent' ||
-    rawName === 'subagent' ||
-    titleLower.includes('invoke_subagent')
+    hasConvIds &&
+    (action === 'list' || action === 'kill' || action === 'kill_all')
   );
+}
+
+function isInvokeSubagentTool(
+  tool: Pick<ToolCallItem, 'rawName' | 'title' | 'args' | 'rawInput'>,
+): boolean {
+  const rawName = (tool.rawName ?? '').trim().toLowerCase();
+  const baseName = rawName.replace(/^default_api:/, '');
+  const titleLower = tool.title.trim().toLowerCase();
+  if (
+    baseName === 'swarm' ||
+    baseName === 'swarm_wait' ||
+    baseName === 'define_subagent' ||
+    baseName === 'manage_subagents' ||
+    baseName === 'send_message' ||
+    titleLower.startsWith('swarm') ||
+    titleLower.includes('define_subagent') ||
+    titleLower.includes('manage_subagents') ||
+    titleLower.includes('send_message')
+  ) {
+    return false;
+  }
+
+  const inputRec = getToolInputRecord(tool);
+  if (
+    inputRec &&
+    (inputRec.SystemPrompt !== undefined ||
+      inputRec.systemPrompt !== undefined ||
+      inputRec.ConversationIds !== undefined ||
+      inputRec.conversationIds !== undefined ||
+      inputRec.Recipient !== undefined ||
+      inputRec.recipient !== undefined)
+  ) {
+    return false;
+  }
+
+  if (
+    baseName === 'invoke_subagent' ||
+    baseName === 'subagent' ||
+    titleLower.includes('invoke_subagent') ||
+    /^(?:(?:run|invoke|launch|spawn|call)\s+)?subagent(?:\b|:)/.test(titleLower)
+  ) {
+    return true;
+  }
+
+  if (!inputRec) return false;
+  const hasTypeName = Boolean(
+    firstStringField(inputRec, ['TypeName', 'typeName', 'type_name', 'subagent_type', 'subagentType']),
+  );
+  const hasRole = Boolean(firstStringField(inputRec, ['Role', 'role']));
+  const hasPromptOrTask = Boolean(
+    firstStringField(inputRec, ['Prompt', 'prompt', 'Task', 'task']),
+  );
+  const hasExcluded =
+    inputRec.CommandLine !== undefined ||
+    inputRec.command !== undefined ||
+    inputRec.CronExpression !== undefined ||
+    inputRec.cronExpression !== undefined ||
+    inputRec.DurationSeconds !== undefined ||
+    inputRec.durationSeconds !== undefined ||
+    inputRec.action !== undefined ||
+    inputRec.Action !== undefined;
+  return !hasExcluded && ((hasTypeName && (hasRole || hasPromptOrTask)) || (hasRole && hasPromptOrTask));
+}
+
+function isSwarmOrSubagentTool(tool: ToolCallItem): boolean {
+  const rawName = (tool.rawName ?? '').trim().toLowerCase();
+  const titleLower = tool.title.trim().toLowerCase();
+  return rawName === 'swarm' || titleLower.startsWith('swarm') || isInvokeSubagentTool(tool);
 }
 
 function classifyNonAgentJobType(tool: ToolCallItem): BackgroundJobType | null {
@@ -1126,13 +1251,15 @@ function extractTaskIdFromTool(tool: ToolCallItem, textOverride?: string): strin
 }
 
 function extractConversationIdFromTool(tool: ToolCallItem): string | undefined {
-  const outRec = asRecord(tool.rawOutput);
+  const outRec = parseToolInputRecord(tool.rawOutput);
   const directOut = firstStringField(outRec, [
     'conversationId',
     'conversation_id',
+    'ConversationId',
     'subagentConversationId',
     'subagent_conversation_id',
     'agentConversationId',
+    'agent_conversation_id',
   ]);
   if (directOut) return directOut;
 
@@ -1145,6 +1272,60 @@ function extractConversationIdFromTool(tool: ToolCallItem): string | undefined {
   return undefined;
 }
 
+function extractInvokeSubagentDetails(tool: ToolCallItem): {
+  readonly name: string;
+  readonly agentType?: string;
+  readonly task?: string;
+  readonly model?: string;
+  readonly workspace?: string;
+  readonly conversationId?: string;
+} {
+  const inputRec = getToolInputRecord(tool);
+  const explicitName = firstStringField(inputRec, ['Name', 'name']);
+  const role = firstStringField(inputRec, ['Role', 'role']);
+  const typeName = firstStringField(inputRec, [
+    'TypeName',
+    'typeName',
+    'type_name',
+    'subagent_type',
+    'subagentType',
+    'agent',
+    'subagent',
+  ]);
+  const strippedTitle = tool.title
+    .trim()
+    .replace(/^(?:(?:run|invoke|launch|spawn|call)\s+)?subagent\s*[:\-–—]?\s*/i, '')
+    .trim();
+  const titleFallback =
+    strippedTitle.length > 0 && !GENERIC_SUBAGENT_TITLE_NAMES.has(strippedTitle.toLowerCase())
+      ? strippedTitle
+      : undefined;
+  const name = explicitName ?? role ?? typeName ?? titleFallback ?? 'subagent';
+  const task = firstStringField(inputRec, [
+    'Prompt',
+    'prompt',
+    'Task',
+    'task',
+    'Description',
+    'description',
+    'Instruction',
+    'instruction',
+    'Goal',
+    'goal',
+  ]);
+  const model = firstStringField(inputRec, ['Model', 'model']);
+  const workspace = firstStringField(inputRec, ['Workspace', 'workspace']);
+  const conversationId = extractConversationIdFromTool(tool);
+  return {
+    name,
+    ...(typeName ? { agentType: typeName } : {}),
+    ...(task ? { task } : {}),
+    ...(model ? { model } : {}),
+    ...(workspace ? { workspace } : {}),
+    ...(conversationId ? { conversationId } : {}),
+  };
+}
+
 function detectDetachedBackgroundTask(
   tool: ToolCallItem,
   turnIndex: number,
@@ -1153,8 +1334,8 @@ function detectDetachedBackgroundTask(
 
   const rawName = (tool.rawName ?? '').toLowerCase();
   const titleLower = tool.title.toLowerCase();
-  const inputRec = asRecord(tool.args) ?? asRecord(tool.rawInput);
-  const outRec = asRecord(tool.rawOutput);
+  const inputRec = getToolInputRecord(tool);
+  const outRec = parseToolInputRecord(tool.rawOutput);
   const outText = tool.outputText || '';
   const headerText = extractBackgroundHeaderText(outText);
   const hasExplicitCompletedHeader =
@@ -1171,8 +1352,6 @@ function detectDetachedBackgroundTask(
     outStatus === 'cancelled' ||
     outStatus === 'stopped';
 
-  if (explicitlyFinishedInObj || hasExplicitCompletedHeader) return null;
-
   const hasAuthoritativeBgHeader = AUTHORITATIVE_BG_RUNNING_RE.test(headerText);
   const hasTerminalHeader = !hasAuthoritativeBgHeader && TERMINAL_BG_OUTPUT_RE.test(headerText);
 
@@ -1184,42 +1363,51 @@ function detectDetachedBackgroundTask(
     outStatus === 'background' ||
     outStatus === 'scheduled';
 
-  // 1. invoke_subagent launched asynchronously
-  const isSubagent =
-    rawName === 'invoke_subagent' ||
-    rawName === 'subagent' ||
-    titleLower.includes('invoke_subagent');
-  if (isSubagent) {
-    const conversationId = extractConversationIdFromTool(tool);
+  // 1. invoke_subagent launched asynchronously (must run before `hasExplicitCompletedHeader`
+  // because `agy` prepends `Created At / Completed At` timestamps to the launch tool result)
+  if (isInvokeSubagentTool(tool)) {
+    if (explicitlyFinishedInObj) return null;
+    const subagentBodyText = headerText.replace(
+      /^(?:\s*(?:Created|Completed)\s+At:[^\r\n]*(?:\r?\n|$))+/i,
+      '',
+    );
+    const subagentTerminal =
+      !explicitlyBgInObj &&
+      !hasAuthoritativeBgHeader &&
+      (HEADER_EXITED_LINE_RE.test(subagentBodyText) || TERMINAL_BG_OUTPUT_RE.test(subagentBodyText));
+    const details = extractInvokeSubagentDetails(tool);
     const hasBgCue =
       explicitlyBgInObj ||
-      Boolean(conversationId) ||
-      /running\s+(?:as\s+a\s+|in\s+the\s+)?background/i.test(headerText) ||
-      /\bsubagent\b.*\b(?:launched|started|running)\b/i.test(headerText);
-    if (!hasBgCue || hasTerminalHeader) {
+      Boolean(details.conversationId) ||
+      /running\s+(?:as\s+a\s+|in\s+the\s+)?background/i.test(subagentBodyText) ||
+      /\bsubagent\b.*\b(?:launched|started|running)\b/i.test(subagentBodyText);
+    if (!hasBgCue || subagentTerminal) {
       return null;
     }
-    const subName =
-      firstStringField(inputRec, ['name', 'agent', 'subagent', 'subagent_type', 'role']) ??
-      'subagent';
-    const taskDesc = firstStringField(inputRec, ['task', 'prompt', 'description', 'instruction', 'goal']);
-    const model = firstStringField(inputRec, ['model']);
-    const label = taskDesc ? `${subName}: ${collapseSingleLine(taskDesc, 72)}` : subName;
+    const label = details.task
+      ? `${details.name}: ${collapseSingleLine(details.task, 72)}`
+      : details.name;
     return {
-      id: `${tool.toolCallId}:${subName}`,
+      id: `${tool.toolCallId}:${details.name}`,
       toolCallId: tool.toolCallId,
-      ...(conversationId ? { conversationId, taskId: conversationId } : {}),
+      ...(details.conversationId
+        ? { conversationId: details.conversationId, taskId: details.conversationId }
+        : {}),
       type: 'task',
       label,
-      ...(taskDesc ? { title: taskDesc } : {}),
+      ...(details.task ? { title: details.task } : {}),
       agentKind: 'subagent',
-      ...(model ? { model } : {}),
+      ...(details.agentType ? { agentType: details.agentType } : {}),
+      ...(details.model ? { model: details.model } : {}),
+      ...(details.workspace ? { workspace: details.workspace } : {}),
       startedAt: tool.startedAt,
       turnIndex,
       status: 'running',
       outputText: outText,
     };
   }
+
+  if (explicitlyFinishedInObj || hasExplicitCompletedHeader) return null;
 
   // 2. schedule (one-shot timer or recurring cron)
   if (
@@ -1419,18 +1607,17 @@ function inferTerminalBgStatusFromText(text: string): 'completed' | 'failed' | '
  * for rendering with `<agent>` components (DESIGN.md 4.5.1).
  */
 export function parseSubagentEntries(tool: ToolCallItem): SubagentEntry[] {
-  const rawName = (tool.rawName ?? '').toLowerCase();
-  const titleLower = tool.title.toLowerCase();
+  const rawName = (tool.rawName ?? '').trim().toLowerCase();
+  const titleLower = tool.title.trim().toLowerCase();
   const isSwarm = rawName === 'swarm' || titleLower.startsWith('swarm');
-  const isSubagent =
-    rawName === 'invoke_subagent' ||
-    rawName === 'subagent' ||
-    titleLower.includes('invoke_subagent');
+  const isSubagent = !isSwarm && isInvokeSubagentTool(tool);
 
   if (!isSwarm && !isSubagent) return [];
 
-  const inputRec = asRecord(tool.args) ?? asRecord(tool.rawInput);
-  const agentStatus = mapToolStatusToAgentStatus(tool.status);
+  const inputRec = getToolInputRecord(tool);
+  const effectiveToolStatus: TspToolStatus = tool.backgroundRunning ? 'running' : tool.status;
+  const agentStatus = mapToolStatusToAgentStatus(effectiveToolStatus);
+  const effectiveEndedAt = !tool.backgroundRunning ? tool.endedAt : undefined;
   const preview =
     tool.outputText.length > 0
       ? tool.outputText.slice(0, 240)
@@ -1461,7 +1648,7 @@ export function parseSubagentEntries(tool: ToolCallItem): SubagentEntry[] {
           ...(workspace ? { workspace } : {}),
           status: agentStatus,
           startedAt: tool.startedAt,
-          ...(tool.endedAt !== undefined ? { endedAt: tool.endedAt } : {}),
+          ...(effectiveEndedAt !== undefined ? { endedAt: effectiveEndedAt } : {}),
           ...(preview ? { outputPreview: preview } : {}),
         };
       });
@@ -1483,7 +1670,7 @@ export function parseSubagentEntries(tool: ToolCallItem): SubagentEntry[] {
           ...(workspace ? { workspace } : {}),
           status: agentStatus,
           startedAt: tool.startedAt,
-          ...(tool.endedAt !== undefined ? { endedAt: tool.endedAt } : {}),
+          ...(effectiveEndedAt !== undefined ? { endedAt: effectiveEndedAt } : {}),
           ...(preview ? { outputPreview: preview } : {}),
         });
       }
@@ -1504,30 +1691,29 @@ export function parseSubagentEntries(tool: ToolCallItem): SubagentEntry[] {
         ...(workspace ? { workspace } : {}),
         status: action === 'kill' && agentStatus === 'done' ? 'aborted' : agentStatus,
         startedAt: tool.startedAt,
-        ...(tool.endedAt !== undefined ? { endedAt: tool.endedAt } : {}),
+        ...(effectiveEndedAt !== undefined ? { endedAt: effectiveEndedAt } : {}),
         ...(preview ? { outputPreview: preview } : {}),
       },
     ];
   }
 
   // `invoke_subagent`
-  const subName =
-    firstStringField(inputRec, ['name', 'agent', 'subagent', 'subagent_type', 'role']) ??
-    'subagent';
-  const task = firstStringField(inputRec, ['task', 'prompt', 'description', 'instruction', 'goal']);
-  const model = firstStringField(inputRec, ['model']);
+  const details = extractInvokeSubagentDetails(tool);
 
   return [
     {
-      id: `${tool.toolCallId}:${subName}`,
+      id: `${tool.toolCallId}:${details.name}`,
       toolCallId: tool.toolCallId,
       kind: 'subagent',
-      name: subName,
-      ...(task ? { task } : {}),
-      ...(model ? { model } : {}),
+      name: details.name,
+      ...(details.agentType ? { agentType: details.agentType } : {}),
+      ...(details.task ? { task: details.task } : {}),
+      ...(details.model ? { model: details.model } : {}),
+      ...(details.workspace ? { workspace: details.workspace } : {}),
+      ...(details.conversationId ? { conversationId: details.conversationId } : {}),
       status: agentStatus,
       startedAt: tool.startedAt,
-      ...(tool.endedAt !== undefined ? { endedAt: tool.endedAt } : {}),
+      ...(effectiveEndedAt !== undefined ? { endedAt: effectiveEndedAt } : {}),
       ...(preview ? { outputPreview: preview } : {}),
     },
   ];
@@ -3724,7 +3910,13 @@ export class TranscriptStore {
         ...(tookMs !== undefined ? { tookMs } : {}),
         turnIndex: task.turnIndex,
         ...(task.agentKind === 'subagent'
-          ? { agentId: task.id, agentKind: 'subagent' as const }
+          ? {
+              agentId: task.id,
+              agentKind: 'subagent' as const,
+              ...(task.agentType ? { agentType: task.agentType } : {}),
+              ...(task.workspace ? { workspace: task.workspace } : {}),
+              ...(task.conversationId ? { conversationId: task.conversationId } : {}),
+            }
           : {}),
         ...(task.model ? { model: task.model } : {}),
       };
@@ -3732,10 +3924,14 @@ export class TranscriptStore {
       else recent.push(item);
     }
 
+    const activeSubagentNameByToolId = new Map<string, string>();
     for (const turn of this._turns) {
       const turnStreaming = turn.status === 'streaming';
       const agentsByToolId = new Map<string, SubagentEntry[]>();
       for (const ag of turn.agents) {
+        if (ag.kind === 'subagent' && ag.name.toLowerCase() !== 'subagent') {
+          activeSubagentNameByToolId.set(ag.toolCallId, ag.name);
+        }
         const list = agentsByToolId.get(ag.toolCallId);
         if (list) list.push(ag);
         else agentsByToolId.set(ag.toolCallId, [ag]);
@@ -3784,8 +3980,10 @@ export class TranscriptStore {
               turnIndex: turn.index,
               agentId: ag.id,
               agentKind: ag.kind,
+              ...(ag.agentType ? { agentType: ag.agentType } : {}),
               ...(ag.model ? { model: ag.model } : {}),
               ...(ag.workspace ? { workspace: ag.workspace } : {}),
+              ...(ag.conversationId ? { conversationId: ag.conversationId } : {}),
             };
             if (isAgentActive) running.push(item);
             else recent.push(item);
@@ -3863,6 +4061,22 @@ export class TranscriptStore {
     const runningJobSummaries = running
       .filter((j) => j.agentId === undefined)
       .map((j) => `${j.isDaemon ? '[daemon] ' : ''}${j.type}: ${collapseSingleLine(j.label, 64)}`);
+    const runningSubagentItems = running.filter((j) => j.agentKind === 'subagent');
+    const runningSubagentSummaries = runningSubagentItems.map((j) =>
+      collapseSingleLine(j.label, 72),
+    );
+    const runningSubagentNames: string[] = [];
+    const seenSubagentNames = new Set<string>();
+    for (const j of runningSubagentItems) {
+      const fromTurn = activeSubagentNameByToolId.get(j.toolCallId);
+      const colonIdx = j.label.indexOf(':');
+      const fallbackName = (colonIdx > 0 ? j.label.slice(0, colonIdx) : j.label).trim();
+      const displayName = fromTurn || (fallbackName.toLowerCase() !== 'subagent' ? fallbackName : '');
+      if (displayName && !seenSubagentNames.has(displayName)) {
+        seenSubagentNames.add(displayName);
+        runningSubagentNames.push(displayName);
+      }
+    }
     const hasBlockingRunning = running.some((j) => !j.isDaemon);
 
     return {
@@ -3879,6 +4093,8 @@ export class TranscriptStore {
       hasActiveBackgroundTasks:
         detachedTaskCount > 0 || hasBlockingRunning || this.hasActiveBackgroundTasks(),
       runningJobSummaries,
+      runningSubagentSummaries,
+      runningSubagentNames,
     };
   }
 
@@ -4170,6 +4386,11 @@ export class TranscriptStore {
         backgroundRunning: tool.backgroundRunning,
       });
 
+      if (isInvokeSubagentTool(tool)) {
+        tool.displayName = 'task';
+        tool.targetKind = 'text';
+      }
+
       if (existingTurn) {
         this.syncSubagentsForTool(existingTurn, tool);
         if (!isReplaying) {
@@ -4269,6 +4490,10 @@ export class TranscriptStore {
     };
 
     turn.toolCalls.push(tool);
+    if (isInvokeSubagentTool(tool)) {
+      tool.displayName = 'task';
+      tool.targetKind = 'text';
+    }
     turn.timeline.push({ kind: 'tool', id: tool.toolCallId });
     this._toolIndex.set(tool.toolCallId, { turnIndex: turn.index, tool });
     this.syncSubagentsForTool(turn, tool);
@@ -4746,6 +4971,55 @@ export class TranscriptStore {
     const NO_RUNNING_BG_TASKS_RE =
       /\b(?:no\s+(?:running|active)\s+tasks?|no\s+background\s+tasks?(?:\s+are)?\s+(?:currently\s+)?running|no\s+tasks?\s+(?:are\s+)?(?:currently\s+)?running|0\s+running|none\s+running)\b/i;
 
+    if (isManageSubagentsTool(tool) && (tool.status === 'done' || tool.status === 'error')) {
+      const outText = tool.outputText || '';
+      if (action === 'kill_all') {
+        const now = this._now();
+        for (const task of this._detachedBgTasks.values()) {
+          if (task.status === 'running' && task.agentKind === 'subagent') {
+            task.status = 'cancelled';
+            task.endedAt = now;
+            if (task.taskId) {
+              this._settledTranscriptTaskIds.add(task.taskId);
+            }
+            this.syncToolBackgroundState(task.toolCallId, false, task.taskId, 'cancelled');
+          }
+        }
+        return;
+      }
+      if (action === 'kill') {
+        const rawIds =
+          inputRec?.ConversationIds ??
+          inputRec?.conversationIds ??
+          (inputRec?.ConversationId ? [inputRec.ConversationId] : []);
+        if (Array.isArray(rawIds)) {
+          for (const rawId of rawIds) {
+            if (typeof rawId === 'string' && rawId.trim().length > 0) {
+              this.completeBackgroundTask(rawId.trim(), 'cancelled');
+            }
+          }
+        }
+        return;
+      }
+      if (action === 'list') {
+        if (/\bno\s+(?:active|running)\s+(?:direct\s+)?subagents?\b/i.test(outText)) {
+          const now = this._now();
+          for (const task of this._detachedBgTasks.values()) {
+            if (task.status === 'running' && task.agentKind === 'subagent') {
+              task.status = 'completed';
+              task.endedAt = now;
+              if (task.taskId) {
+                this._settledTranscriptTaskIds.add(task.taskId);
+              }
+              this.syncToolBackgroundState(task.toolCallId, false, task.taskId, 'completed');
+            }
+          }
+        }
+        return;
+      }
+      return;
+    }
+
     // 1. Handle `manage_task` / `command_status` settling existing detached background tasks
     if (
       (isManageTaskByNameOrTitle || isManageTaskByInputShape) &&
@@ -4973,11 +5247,7 @@ export class TranscriptStore {
     if (rawName === 'swarm' || titleLower.startsWith('swarm')) {
       return false;
     }
-    if (
-      rawName === 'invoke_subagent' ||
-      rawName === 'subagent' ||
-      titleLower.includes('invoke_subagent')
-    ) {
+    if (isInvokeSubagentTool(tool)) {
       return true;
     }
     const kindLower = (tool.kind ?? '').toLowerCase();
@@ -5008,10 +5278,11 @@ export class TranscriptStore {
     const entry = this._toolIndex.get(toolCallId);
     if (!entry) return false;
     const { tool, turnIndex } = entry;
+    const wasBgRunning = Boolean(tool.backgroundRunning);
     const nextTaskId = taskId ?? tool.backgroundTaskId;
     let changed = false;
 
-    if (Boolean(tool.backgroundRunning) !== running) {
+    if (wasBgRunning !== running) {
       tool.backgroundRunning = running;
       changed = true;
     }
@@ -5021,11 +5292,16 @@ export class TranscriptStore {
     }
 
     const turn = this._turns[turnIndex];
-    if (
+    if (running && turn) {
+      if (this.syncSubagentsForTool(turn, tool)) {
+        changed = true;
+      }
+    } else if (
       !running &&
       terminalStatus !== undefined &&
-      (tool.status === 'pending' || tool.status === 'running' || tool.status === 'ask') &&
-      tool.endedAt === undefined
+      (wasBgRunning ||
+        ((tool.status === 'pending' || tool.status === 'running' || tool.status === 'ask') &&
+          tool.endedAt === undefined))
     ) {
       const now = this._now();
       tool.awaitingPermission = false;
@@ -5040,7 +5316,7 @@ export class TranscriptStore {
       }
       tool.endedAt = now;
       if (!tool.replayed) {
-        tool.tookMs = tool.tookMs ?? Math.max(0, now - tool.startedAt);
+        tool.tookMs = Math.max(0, now - tool.startedAt);
       }
       if (turn) {
         this.syncSubagentsForTool(turn, tool);
@@ -5097,31 +5373,43 @@ export class TranscriptStore {
   private registerInFlightToolAsBackgroundTask(turnIndex: number, tool: ToolCallItem): void {
     if (this._detachedBgTasks.has(tool.toolCallId)) return;
     const jobType = classifyNonAgentJobType(tool) ?? 'task';
-    const inputRec = asRecord(tool.args) ?? asRecord(tool.rawInput);
+    const inputRec = getToolInputRecord(tool);
     const command =
       jobType === 'bash'
         ? (tool.target ||
             firstStringField(inputRec, ['CommandLine', 'command', 'cmd', 'script']) ||
             (tool.title.toLowerCase() !== 'bash' ? tool.title : undefined))
         : firstStringField(inputRec, ['CommandLine', 'command', 'cmd', 'CronExpression', 'ScriptPath']);
-    const labelSource =
-      jobType === 'bash' ? (command ?? tool.title ?? 'bash') : (tool.title || tool.rawName || jobType);
-    const rawName = (tool.rawName ?? '').toLowerCase();
-    const isSubagent =
-      rawName === 'invoke_subagent' ||
-      rawName === 'subagent' ||
-      tool.title.toLowerCase().includes('invoke_subagent');
+    const isSubagent = isInvokeSubagentTool(tool);
+    const subDetails = isSubagent ? extractInvokeSubagentDetails(tool) : null;
+    const labelSource = subDetails
+      ? subDetails.task
+        ? `${subDetails.name}: ${collapseSingleLine(subDetails.task, 72)}`
+        : subDetails.name
+      : jobType === 'bash'
+        ? (command ?? tool.title ?? 'bash')
+        : (tool.title || tool.rawName || jobType);
 
     const isDaemon = isToolDaemon(tool);
 
     this._detachedBgTasks.set(tool.toolCallId, {
-      id: tool.toolCallId,
+      id: subDetails ? `${tool.toolCallId}:${subDetails.name}` : tool.toolCallId,
       toolCallId: tool.toolCallId,
+      ...(subDetails?.conversationId
+        ? { conversationId: subDetails.conversationId, taskId: subDetails.conversationId }
+        : {}),
       type: jobType,
       label: collapseSingleLine(labelSource, 88),
       ...(command ? { command } : {}),
-      ...(tool.title && tool.title !== command ? { title: tool.title } : {}),
+      ...(subDetails?.task
+        ? { title: subDetails.task }
+        : tool.title && tool.title !== command
+          ? { title: tool.title }
+          : {}),
       ...(isSubagent ? { agentKind: 'subagent' as const } : {}),
+      ...(subDetails?.agentType ? { agentType: subDetails.agentType } : {}),
+      ...(subDetails?.model ? { model: subDetails.model } : {}),
+      ...(subDetails?.workspace ? { workspace: subDetails.workspace } : {}),
       ...(isDaemon ? { isDaemon: true } : {}),
       startedAt: tool.startedAt,
       turnIndex,
@@ -5178,6 +5466,29 @@ export class TranscriptStore {
       this.completeBackgroundTask(id, status);
     }
 
+    const explicitSubagentRe =
+      /\bsubagent\s+["'`]?([A-Za-z0-9._:/-]+)["'`]?\s+(?:(?:was|has|is)\s+)?(finished|completed|failed|killed|cancelled|canceled|stopped|terminated|aborted|errored)\b/gi;
+    while ((match = explicitSubagentRe.exec(text)) !== null) {
+      if (isLineNonTerminalRunningNotice(text, match.index, match[0].length)) {
+        continue;
+      }
+      const id = match[1];
+      const verb = (match[2] ?? '').toLowerCase().replace(/\s+/g, ' ').trim();
+      if (!id) continue;
+      const status: 'completed' | 'failed' | 'cancelled' =
+        verb === 'failed' || verb === 'errored'
+          ? 'failed'
+          : verb === 'killed' ||
+              verb === 'cancelled' ||
+              verb === 'canceled' ||
+              verb === 'stopped' ||
+              verb === 'terminated' ||
+              verb === 'aborted'
+            ? 'cancelled'
+            : 'completed';
+      this.completeBackgroundTask(id, status);
+    }
+
     const msgBlockRe =
       /\[Message\]\s+[^\r\n]*?\bsender=([^\s\]]+)[^\r\n]*?\bcontent=([\s\S]*?)(?=(?:\r?\n\[Message\]\s|\r?\n<\/SYSTEM_MESSAGE>|$))/gi;
     const schedTerminalRe =
@@ -5205,9 +5516,20 @@ export class TranscriptStore {
         continue;
       }
       for (const task of this._detachedBgTasks.values()) {
-        if (task.status === 'running' && task.taskId === senderId && task.scheduleKind === 'timer') {
+        if (task.status !== 'running') continue;
+        if (task.taskId === senderId && task.scheduleKind === 'timer') {
           this.completeBackgroundTask(senderId, 'completed');
           break;
+        }
+        if (
+          task.agentKind === 'subagent' &&
+          (task.conversationId === senderId || task.taskId === senderId)
+        ) {
+          const subTerminal = inferTerminalBgStatusFromText(body);
+          if (subTerminal) {
+            this.completeBackgroundTask(senderId, subTerminal);
+            break;
+          }
         }
       }
     }
@@ -5233,19 +5555,59 @@ export class TranscriptStore {
     }
   }
 
-  private syncSubagentsForTool(turn: TranscriptTurn, tool: ToolCallItem): void {
+  private syncSubagentsForTool(turn: TranscriptTurn, tool: ToolCallItem): boolean {
     const parsed = parseSubagentEntries(tool);
-    if (parsed.length === 0) return;
+    if (parsed.length === 0) return false;
 
-    // Replace existing entries belonging to this toolCallId in place
-    for (const next of parsed) {
-      const idx = turn.agents.findIndex((a) => a.id === next.id);
-      if (idx >= 0) {
-        const prevCollapsed = turn.agents[idx]?.collapsed;
-        turn.agents[idx] = prevCollapsed !== undefined ? { ...next, collapsed: prevCollapsed } : next;
-      } else {
-        turn.agents.push(next);
+    const prevForTool: SubagentEntry[] = [];
+    let firstIdx = -1;
+    for (let i = 0; i < turn.agents.length; i++) {
+      const existing = turn.agents[i]!;
+      if (existing.toolCallId === tool.toolCallId) {
+        if (firstIdx === -1) firstIdx = i;
+        prevForTool.push(existing);
       }
     }
+
+    const collapsedById = new Map<string, boolean>();
+    for (const prev of prevForTool) {
+      if (prev.collapsed !== undefined) {
+        collapsedById.set(prev.id, prev.collapsed);
+      }
+    }
+    const solePrevCollapsed =
+      prevForTool.length === 1 && parsed.length === 1 ? prevForTool[0]?.collapsed : undefined;
+
+    const nextEntries = parsed.map((next) => {
+      const prevCollapsed = collapsedById.get(next.id) ?? solePrevCollapsed;
+      return prevCollapsed !== undefined ? { ...next, collapsed: prevCollapsed } : next;
+    });
+
+    if (firstIdx === -1) {
+      turn.agents.push(...nextEntries);
+      return true;
+    }
+
+    const prevSig = prevForTool
+      .map(
+        (a) =>
+          `${a.id}|${a.status}|${a.name}|${a.agentType ?? ''}|${a.task ?? ''}|${a.model ?? ''}|${a.workspace ?? ''}|${a.conversationId ?? ''}|${a.endedAt ?? ''}|${a.outputPreview ?? ''}`,
+      )
+      .join('\n');
+    const nextSig = nextEntries
+      .map(
+        (a) =>
+          `${a.id}|${a.status}|${a.name}|${a.agentType ?? ''}|${a.task ?? ''}|${a.model ?? ''}|${a.workspace ?? ''}|${a.conversationId ?? ''}|${a.endedAt ?? ''}|${a.outputPreview ?? ''}`,
+      )
+      .join('\n');
+    if (prevSig === nextSig) return false;
+
+    for (let i = turn.agents.length - 1; i >= 0; i--) {
+      if (turn.agents[i]!.toolCallId === tool.toolCallId) {
+        turn.agents.splice(i, 1);
+      }
+    }
+    turn.agents.splice(Math.min(firstIdx, turn.agents.length), 0, ...nextEntries);
+    return true;
   }
 }

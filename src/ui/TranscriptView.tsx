@@ -6,6 +6,7 @@ import type { AppState } from '../state/store';
 import { WELCOME_LOGO_HEIGHT, WELCOME_LOGO_WIDTH } from './assets';
 import { isChecklistStatusFinished, isTodoTaskFinished, mapTodoPhasesToChecklist } from '../state/todo';
 import {
+  collapseSingleLine,
   estimateTokensFromText,
   formatFullLocalTime,
   formatTurnTime,
@@ -178,7 +179,7 @@ function computeCompletedTurnMemoKey(
   }
   for (const a of turn.agents) {
     parts.push(
-      `ag:${a.id}:${a.status}:${a.collapsed ? 1 : 0}:${hashTextFingerprint(a.name)}:${hashTextFingerprint(a.task ?? '')}:${hashTextFingerprint(a.outputPreview ?? '')}`,
+      `ag:${a.id}:${a.status}:${a.collapsed ? 1 : 0}:${hashTextFingerprint(a.name)}:${a.agentType ?? ''}:${a.model ?? ''}:${a.workspace ?? ''}:${a.conversationId ?? ''}:${a.endedAt ?? ''}:${hashTextFingerprint(a.task ?? '')}:${hashTextFingerprint(a.outputPreview ?? '')}`,
     );
   }
 
@@ -565,14 +566,45 @@ function renderToolBody(
   return children;
 }
 
+const GENERIC_SUBAGENT_TOOL_TITLES = new Set([
+  'invoke_subagent',
+  'run invoke_subagent',
+  'default_api:invoke_subagent',
+  'run default_api:invoke_subagent',
+  'subagent',
+  'run subagent',
+  'task',
+  'tool',
+  'other',
+]);
+
+function resolveTaskToolTarget(
+  tool: ToolCallItem,
+  relatedAgents: readonly SubagentEntry[]
+): string {
+  const rawTitle = tool.title.trim();
+  if (relatedAgents.length === 1 && GENERIC_SUBAGENT_TOOL_TITLES.has(rawTitle.toLowerCase())) {
+    const only = relatedAgents[0]!;
+    if (only.name.toLowerCase() !== 'subagent') {
+      return only.agentType && only.agentType.toLowerCase() !== only.name.toLowerCase()
+        ? `${only.name} (${only.agentType})`
+        : only.name;
+    }
+  }
+  return tool.title;
+}
+
 function renderAgentRow(
   agent: SubagentEntry,
   turnStatus: TranscriptTurn['status'],
+  isToolBgRunning: boolean,
   now: number,
   onToggleAgent: (agentId: string, collapsed: boolean) => void
 ): JSX.Element {
   const isRunning =
-    agent.status === 'running' && agent.endedAt === undefined && turnStatus === 'streaming';
+    agent.status === 'running' &&
+    agent.endedAt === undefined &&
+    (turnStatus === 'streaming' || isToolBgRunning);
   const stats = isRunning
     ? { age: Math.max(0, now - agent.startedAt) }
     : agent.endedAt !== undefined
@@ -580,13 +612,14 @@ function renderAgentRow(
       : undefined;
   const hasDetails = Boolean(agent.outputPreview || agent.task);
   const collapsed = agent.collapsed ?? true;
+  const taskSummary = agent.task ? collapseSingleLine(agent.task, 120) : undefined;
 
   return (
     <agent
       key={agent.id}
       name={agent.name}
-      agent={agent.kind}
-      task={agent.task}
+      agent={agent.agentType ?? agent.kind}
+      task={taskSummary}
       status={agent.status}
       model={agent.model}
       stats={stats}
@@ -655,10 +688,11 @@ function renderToolItem(
         role="omp.tool.task"
         name="task"
         title="Task"
-        target={tool.title}
+        target={resolveTaskToolTarget(tool, relatedAgents)}
         targetKind="text"
         intent={tool.intent}
-        status={tool.status}
+        meta={computeToolMeta(tool)}
+        status={effectiveStatus}
         age={toolAge}
         took={toolTook}
         frame="card"
@@ -667,7 +701,9 @@ function renderToolItem(
         approved={tool.approved}
         onAction={approvalHandlers}
       >
-        {relatedAgents.map(ag => renderAgentRow(ag, turnStatus, now, callbacks.onToggleAgent))}
+        {relatedAgents.map(ag =>
+          renderAgentRow(ag, turnStatus, isBgRunning, now, callbacks.onToggleAgent)
+        )}
       </tool>
     );
   }
