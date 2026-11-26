@@ -114,17 +114,25 @@ export function sanitizeSessionId(sessionId: string): string {
   return safe;
 }
 
-/**
- * Computes the absolute path of `<sessionsDir>/<sessionId>.json`.
- */
-export function getSessionFilePath(sessionId: string, options: DataPathOptions = {}): string {
+function buildSessionFilePath(
+  sessionId: string,
+  ext: '.jsonl' | '.json',
+  options: DataPathOptions = {},
+): string {
   const dir = getSessionsDir(options);
-  const filename = `${sanitizeSessionId(sessionId)}.json`;
+  const filename = `${sanitizeSessionId(sessionId)}${ext}`;
   if (options.sessionsDir) {
     return join(dir, filename);
   }
   const platform = options.platform ?? process.platform;
   return platform === 'win32' ? win32.join(dir, filename) : posix.join(dir, filename);
+}
+
+/**
+ * Computes the absolute path of `<sessionsDir>/<sessionId>.jsonl`.
+ */
+export function getSessionFilePath(sessionId: string, options: DataPathOptions = {}): string {
+  return buildSessionFilePath(sessionId, '.jsonl', options);
 }
 
 function stripOuterQuotes(raw: string): string {
@@ -322,12 +330,12 @@ export function parseSessionAnchorFileSync(filePath: string): SessionAnchorRecor
 }
 
 function looksLikeJsonFilePath(input: string): boolean {
-  return /\.json$/i.test(input) || /[\\/]/.test(input);
+  return /\.jsonl?$/i.test(input) || /[\\/]/.test(input);
 }
 
 /**
  * Resolves a `--resume` / `--restore` / `--fork` argument which may be either
- * an existing anchor JSON file path (possibly quoted with spaces) or a raw session ID.
+ * an existing anchor JSON/JSONL file path (possibly quoted with spaces) or a raw session ID.
  */
 export async function resolveSessionRef(
   input: string,
@@ -400,7 +408,11 @@ export function resolveSessionRefSync(
   let cached: SessionAnchorRecord | null = null;
   try {
     const candidatePath = getSessionFilePath(cleaned, options);
-    cached = parseSessionAnchorFileSync(candidatePath);
+    if (existsSync(candidatePath)) {
+      cached = parseSessionAnchorFileSync(candidatePath);
+    } else {
+      cached = parseSessionAnchorFileSync(buildSessionFilePath(cleaned, '.json', options));
+    }
   } catch {
     cached = null;
   }
@@ -436,7 +448,7 @@ async function atomicWriteUtf8(targetPath: string, content: string): Promise<voi
 }
 
 /**
- * Atomically writes `<sessionsDir>/<sessionId>.json` and returns its absolute path.
+ * Atomically writes `<sessionsDir>/<sessionId>.jsonl` and returns its absolute path.
  */
 export async function saveSessionPreview(
   input: SaveSessionPreviewInput,
@@ -464,41 +476,14 @@ export async function saveSessionPreview(
     ...(todoState !== undefined ? { todoState } : {}),
   };
 
-  const payload = `${JSON.stringify(record, null, 2)}\n`;
+  const payload = `${JSON.stringify(record)}\n`;
   await atomicWriteUtf8(filePath, payload);
+  const legacyPath = buildSessionFilePath(input.sessionId, '.json', options);
+  await unlink(legacyPath).catch(() => {});
   return filePath;
 }
 
-/**
- * Loads a single cached session preview by session ID.
- */
-export async function loadSessionPreview(
-  sessionId: string,
-  options: DataPathOptions = {},
-): Promise<SessionAnchorRecord | null> {
-  let filePath: string;
-  try {
-    filePath = getSessionFilePath(sessionId, options);
-  } catch {
-    return null;
-  }
-  return parseSessionAnchorFile(filePath);
-}
-
-/**
- * Loads a cached session preview while distinguishing missing files (`ENOENT`)
- * from read or JSON parse errors.
- */
-export async function loadSessionPreviewDetailed(
-  sessionId: string,
-  options: DataPathOptions = {},
-): Promise<SessionPreviewLoadResult> {
-  let filePath: string;
-  try {
-    filePath = getSessionFilePath(sessionId, options);
-  } catch {
-    return { status: 'error' };
-  }
+async function readSessionAnchorDetailed(filePath: string): Promise<SessionPreviewLoadResult> {
   try {
     const content = await readFile(filePath, 'utf8');
     const record = parseSessionAnchorJson(JSON.parse(content));
@@ -513,9 +498,44 @@ export async function loadSessionPreviewDetailed(
 }
 
 /**
+ * Loads a single cached session preview by session ID.
+ */
+export async function loadSessionPreview(
+  sessionId: string,
+  options: DataPathOptions = {},
+): Promise<SessionAnchorRecord | null> {
+  const result = await loadSessionPreviewDetailed(sessionId, options);
+  return result.status === 'found' ? result.record : null;
+}
+
+/**
+ * Loads a cached session preview while distinguishing missing files (`ENOENT`)
+ * from read or JSON parse errors. Falls back to legacy `.json` when `.jsonl`
+ * does not exist.
+ */
+export async function loadSessionPreviewDetailed(
+  sessionId: string,
+  options: DataPathOptions = {},
+): Promise<SessionPreviewLoadResult> {
+  let primaryPath: string;
+  let legacyPath: string;
+  try {
+    primaryPath = getSessionFilePath(sessionId, options);
+    legacyPath = buildSessionFilePath(sessionId, '.json', options);
+  } catch {
+    return { status: 'error' };
+  }
+  const primaryResult = await readSessionAnchorDetailed(primaryPath);
+  if (primaryResult.status !== 'missing') {
+    return primaryResult;
+  }
+  return readSessionAnchorDetailed(legacyPath);
+}
+
+/**
  * Loads cached previews into a `Map<sessionId, SessionAnchorRecord>` for left-joining
- * with `session/list`. When `sessionIds` is omitted, scans all `.json` files in
- * the sessions directory.
+ * with `session/list`. When `sessionIds` is omitted, scans all `.jsonl` and legacy
+ * `.json` files in the sessions directory (preferring `.jsonl` on collision).
  */
 export async function loadSessionPreviewMap(
   sessionIds?: readonly string[],
@@ -541,36 +561,39 @@ export async function loadSessionPreviewMap(
     return result;
   }
 
-  const jsonFiles = entries.filter((name) => name.endsWith('.json'));
-  await Promise.all(
-    jsonFiles.map(async (name) => {
-      const record = await parseSessionAnchorFile(join(dir, name));
-      if (record) result.set(record.sessionId, record);
-    }),
-  );
+  const legacyJsonFiles = entries.filter((name) => name.endsWith('.json'));
+  const jsonlFiles = entries.filter((name) => name.endsWith('.jsonl'));
+  const [legacyRecords, jsonlRecords] = await Promise.all([
+    Promise.all(legacyJsonFiles.map((name) => parseSessionAnchorFile(join(dir, name)))),
+    Promise.all(jsonlFiles.map((name) => parseSessionAnchorFile(join(dir, name)))),
+  ]);
+  for (const record of [...legacyRecords, ...jsonlRecords]) {
+    if (record) result.set(record.sessionId, record);
+  }
 
   return result;
 }
 
 /**
- * Deletes a cached session preview file if it exists.
+ * Deletes a cached session preview file (including any legacy `.json` file) if it exists.
  */
 export async function deleteSessionPreview(
   sessionId: string,
   options: DataPathOptions = {},
 ): Promise<boolean> {
-  let filePath: string;
+  let primaryPath: string;
+  let legacyPath: string;
   try {
-    filePath = getSessionFilePath(sessionId, options);
+    primaryPath = getSessionFilePath(sessionId, options);
+    legacyPath = buildSessionFilePath(sessionId, '.json', options);
   } catch {
     return false;
   }
-  try {
-    await unlink(filePath);
-    return true;
-  } catch {
-    return false;
-  }
+  const results = await Promise.all([
+    unlink(primaryPath).then(() => true, () => false),
+    unlink(legacyPath).then(() => true, () => false),
+  ]);
+  return results[0] || results[1];
 }
 
 /**

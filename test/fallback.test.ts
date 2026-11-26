@@ -154,7 +154,7 @@ describe('resolveResumeTarget & stripOuterQuotes', () => {
     expect(stripOuterQuotes('plain-uuid')).toBe('plain-uuid');
   });
 
-  test('parses valid oma anchor JSON file (including paths with spaces and quotes)', () => {
+  test('parses valid oma anchor JSON and JSONL files (including paths with spaces and quotes)', () => {
     const dir = makeTempDir();
     const file = join(dir, 'my session anchor.json');
     writeFileSync(
@@ -177,6 +177,25 @@ describe('resolveResumeTarget & stripOuterQuotes', () => {
     expect(resolved.title).toBe('Oh My Agy 设计');
     expect(resolved.model).toBe('gemini-4-neon');
     expect(resolved.thoughtLevel).toBe('high');
+
+    const jsonlFile = join(dir, 'my session anchor.jsonl');
+    writeFileSync(
+      jsonlFile,
+      `${JSON.stringify({
+        version: 1,
+        sessionId: 'd9834138-aa41-4c57-8242-dbca52334d8f',
+        cwd: '/work/oh-my-agy',
+        title: 'JSONL Anchor',
+        model: 'gemini-4-carbon',
+      })}\n`,
+      'utf8'
+    );
+    const resolvedJsonl = resolveResumeTarget(`"${jsonlFile}"`);
+    expect(resolvedJsonl.source).toBe('anchor_file');
+    expect(resolvedJsonl.sessionId).toBe('d9834138-aa41-4c57-8242-dbca52334d8f');
+    expect(resolvedJsonl.cwd).toBe('/work/oh-my-agy');
+    expect(resolvedJsonl.title).toBe('JSONL Anchor');
+    expect(resolvedJsonl.model).toBe('gemini-4-carbon');
   });
 
   test('parses optional mode field from anchor JSON', () => {
@@ -201,24 +220,26 @@ describe('resolveResumeTarget & stripOuterQuotes', () => {
     expect(resolved.mode).toBe('plan');
   });
 
-  test('returns invalid_anchor for missing or malformed .json anchor files', () => {
+  test('returns invalid_anchor for missing or malformed .json and .jsonl anchor files', () => {
     const dir = makeTempDir();
-    const missing = join(dir, 'missing.json');
-    const resMissing = resolveResumeTarget(missing);
-    expect(resMissing.source).toBe('invalid_anchor');
-    expect(resMissing.sessionId).toBeUndefined();
+    for (const ext of ['.json', '.jsonl']) {
+      const missing = join(dir, `missing${ext}`);
+      const resMissing = resolveResumeTarget(missing);
+      expect(resMissing.source).toBe('invalid_anchor');
+      expect(resMissing.sessionId).toBeUndefined();
 
-    const broken = join(dir, 'broken.json');
-    writeFileSync(broken, '{ invalid json', 'utf8');
-    const resBroken = resolveResumeTarget(broken);
-    expect(resBroken.source).toBe('invalid_anchor');
-    expect(resBroken.sessionId).toBeUndefined();
+      const broken = join(dir, `broken${ext}`);
+      writeFileSync(broken, '{ invalid json', 'utf8');
+      const resBroken = resolveResumeTarget(broken);
+      expect(resBroken.source).toBe('invalid_anchor');
+      expect(resBroken.sessionId).toBeUndefined();
 
-    const noId = join(dir, 'noid.json');
-    writeFileSync(noId, JSON.stringify({ version: 1, cwd: 'D:/a' }), 'utf8');
-    const resNoId = resolveResumeTarget(noId);
-    expect(resNoId.source).toBe('invalid_anchor');
-    expect(resNoId.sessionId).toBeUndefined();
+      const noId = join(dir, `noid${ext}`);
+      writeFileSync(noId, JSON.stringify({ version: 1, cwd: 'D:/a' }), 'utf8');
+      const resNoId = resolveResumeTarget(noId);
+      expect(resNoId.source).toBe('invalid_anchor');
+      expect(resNoId.sessionId).toBeUndefined();
+    }
   });
 
   test('treats non-file raw ID as bare session ID', () => {

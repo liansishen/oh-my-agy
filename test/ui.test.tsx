@@ -13280,7 +13280,9 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
       await ctx.controller.submitInput('/new');
       await waitFor(() => ctx.controller.store.getState().sessionId === 'sess-new-2' && ctx.controller.store.getState().isReady);
       const lastSessionB64 = ctx.host.osc1337.filter(v => v.startsWith('omp_session_file=')).at(-1)?.slice('omp_session_file='.length) ?? '';
-      expect(Buffer.from(lastSessionB64, 'base64').toString('utf8')).toContain('sess-new-2.json');
+      const lastSessionPath = Buffer.from(lastSessionB64, 'base64').toString('utf8');
+      expect(lastSessionPath).toContain('sess-new-2.jsonl');
+      expect(lastSessionPath.endsWith('.jsonl')).toBe(true);
 
       failNextNew = true;
       failPrevLoad = true;

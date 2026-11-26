@@ -310,7 +310,7 @@ export function resolveResumeTarget(raw: string): ResolvedResumeTarget {
     }
   }
 
-  if (cleaned.toLowerCase().endsWith('.json')) {
+  if (/\.jsonl?$/i.test(cleaned)) {
     return {
       source: 'invalid_anchor',
       rawInput: raw,
