@@ -14023,9 +14023,9 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
       DEFAULT_CONFIG
     );
     const defaultThoughtRow = settingsData.rowById.get('defaults.thought');
-    expect(defaultThoughtRow?.control.k).toBe('choice');
-    if (defaultThoughtRow?.control.k === 'choice') {
-      expect(defaultThoughtRow.control.options.map(o => o.value)).toEqual([
+    expect(defaultThoughtRow?.control?.k).toBe('choice');
+    if (defaultThoughtRow?.control?.k === 'choice') {
+      expect(defaultThoughtRow.control.options?.map(o => o.value)).toEqual([
         '',
         'low',
         'medium',
@@ -14034,6 +14034,79 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
         'max',
       ]);
     }
+
+    await ctx.shutdown();
+  });
+
+  test('agy 1.5.20: -32002 cross-app/deleted session error cleans stale anchors, updates error text on startup and /resume, and syncs harness baseline to 1.5.20', async () => {
+    const tmp = makeTempDir();
+    const previewStore = new PreviewStore({ sessionsDir: join(tmp, 'sessions') });
+    await previewStore.save({
+      sessionId: 'sess-desktop-startup',
+      cwd: tmp,
+      title: 'Desktop App Session',
+      preview: [],
+    });
+    await previewStore.save({
+      sessionId: 'sess-desktop-switch',
+      cwd: tmp,
+      title: 'Other App Session',
+      preview: [],
+    });
+
+    const ctx = await createTestController({
+      tmp,
+      previewStore,
+      newSessionId: 'sess-fresh-1520',
+      cliArgs: ['--resume', 'sess-desktop-startup'],
+      sessions: [
+        {
+          sessionId: 'sess-desktop-switch',
+          cwd: tmp,
+          title: 'Other App Session',
+          updatedAt: '2026-11-29T10:00:00Z',
+        },
+      ],
+      onRpc: (msg, h) => {
+        if (msg.method === 'session/load') {
+          const sid = String(msg.params?.['sessionId'] ?? '');
+          if (sid === 'sess-desktop-startup' || sid === 'sess-desktop-switch') {
+            h.replyError(msg.id, -32002, 'Session not found');
+            return true;
+          }
+        }
+      },
+    });
+    await ctx.boot();
+
+    expect(ctx.controller.store.getState().agentInfo?.version).toBe('1.5.20');
+    expect(ctx.controller.store.getState().sessionId).toBe('sess-fresh-1520');
+    await waitFor(() => !existsSync(previewStore.getFilePath('sess-desktop-startup')));
+    const startupToast = ctx.controller.store.getState().activeToast?.text ?? '';
+    expect(startupToast).toContain('not found');
+    expect(startupToast).toContain('another Antigravity app');
+
+    await ctx.controller.submitInput('/resume');
+    await waitFor(
+      () =>
+        ctx.controller.store.getState().picker?.kind === 'resume' &&
+        ctx.controller.store.getState().picker?.loading === false
+    );
+    ctx.controller.store.setPickerSelected('sess-desktop-switch');
+    ctx.testHost!.input.emit('\r');
+
+    await waitFor(
+      () =>
+        !existsSync(previewStore.getFilePath('sess-desktop-switch')) &&
+        ctx.controller.store.getState().sessionId === 'sess-fresh-1520' &&
+        ctx.controller.store.getState().isReady &&
+        (ctx.controller.store.getState().activeToast?.text ?? '').includes('restored previous session')
+    );
+
+    const switchToast = ctx.controller.store.getState().activeToast?.text ?? '';
+    expect(switchToast).toContain('not found');
+    expect(switchToast).toContain('another Antigravity app');
+    expect(switchToast).toContain('restored previous session');
 
     await ctx.shutdown();
   });

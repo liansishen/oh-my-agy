@@ -1530,7 +1530,7 @@ export class AppController {
           }
           this.store.pushToast(
             isNotFound
-              ? `Session ${target.sessionId} not found (may have been deleted); starting a new session.`
+              ? `Session ${target.sessionId} not found (deleted or belongs to another Antigravity app); starting a new session.`
               : `Failed to load session ${target.sessionId}; starting a new session.`,
             'warning'
           );
@@ -5846,10 +5846,10 @@ export class AppController {
       this.store.pushToast(
         recovery === 'restored'
           ? isNotFound
-            ? `Session ${label} not found (may have been deleted); restored previous session.`
+            ? `Session ${label} not found (deleted or belongs to another Antigravity app); restored previous session.`
             : `Failed to load session: ${errMsg}; restored previous session.`
           : isNotFound
-            ? `Session ${label} not found (may have been deleted). Use /new or /resume to continue.`
+            ? `Session ${label} not found (deleted or belongs to another Antigravity app). Use /new or /resume to continue.`
             : `Failed to load session: ${errMsg}. Use /new or /resume to continue.`,
         'error'
       );

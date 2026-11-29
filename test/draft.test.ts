@@ -3483,7 +3483,7 @@ describe('P0/P1 commands, semantic icons, completion popup & state machine', () 
     transcript.finishActiveTurn('end_turn');
 
     // 4. Replay recovers tookMs from rawOutput timestamps even when clean content has no Created At header
-    transcript.beginUserTurn('Replay read', undefined, undefined, { isReplaying: true });
+    transcript.beginUserTurn('Replay read', [], { isReplaying: true });
     transcript.applySessionUpdate(
       {
         sessionUpdate: 'tool_call',

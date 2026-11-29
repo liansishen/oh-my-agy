@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import type { AcpChildProcess, AcpSpawnFn } from '../src/acp/client';
+import { AcpRpcError } from '../src/acp/protocol';
 import { saveSessionPreview } from '../src/preview/store';
 import { getTranscriptPath } from '../src/state/session_metrics';
 import {
@@ -988,6 +989,61 @@ describe('runPlainRepl (--plain)', () => {
       thoughtLevel: 'low',
       modeId: 'default',
     });
+  });
+
+  test('agy 1.5.20: runPlainRepl exits with code 1 and clear cross-app/deleted error when loadSession throws -32002 without creating a new session', async () => {
+    let newSessionCalls = 0;
+    let shutdownCalled = false;
+    const stderrChunks: string[] = [];
+    const adapter: PlainAcpAdapter = {
+      async start() {},
+      async initialize() {
+        return { agentInfo: { name: 'Antigravity ACP Server', version: '1.5.20' } };
+      },
+      async newSession() {
+        newSessionCalls += 1;
+        return { sessionId: 'should-not-be-created' };
+      },
+      async loadSession() {
+        throw new AcpRpcError(-32002, 'Session not found');
+      },
+      async listSessions() {
+        return [];
+      },
+      async prompt() {
+        return { stopReason: 'end_turn' };
+      },
+      async cancel() {},
+      async closeSession() {},
+      async shutdown() {
+        shutdownCalled = true;
+      },
+      onUpdate() {},
+      onPermission() {},
+    };
+
+    const stdin = new PassThrough();
+    stdin.end();
+    const exitCode = await runPlainRepl({
+      cli: parseCliArgs(['--plain', '--conversation', 'desktop-only-123']),
+      cwd: '/work/oma',
+      adapter,
+      stdin,
+      stdout: { write: () => true },
+      stderr: {
+        write: chunk => {
+          stderrChunks.push(String(chunk));
+          return true;
+        },
+      },
+    });
+
+    expect(exitCode).toBe(1);
+    expect(newSessionCalls).toBe(0);
+    expect(shutdownCalled).toBe(true);
+    const errText = stderrChunks.join('');
+    expect(errText).toContain('conversation "desktop-only-123" not found');
+    expect(errText).toContain('another Antigravity app');
   });
 });
 

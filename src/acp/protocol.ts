@@ -90,7 +90,7 @@ export class AcpRpcError extends Error {
     );
   }
 
-  /** 判断是否为会话/资源不存在错误（agy 1.5.15+ 返回 -32002） */
+  /** 判断是否为会话/资源不存在或跨应用会话错误（agy 1.5.15+ / 1.5.20+ 返回 -32002） */
   isSessionNotFound(): boolean {
     if (this.code === JSON_RPC_ERROR.RESOURCE_NOT_FOUND) {
       return true;
