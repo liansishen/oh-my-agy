@@ -4305,7 +4305,10 @@ export class TranscriptStore {
         tool.intent = nextIntent;
       }
 
-      let deltaRawOutText = '';
+      const rawOutText = extractToolOutputText(fields.rawOutput) ?? '';
+      const contentText = extractToolContentText(fields.content);
+      const deltaRawOutText = rawOutText.trim();
+      const deltaContentText = contentText.trim();
       if (fields.rawOutput !== undefined) {
         tool.rawOutput = fields.rawOutput;
         const exitCode = extractToolExitCode(fields.rawOutput);
@@ -4315,36 +4318,45 @@ export class TranscriptStore {
         if (isToolRawOutputTimedOut(fields.rawOutput)) {
           tool.timedOut = true;
         }
-        const rawOutText = extractToolOutputText(fields.rawOutput);
-        if (rawOutText !== undefined && rawOutText.length > 0) {
-          deltaRawOutText = rawOutText.trim();
-          tool.outputText = rawOutText;
-        }
       }
 
-      let deltaContentText = '';
       if (fields.content !== undefined) {
         const diffs = extractDiffItems(fields.content);
         if (diffs.length > 0) {
           tool.diffs = diffs;
         }
-        const contentText = extractToolContentText(fields.content);
-        if (contentText.length > 0) {
-          deltaContentText = contentText.trim();
-          tool.outputText =
-            tool.outputText.length > 0 && !tool.outputText.includes(contentText)
-              ? `${tool.outputText}\n${contentText}`
-              : contentText;
+      }
+
+      if (contentText.length > 0) {
+        if (rawOutText.length > 0) {
+          // Both `content` and `rawOutput` arrived in the same update (e.g. agy 1.5.19+ read_file/MCP):
+          // prefer `content` to match initial tool_call creation and prevent duplicated output.
+          tool.outputText = contentText;
+        } else {
+          const normPrev = tool.outputText.replace(/\r\n/g, '\n').trim();
+          const normContent = contentText.replace(/\r\n/g, '\n').trim();
+          if (tool.outputText.length === 0 || normContent.includes(normPrev)) {
+            tool.outputText = contentText;
+          } else if (!normPrev.includes(normContent)) {
+            tool.outputText = `${tool.outputText}\n${contentText}`;
+          }
         }
+      } else if (rawOutText.length > 0) {
+        tool.outputText = rawOutText;
       }
       const deltaOutputText = mergeDistinctDiagnosticText(deltaContentText, deltaRawOutText);
 
-      if (tool.displayName === 'bash' && tool.outputText.length > 0) {
+      if (tool.displayName === 'bash' && (tool.outputText.length > 0 || rawOutText.length > 0)) {
         const leadingStatus = extractLeadingBashExitStatus(tool.outputText);
-        if (tool.exitCode === undefined && leadingStatus.exitCode !== undefined) {
-          tool.exitCode = leadingStatus.exitCode;
+        const fallbackStatus =
+          leadingStatus.exitCode === undefined && !leadingStatus.timedOut && rawOutText.length > 0
+            ? extractLeadingBashExitStatus(rawOutText)
+            : {};
+        const resolvedExitCode = leadingStatus.exitCode ?? fallbackStatus.exitCode;
+        if (tool.exitCode === undefined && resolvedExitCode !== undefined) {
+          tool.exitCode = resolvedExitCode;
         }
-        if (leadingStatus.timedOut) {
+        if (leadingStatus.timedOut || fallbackStatus.timedOut) {
           tool.timedOut = true;
         }
       }
@@ -4356,7 +4368,9 @@ export class TranscriptStore {
           tool.awaitingPermission = false;
           tool.endedAt = now;
           if (tool.replayed) {
-            const parsedDur = extractToolDurationFromOutput(tool.outputText);
+            const parsedDur =
+              extractToolDurationFromOutput(tool.outputText) ??
+              extractToolDurationFromOutput(rawOutText);
             if (parsedDur !== undefined) {
               tool.tookMs = parsedDur;
             }
@@ -4423,12 +4437,17 @@ export class TranscriptStore {
     const outputText = contentText || rawOutText;
     const initialFailureText =
       acpStatus === 'failed' ? mergeDistinctDiagnosticText(contentText, rawOutText) : '';
-    if (meta.displayName === 'bash' && outputText.length > 0) {
+    if (meta.displayName === 'bash' && (outputText.length > 0 || rawOutText.length > 0)) {
       const leadingStatus = extractLeadingBashExitStatus(outputText);
-      if (exitCode === undefined && leadingStatus.exitCode !== undefined) {
-        exitCode = leadingStatus.exitCode;
+      const fallbackStatus =
+        leadingStatus.exitCode === undefined && !leadingStatus.timedOut && rawOutText.length > 0
+          ? extractLeadingBashExitStatus(rawOutText)
+          : {};
+      const resolvedExitCode = leadingStatus.exitCode ?? fallbackStatus.exitCode;
+      if (exitCode === undefined && resolvedExitCode !== undefined) {
+        exitCode = resolvedExitCode;
       }
-      if (leadingStatus.timedOut) {
+      if (leadingStatus.timedOut || fallbackStatus.timedOut) {
         timedOut = true;
       }
     }
@@ -4450,7 +4469,9 @@ export class TranscriptStore {
     );
 
     const finished = acpStatus === 'completed' || acpStatus === 'failed';
-    const parsedReplayDur = finished ? extractToolDurationFromOutput(outputText) : undefined;
+    const parsedReplayDur = finished
+      ? (extractToolDurationFromOutput(outputText) ?? extractToolDurationFromOutput(rawOutText))
+      : undefined;
     const tool: ToolCallItem = {
       toolCallId: fields.toolCallId,
       acpStatus,

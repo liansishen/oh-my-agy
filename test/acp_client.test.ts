@@ -801,6 +801,15 @@ describe("src/acp/protocol.ts tool_call 状态、exit_code 与辅助函数", () 
       }),
     ).toBe("Blocked by sandbox");
     expect(extractToolOutputText({ message: "Not found" })).toBe("Not found");
+    expect(extractToolOutputText({ text: "MCP direct text" })).toBe("MCP direct text");
+    expect(
+      extractToolOutputText({
+        content: [
+          { type: "text", text: "MCP part 1" },
+          { type: "text", text: "MCP part 2" },
+        ],
+      }),
+    ).toBe("MCP part 1\nMCP part 2");
     expect(extractToolOutputText({ output: "" })).toBe("");
     expect(extractToolOutputText("raw text")).toBe("raw text");
 

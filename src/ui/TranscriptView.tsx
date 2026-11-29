@@ -345,6 +345,115 @@ function resolveToolFileHref(tool: ToolCallItem): string | undefined {
   }
 }
 
+export interface ParsedReadToolOutput {
+  readonly codeText: string;
+  readonly startLine: number;
+  readonly lineCount: number;
+  readonly totalLines?: number;
+  readonly hasLineNumbers: boolean;
+}
+
+/**
+ * Parse `agy` `read_file` tool output by stripping optional `Created At` / `Completed At` /
+ * `Showing lines ...` metadata headers and consecutive `<line>: ` prefixes while preserving
+ * the starting line number and accurate line count.
+ */
+export function parseReadToolOutput(rawOutput: string): ParsedReadToolOutput {
+  if (!rawOutput) {
+    return { codeText: '', startLine: 1, lineCount: 0, hasLineNumbers: false };
+  }
+  const normalized = rawOutput.replace(/\r\n/g, '\n');
+  const lines = normalized.split('\n');
+  if (normalized.endsWith('\n')) {
+    lines.pop();
+  }
+
+  let idx = 0;
+  if (idx < lines.length && /^Created At:\s*/i.test(lines[idx]!)) {
+    idx++;
+  }
+  if (idx < lines.length && /^Completed At:\s*/i.test(lines[idx]!)) {
+    idx++;
+  }
+
+  let headerStartLine: number | undefined;
+  let totalLines: number | undefined;
+  if (idx < lines.length) {
+    const showingMatch = /^Showing lines?\s+(\d+)(?:\s*[-–]\s*(\d+))?(?:\s+of\s+(\d+))?\b/i.exec(
+      lines[idx]!
+    );
+    if (showingMatch) {
+      const parsedStart = Number.parseInt(showingMatch[1]!, 10);
+      if (Number.isFinite(parsedStart) && parsedStart >= 1) {
+        headerStartLine = parsedStart;
+      }
+      if (showingMatch[3]) {
+        const parsedTotal = Number.parseInt(showingMatch[3], 10);
+        if (Number.isFinite(parsedTotal) && parsedTotal >= 1) {
+          totalLines = parsedTotal;
+        }
+      }
+      idx++;
+    }
+  }
+
+  const bodyLines = lines.slice(idx);
+  if (bodyLines.length === 0) {
+    return {
+      codeText: '',
+      startLine: headerStartLine ?? 1,
+      lineCount: 0,
+      ...(totalLines !== undefined ? { totalLines } : {}),
+      hasLineNumbers: false,
+    };
+  }
+
+  let firstNum: number | undefined;
+  let allNumbered = true;
+  const strippedLines: string[] = [];
+  for (let i = 0; i < bodyLines.length; i++) {
+    const match = /^(\d+): ?(.*)$/.exec(bodyLines[i]!);
+    if (!match) {
+      allNumbered = false;
+      break;
+    }
+    const lineNum = Number.parseInt(match[1]!, 10);
+    if (i === 0) {
+      if (!Number.isFinite(lineNum) || lineNum < 1) {
+        allNumbered = false;
+        break;
+      }
+      firstNum = lineNum;
+    } else if (lineNum !== firstNum! + i) {
+      allNumbered = false;
+      break;
+    }
+    strippedLines.push(match[2]!);
+  }
+
+  if (
+    allNumbered &&
+    firstNum !== undefined &&
+    (headerStartLine !== undefined || bodyLines.length >= 2)
+  ) {
+    return {
+      codeText: strippedLines.join('\n'),
+      startLine: firstNum,
+      lineCount: strippedLines.length,
+      ...(totalLines !== undefined ? { totalLines } : {}),
+      hasLineNumbers: true,
+    };
+  }
+
+  return {
+    codeText: bodyLines.join('\n'),
+    startLine: headerStartLine ?? 1,
+    lineCount: bodyLines.length,
+    ...(totalLines !== undefined ? { totalLines } : {}),
+    hasLineNumbers: false,
+  };
+}
+
 function computeToolMeta(tool: ToolCallItem): readonly (readonly SpanData[])[] | undefined {
   const meta: Array<readonly SpanData[]> = [];
   if (tool.diffs.length > 0) {
@@ -361,8 +470,15 @@ function computeToolMeta(tool: ToolCallItem): readonly (readonly SpanData[])[] |
     if (removed > 0) spans.push({ t: `−${removed}`, s: 'del mono' });
     if (spans.length > 0) meta.push(spans);
   } else if (tool.displayName === 'read' && tool.outputText.length > 0) {
-    const lineCount = tool.outputText.split(/\r?\n/).length;
-    meta.push([{ t: `${lineCount} ${lineCount === 1 ? 'line' : 'lines'}`, s: 'muted mono' }]);
+    const parsed = parseReadToolOutput(tool.outputText);
+    if (parsed.lineCount > 0) {
+      meta.push([
+        {
+          t: `${parsed.lineCount} ${parsed.lineCount === 1 ? 'line' : 'lines'}`,
+          s: 'muted mono',
+        },
+      ]);
+    }
   }
   if (tool.backgroundRunning) {
     const shortTaskId = tool.backgroundTaskId?.split('/').pop();
@@ -380,9 +496,11 @@ function renderToolFileRow(tool: ToolCallItem): JSX.Element | null {
   const filePath = tool.target?.trim();
   if (!filePath) return null;
   const { dir, name } = splitPathDirAndName(filePath);
-  const lineCount =
-    tool.outputText.length > 0 ? tool.outputText.split(/\r?\n/).length : undefined;
-  const locLine = tool.locations[0]?.line;
+  const parsed = tool.outputText.length > 0 ? parseReadToolOutput(tool.outputText) : null;
+  const lineCount = parsed && parsed.lineCount > 0 ? parsed.lineCount : undefined;
+  const locLine =
+    tool.locations[0]?.line ??
+    (parsed && parsed.startLine > 1 ? parsed.startLine : undefined);
   const href = resolveToolFileHref(tool);
 
   const pathSpans: SpanData[] = [
@@ -529,16 +647,21 @@ function renderToolBody(
 
   if (tool.outputText.length > 0) {
     if (tool.displayName === 'read') {
+      const parsed = parseReadToolOutput(tool.outputText);
       const fileRow = renderToolFileRow(tool);
       if (fileRow) children.push(fileRow);
-      children.push(
-        <code
-          key="out"
-          text={tool.outputText}
-          path={tool.target}
-          numbers
-        />
-      );
+      if (parsed.codeText.length > 0) {
+        children.push(
+          node('code', {
+            key: 'out',
+            text: parsed.codeText,
+            path: tool.target,
+            numbers: true,
+            ...(parsed.startLine > 1 ? { start: parsed.startLine } : {}),
+            preview: { lines: toolPreviewLines },
+          })
+        );
+      }
     } else {
       children.push(
         <ansi

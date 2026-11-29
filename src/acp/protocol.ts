@@ -1109,6 +1109,21 @@ export function extractToolOutputText(rawOutput: unknown): string | undefined {
   if (typeof rec.message === "string" && rec.message.trim().length > 0) {
     return rec.message;
   }
+  if (typeof rec.text === "string" && rec.text.length > 0) {
+    return rec.text;
+  }
+  if (Array.isArray(rec.content)) {
+    const joined: string[] = [];
+    for (const item of rec.content) {
+      const txt = extractContentText(item as ContentBlock | string);
+      if (txt.length > 0) {
+        joined.push(txt);
+      }
+    }
+    if (joined.length > 0) {
+      return joined.join("\n");
+    }
+  }
   if (typeof rec.output === "string") {
     return rec.output;
   }

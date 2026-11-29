@@ -42,6 +42,7 @@ import {
 } from '../src/ui/assets';
 import { computePickerData } from '../src/ui/PickerView';
 import { SWARM_POSTS_LIST_PREFIX } from '../src/ui/SwarmBoardView';
+import { parseReadToolOutput } from '../src/ui/TranscriptView';
 
 const tempDirs: string[] = [];
 
@@ -13835,6 +13836,115 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     expect(nodes.get('main.t0-tc-sub-e2e.tc-sub-e2e:Codebase Researcher')?.p['status']).toBe('done');
     expect(nodes.has('dock.hud.running.agents.count')).toBe(false);
     expect(nodes.get('dock.hud.running.agents.icon')?.p['tone']).toBe('muted');
+
+    await ctx.shutdown();
+  });
+
+  test('agy 1.5.19: parseReadToolOutput strips metadata headers & line-number prefixes and renders <code> with start line and preview cap', async () => {
+    const parsedHeadered = parseReadToolOutput(
+      [
+        'Created At: 2026-11-29T10:00:00+08:00',
+        'Completed At: 2026-11-29T10:00:01+08:00',
+        'Showing lines 42-44 of 100',
+        '42:   const x = 1;',
+        '43:   const y = 2;',
+        '44: return x + y;',
+      ].join('\n')
+    );
+    expect(parsedHeadered).toEqual({
+      codeText: ['  const x = 1;', '  const y = 2;', 'return x + y;'].join('\n'),
+      startLine: 42,
+      lineCount: 3,
+      totalLines: 100,
+      hasLineNumbers: true,
+    });
+
+    const parsedPlain = parseReadToolOutput('alpha\nbeta\n');
+    expect(parsedPlain).toEqual({
+      codeText: 'alpha\nbeta',
+      startLine: 1,
+      lineCount: 2,
+      hasLineNumbers: false,
+    });
+
+    const parsedGuard = parseReadToolOutput('8080: http');
+    expect(parsedGuard).toEqual({
+      codeText: '8080: http',
+      startLine: 1,
+      lineCount: 1,
+      hasLineNumbers: false,
+    });
+
+    let resolvePrompt: ((res: { stopReason: string }) => void) | null = null;
+    const ctx = await createTestController({
+      newSessionId: 'sess-read-1519',
+      onPrompt: (_rec, msg, acp) => {
+        new Promise<{ stopReason: string }>(resolve => {
+          resolvePrompt = resolve;
+        }).then(res => acp.reply(msg.id, res));
+        return true;
+      },
+    });
+    await ctx.boot();
+    const sid = ctx.controller.store.getState().sessionId!;
+
+    await ctx.controller.submitInput('Inspect read_file output');
+    await waitFor(() => resolvePrompt !== null);
+
+    ctx.acp.sendUpdate(sid, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'tc-read-1519',
+      kind: 'read',
+      name: 'read_file',
+      status: 'in_progress',
+      title: 'src/sample.ts',
+      rawInput: { Path: '/repo/src/sample.ts', StartLine: 42, EndLine: 44 },
+    });
+    ctx.acp.sendUpdate(sid, {
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'tc-read-1519',
+      status: 'completed',
+      rawOutput: {
+        output: [
+          'Created At: 2026-11-29T10:00:00+08:00',
+          'Completed At: 2026-11-29T10:00:01+08:00',
+          'Showing lines 42-44 of 100',
+          '42:   const x = 1;',
+          '43:   const y = 2;',
+          '44: return x + y;',
+        ].join('\n'),
+      },
+      content: [
+        {
+          type: 'content',
+          content: {
+            type: 'text',
+            text: [
+              'Showing lines 42-44 of 100',
+              '42:   const x = 1;',
+              '43:   const y = 2;',
+              '44: return x + y;',
+            ].join('\n'),
+          },
+        },
+      ],
+    });
+    resolvePrompt!({ stopReason: 'end_turn' });
+    await waitFor(() => !ctx.controller.store.getState().isStreaming);
+
+    const nodes = ctx.replayWire();
+    const toolNode = nodes.get('main.t0-tc-read-1519');
+    expect(toolNode?.p['role']).toBe('omp.tool.read');
+    expect(JSON.stringify(toolNode?.p['meta'] ?? '')).toContain('3 lines');
+    expect(nodes.get('main.t0-tc-read-1519.file.lines')?.p['text']).toBe('3 lines');
+    expect(JSON.stringify(nodes.get('main.t0-tc-read-1519.file.path')?.p['spans'] ?? '')).toContain(':42');
+
+    const codeNode = nodes.get('main.t0-tc-read-1519.out');
+    expect(codeNode?.k).toBe('code');
+    expect(codeNode?.p['text']).toBe('  const x = 1;\n  const y = 2;\nreturn x + y;');
+    expect(codeNode?.p['numbers']).toBe(true);
+    expect(codeNode?.p['start']).toBe(42);
+    expect(codeNode?.p['preview']).toEqual({ lines: 8 });
 
     await ctx.shutdown();
   });

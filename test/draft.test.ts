@@ -3389,4 +3389,136 @@ describe('P0/P1 commands, semantic icons, completion popup & state machine', () 
     expect(transcript.getBackgroundJobsSnapshot().runningSubagentCount).toBe(0);
     expect(turnKill.agents.find(a => a.name === 'Verifier B')?.status).toBe('done');
   });
+
+  test('agy 1.5.19: deduplicates tool_call_update content/rawOutput, recovers replay duration from rawOutput, and appends incremental content chunks', () => {
+    const transcript = new TranscriptStore();
+
+    // 1. Live turn: read_file receives both rawOutput (with timestamps) and clean content in the same tool_call_update
+    transcript.beginUserTurn('Read config');
+    transcript.applySessionUpdate({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'tc-read-dedup',
+      kind: 'read',
+      name: 'read_file',
+      status: 'in_progress',
+      title: 'src/app.ts',
+    });
+    transcript.applySessionUpdate({
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'tc-read-dedup',
+      status: 'completed',
+      rawOutput: {
+        output: [
+          'Created At: 2026-11-29T10:00:00.000Z',
+          'Completed At: 2026-11-29T10:00:02.000Z',
+          'Showing lines 1-2 of 10',
+          '1: line one',
+          '2: line two',
+        ].join('\n'),
+      },
+      content: [
+        {
+          type: 'content',
+          content: {
+            type: 'text',
+            text: 'Showing lines 1-2 of 10\n1: line one\n2: line two',
+          },
+        },
+      ],
+    });
+    const readTool = transcript.getToolById('tc-read-dedup')!;
+    expect(readTool.outputText).toBe('Showing lines 1-2 of 10\n1: line one\n2: line two');
+
+    // 2. MCP tool receives structured content in rawOutput + clean content block without duplicating text
+    transcript.applySessionUpdate({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'tc-mcp-dedup',
+      kind: 'other',
+      name: 'mcp_demo_list',
+      status: 'in_progress',
+    });
+    transcript.applySessionUpdate({
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'tc-mcp-dedup',
+      status: 'completed',
+      rawOutput: {
+        content: [{ type: 'text', text: 'item-a\nitem-b' }],
+      },
+      content: [
+        {
+          type: 'content',
+          content: { type: 'text', text: 'item-a\nitem-b' },
+        },
+      ],
+    });
+    expect(transcript.getToolById('tc-mcp-dedup')?.outputText).toBe('item-a\nitem-b');
+
+    // 3. Incremental content-only chunks append when distinct, and avoid repeating overlapping snapshots
+    transcript.applySessionUpdate({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'tc-stream-chunks',
+      kind: 'other',
+      name: 'mcp_stream',
+      status: 'in_progress',
+    });
+    transcript.applySessionUpdate({
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'tc-stream-chunks',
+      status: 'in_progress',
+      content: [{ type: 'content', content: { type: 'text', text: 'chunk 1' } }],
+    });
+    transcript.applySessionUpdate({
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'tc-stream-chunks',
+      status: 'in_progress',
+      content: [{ type: 'content', content: { type: 'text', text: 'chunk 2' } }],
+    });
+    transcript.applySessionUpdate({
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'tc-stream-chunks',
+      status: 'completed',
+      content: [{ type: 'content', content: { type: 'text', text: 'chunk 1\nchunk 2' } }],
+    });
+    expect(transcript.getToolById('tc-stream-chunks')?.outputText).toBe('chunk 1\nchunk 2');
+    transcript.finishActiveTurn('end_turn');
+
+    // 4. Replay recovers tookMs from rawOutput timestamps even when clean content has no Created At header
+    transcript.beginUserTurn('Replay read', undefined, undefined, { isReplaying: true });
+    transcript.applySessionUpdate(
+      {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'tc-replay-read',
+        kind: 'read',
+        name: 'read_file',
+        status: 'in_progress',
+        title: 'src/replayed.ts',
+      },
+      { isReplaying: true }
+    );
+    transcript.applySessionUpdate(
+      {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'tc-replay-read',
+        status: 'completed',
+        rawOutput: {
+          output: [
+            'Created At: 2026-11-29T10:00:00.000Z',
+            'Completed At: 2026-11-29T10:00:03.500Z',
+            'Showing lines 1-1 of 1',
+            '1: export const ok = true;',
+          ].join('\n'),
+        },
+        content: [
+          {
+            type: 'content',
+            content: { type: 'text', text: 'Showing lines 1-1 of 1\n1: export const ok = true;' },
+          },
+        ],
+      },
+      { isReplaying: true }
+    );
+    const replayTool = transcript.getToolById('tc-replay-read')!;
+    expect(replayTool.outputText).toBe('Showing lines 1-1 of 1\n1: export const ok = true;');
+    expect(replayTool.tookMs).toBe(3500);
+  });
 });
