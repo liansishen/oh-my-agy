@@ -90,7 +90,7 @@ export class AcpRpcError extends Error {
     );
   }
 
-  /** 判断是否为会话/资源不存在错误（agy 1.5.15+ 返回 -32002） */
+  /** 判断是否为会话/资源不存在或跨应用会话错误（agy 1.5.15+ / 1.5.20+ 返回 -32002） */
   isSessionNotFound(): boolean {
     if (this.code === JSON_RPC_ERROR.RESOURCE_NOT_FOUND) {
       return true;
@@ -1108,6 +1108,21 @@ export function extractToolOutputText(rawOutput: unknown): string | undefined {
   }
   if (typeof rec.message === "string" && rec.message.trim().length > 0) {
     return rec.message;
+  }
+  if (typeof rec.text === "string" && rec.text.length > 0) {
+    return rec.text;
+  }
+  if (Array.isArray(rec.content)) {
+    const joined: string[] = [];
+    for (const item of rec.content) {
+      const txt = extractContentText(item as ContentBlock | string);
+      if (txt.length > 0) {
+        joined.push(txt);
+      }
+    }
+    if (joined.length > 0) {
+      return joined.join("\n");
+    }
   }
   if (typeof rec.output === "string") {
     return rec.output;

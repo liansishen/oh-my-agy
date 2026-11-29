@@ -91,6 +91,7 @@ export interface ComposerCallbacks {
   readonly onCyclePlannerThinking?: () => void;
   readonly onCycleExecutorThinking?: () => void;
   readonly onOpenSwarmBoard?: () => void;
+  readonly onOpenAgents?: () => void;
   readonly onOpenJobs?: () => void;
   readonly onOpenGit?: () => void;
 }
@@ -141,6 +142,17 @@ export function resolveStreamingWorkingPhase(
       tool.endedAt === undefined &&
       !tool.backgroundRunning
     ) {
+      const matchingAgent = activeTurn.agents.find(a => a.toolCallId === tool.toolCallId);
+      if (
+        matchingAgent &&
+        matchingAgent.kind === 'subagent' &&
+        matchingAgent.name.toLowerCase() !== 'subagent'
+      ) {
+        return {
+          label: `Running subagent (${matchingAgent.name})…`,
+          startedAt: tool.startedAt,
+        };
+      }
       const key = tool.displayName.trim().toLowerCase();
       const label = STREAMING_TOOL_LABELS[key] ?? `Running ${tool.displayName}…`;
       return { label, startedAt: tool.startedAt };
@@ -270,6 +282,20 @@ function formatSwarmWorkingPlaceholder(names: readonly string[], workingCount: n
   return `Swarm running · ${count} ${unit} active (${shown.join(', ')}${extra}) — type to steer/add context, or Alt+S for board`;
 }
 
+function formatSubagentWorkingPlaceholder(names: readonly string[], runningCount: number): string {
+  const count = Math.max(runningCount, names.length);
+  if (count <= 0) {
+    return 'Subagent running… — type to add context, or /agents to inspect';
+  }
+  const unit = count === 1 ? 'active' : 'active';
+  if (names.length === 0) {
+    return `Subagent running · ${count} ${unit} — type to add context, or /agents to inspect`;
+  }
+  const shown = names.slice(0, 3);
+  const extra = names.length > 3 ? ` +${names.length - 3}` : '';
+  return `Subagent running · ${count} ${unit} (${shown.join(', ')}${extra}) — type to add context, or /agents to inspect`;
+}
+
 /**
  * Compute inline UTF-16 syntax highlights for leading `/command` tokens and `@file` mentions.
  */
@@ -370,6 +396,10 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
   const swarmWorkingNames = state.swarmWorkingNames ?? [];
   const swarmWorkingCount =
     state.swarmSnapshot?.counts.workingMembers ?? swarmWorkingNames.length;
+  const runningSubagentCount = jobs?.runningSubagentCount ?? 0;
+  const runningSubagentNames = jobs?.runningSubagentNames ?? [];
+  const runningSubagentSummaries = jobs?.runningSubagentSummaries ?? [];
+  const runningJobs = jobs?.runningJobCount ?? 0;
   const hasActiveBgTasks = Boolean(
     state.hasActiveBackgroundTasks || jobs?.hasActiveBackgroundTasks
   );
@@ -394,16 +424,28 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
         ? 'Permission pending: press y (allow) · a (always) · n (deny), or type to reply'
         : isSwarmWorking && draft.text.length === 0
           ? [{ t: formatSwarmWorkingPlaceholder(swarmWorkingNames, swarmWorkingCount), s: 'muted' }]
-          : !state.isStreaming && hasActiveBgTasks && draft.text.length === 0
+          : !state.isStreaming &&
+              !isSwarmWorking &&
+              hasActiveBgTasks &&
+              runningSubagentCount > 0 &&
+              runningJobs === 0 &&
+              draft.text.length === 0
             ? [
                 {
-                  t: 'Background task running… — type to add context, or /jobs to inspect',
+                  t: formatSubagentWorkingPlaceholder(runningSubagentNames, runningSubagentCount),
                   s: 'muted',
                 },
               ]
-            : state.sessionTitle && state.sessionTitle.trim().length > 0
-              ? [{ t: `“${state.sessionTitle.trim()}”`, s: 'em' }]
-              : 'What are we cooking?';
+            : !state.isStreaming && hasActiveBgTasks && draft.text.length === 0
+              ? [
+                  {
+                    t: 'Background task running… — type to add context, or /jobs to inspect',
+                    s: 'muted',
+                  },
+                ]
+              : state.sessionTitle && state.sessionTitle.trim().length > 0
+                ? [{ t: `“${state.sessionTitle.trim()}”`, s: 'em' }]
+                : 'What are we cooking?';
 
   const usageText = formatContextUsage(state.usage);
   const costText = state.usage?.cost ? formatSessionCost(state.usage.cost) : null;
@@ -415,7 +457,13 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
         ? swarmWorkingCount > 0
           ? `Swarm running (${swarmWorkingCount} active)…`
           : 'Swarm running…'
-        : 'Background task running…';
+        : runningSubagentCount > 0 && runningJobs === 0
+          ? runningSubagentCount === 1 && runningSubagentNames[0]
+            ? `Subagent running (${runningSubagentNames[0]})…`
+            : runningSubagentCount > 1
+              ? `Subagents running (${runningSubagentCount} active)…`
+              : 'Subagent running…'
+          : 'Background task running…';
   const hasPlan = Boolean(
     !todoHudDismissed &&
       plan &&
@@ -429,13 +477,12 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
       isSwarmWorking ? Math.max(1, swarmWorkingCount) : 0,
       swarmActiveCount,
       jobs?.runningSwarmAgentCount ?? 0
-    ) + (jobs?.runningSubagentCount ?? 0);
+    ) + runningSubagentCount;
   const inspectableAgents = Math.max(
     state.swarmSnapshot?.counts.totalMembers ?? 0,
     swarmActiveCount,
     jobs?.inspectableAgentCount ?? 0
   );
-  const runningJobs = jobs?.runningJobCount ?? 0;
   const runningDaemons = jobs?.runningDaemonCount ?? 0;
   const blockingRunningJobs = Math.max(0, runningJobs - runningDaemons);
 
@@ -459,10 +506,15 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
     runningAgents > 0
       ? `${runningAgents} ${runningAgents === 1 ? 'agent' : 'agents'} running`
       : `No agents running, ${inspectableAgents} in this session`;
-  const agentsTitle =
+  const subagentSummaryLines = runningSubagentSummaries.slice(0, 5);
+  const agentsTitleBase =
     runningAgents > 0
-      ? `${agentsAria}  Alt+S`
-      : `No agents running · ${inspectableAgents} in this session  Alt+S`;
+      ? `${agentsAria}  /agents  Alt+S`
+      : `No agents running · ${inspectableAgents} in this session  /agents  Alt+S`;
+  const agentsTitle =
+    subagentSummaryLines.length > 0
+      ? `${agentsTitleBase}\n${subagentSummaryLines.join('\n')}`
+      : agentsTitleBase;
 
   const jobsAria =
     blockingRunningJobs === 0 && runningDaemons > 0
@@ -554,9 +606,9 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
                 aria={agentsAria}
                 actions={{ click: 'agents.open' }}
                 onClick={() =>
-                  callbacks.onOpenSwarmBoard
-                    ? callbacks.onOpenSwarmBoard()
-                    : callbacks.onOpenPicker('swarm')
+                  callbacks.onOpenAgents
+                    ? callbacks.onOpenAgents()
+                    : callbacks.onOpenPicker('agents')
                 }
               >
                 <icon

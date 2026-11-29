@@ -5,13 +5,13 @@ A lightweight Tern Host plugin that restores Oh My Agy (`oma`) sessions automati
 ## How It Works
 
 1. When `oma` starts or switches to a session (with `[ui].reopen_anchor = true` in `config.toml`), it writes a local session anchor file:
-   - **Windows**: `%LOCALAPPDATA%\oma\sessions\<sessionId>.json`
-   - **Linux / macOS**: `~/.local/share/oma/sessions/<sessionId>.json` (or `$XDG_DATA_HOME/oma/sessions/<sessionId>.json`)
+   - **Windows**: `%LOCALAPPDATA%\oma\sessions\<sessionId>.jsonl`
+   - **Linux / macOS**: `~/.local/share/oma/sessions/<sessionId>.jsonl` (or `$XDG_DATA_HOME/oma/sessions/<sessionId>.jsonl`)
 2. `oma` notifies Tern via `OSC 1337 SetUserVar`:
    - `omp_restore=1` (base64 `MQ==`)
-   - `omp_session_file=<base64(anchor JSON absolute path)>`
+   - `omp_session_file=<base64(anchor JSONL absolute path)>`
 3. When Tern rebuilds a saved pane, it fires a `reopen` event (`ReopenEvent { pane, cwd, shell, agent, session, how, command, line }`). `host.luau` checks that `ev.agent == "omp"` and identifies `oma` via either the pane's command line (`oma` / `oma.exe`) or the session anchor path (`.../oma/sessions/...`), returning `"oma"`.
-4. Tern then launches `oma --resume <session>`, `oma --restore <session>`, or `oma --fork <session>` depending on `ev.how`, and `oma` parses the anchor JSON to reload the conversation.
+4. Tern then launches `oma --resume <session>`, `oma --restore <session>`, or `oma --fork <session>` depending on `ev.how`, and `oma` parses the anchor JSONL to reload the conversation.
 5. On a normal user-initiated exit (`/quit`, `/exit`, `Ctrl+D`, double `Ctrl+C`), `oma` clears both user variables so ended sessions are not automatically reopened.
 
 ## Installation

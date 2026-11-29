@@ -17,6 +17,7 @@ import {
   hasThoughtLevelSupport,
   inferOrchestratorDefaultExecutorModel,
   inferOrchestratorDefaultPlannerModel,
+  isCustomModelId,
   isOrchestratorModelId,
   modelSupportsFourThoughtLevels,
   modelSupportsThoughtLevelOption,
@@ -592,6 +593,111 @@ describe("src/acp/model.ts 双轨模型 ID 与动态 configOptions", () => {
     ).toEqual(["low", "medium", "high"]);
   });
 
+  test("agy 1.5.20: custom model URLs support xhigh and max reasoning efforts and clamp safely", async () => {
+    const customUrl = "gemini-api://generativelanguage.googleapis.com/models/gemini-2.5-pro";
+    expect(isCustomModelId(customUrl)).toBe(true);
+    expect(isCustomModelId("https://example.invalid/models/custom")).toBe(true);
+    expect(isCustomModelId("gemini-4-neon")).toBe(false);
+    expect(isCustomModelId(undefined)).toBe(false);
+
+    const activeNeon = extractSessionControlState({
+      configOptions: makeStandardConfigOptions("gemini-4-neon", "high"),
+    });
+    expect(resolveThoughtLevelsForModel(customUrl, activeNeon).map((c) => c.value)).toEqual([
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max",
+    ]);
+
+    const calls: Array<{ configId: string; value: string }> = [];
+    const appliedMax = await applyModelSelection(
+      {
+        async setConfigOption(params) {
+          calls.push({ configId: params.configId, value: params.value });
+          return {
+            configOptions: [
+              {
+                id: "model",
+                name: "Model",
+                category: "model",
+                type: "select",
+                currentValue: customUrl,
+                options: [{ value: customUrl, name: "Custom Pro" }],
+              },
+              {
+                id: "thought_level",
+                name: "Thought Level",
+                category: "thought_level",
+                type: "select",
+                currentValue: params.configId === "thought_level" ? params.value : "high",
+                options: [
+                  { value: "low", name: "Low" },
+                  { value: "medium", name: "Medium" },
+                  { value: "high", name: "High" },
+                  { value: "xhigh", name: "Extra" },
+                  { value: "max", name: "Max" },
+                ],
+              },
+            ],
+          };
+        },
+        async setModel() {
+          return {};
+        },
+      },
+      "sess-custom",
+      { strategy: "config_option", modelId: customUrl, matchKind: "exact_config_model" },
+      "max",
+    );
+    expect(calls).toEqual([
+      { configId: "model", value: customUrl },
+      { configId: "thought_level", value: "max" },
+    ]);
+    expect(appliedMax.appliedThoughtLevel).toBe("max");
+
+    // Server returning a narrower thought_level list clamps `max` cleanly to `xhigh`
+    const clampedResult = await applyModelSelection(
+      {
+        async setConfigOption(params) {
+          return {
+            configOptions: [
+              {
+                id: "model",
+                name: "Model",
+                category: "model",
+                type: "select",
+                currentValue: customUrl,
+                options: [{ value: customUrl, name: "Custom Pro" }],
+              },
+              {
+                id: "thought_level",
+                name: "Thought Level",
+                category: "thought_level",
+                type: "select",
+                currentValue: params.configId === "thought_level" ? params.value : "high",
+                options: [
+                  { value: "low", name: "Low" },
+                  { value: "medium", name: "Medium" },
+                  { value: "high", name: "High" },
+                  { value: "xhigh", name: "Extra" },
+                ],
+              },
+            ],
+          };
+        },
+        async setModel() {
+          return {};
+        },
+      },
+      "sess-custom",
+      { strategy: "config_option", modelId: customUrl, matchKind: "exact_config_model" },
+      "max",
+    );
+    expect(clampedResult.appliedThoughtLevel).toBe("xhigh");
+  });
+
   test("带思考档位后缀的组合 ID（availableModels 轨道与直接拆分）正确拆分为基模型 + thought_level", () => {
     const configOptions = makeStandardConfigOptions();
     const models = makeAvailableModels();
@@ -801,6 +907,15 @@ describe("src/acp/protocol.ts tool_call 状态、exit_code 与辅助函数", () 
       }),
     ).toBe("Blocked by sandbox");
     expect(extractToolOutputText({ message: "Not found" })).toBe("Not found");
+    expect(extractToolOutputText({ text: "MCP direct text" })).toBe("MCP direct text");
+    expect(
+      extractToolOutputText({
+        content: [
+          { type: "text", text: "MCP part 1" },
+          { type: "text", text: "MCP part 2" },
+        ],
+      }),
+    ).toBe("MCP part 1\nMCP part 2");
     expect(extractToolOutputText({ output: "" })).toBe("");
     expect(extractToolOutputText("raw text")).toBe("raw text");
 

@@ -27,7 +27,7 @@ import { formatQuotaResetClock, type ExecCommandFn } from '../src/ecosystem/cli'
 import { PreviewStore } from '../src/preview/store';
 import type { GitExecFn } from '../src/state/git_status';
 import { getTranscriptPath } from '../src/state/session_metrics';
-import { COMPLETION_LIST_PREFIX, EDITOR_NODE_ID } from '../src/state/store';
+import { COMPLETION_LIST_PREFIX, EDITOR_NODE_ID, inferModelProvider } from '../src/state/store';
 import { HIDE_CURSOR, SHOW_CURSOR } from '../src/termio/osc';
 import { SafeTermOutput } from '../src/termio/output';
 import {
@@ -41,7 +41,9 @@ import {
   WELCOME_LOGO_WIDTH,
 } from '../src/ui/assets';
 import { computePickerData } from '../src/ui/PickerView';
+import { computeSettingsData } from '../src/ui/SettingsView';
 import { SWARM_POSTS_LIST_PREFIX } from '../src/ui/SwarmBoardView';
+import { parseReadToolOutput } from '../src/ui/TranscriptView';
 
 const tempDirs: string[] = [];
 
@@ -13280,7 +13282,9 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
       await ctx.controller.submitInput('/new');
       await waitFor(() => ctx.controller.store.getState().sessionId === 'sess-new-2' && ctx.controller.store.getState().isReady);
       const lastSessionB64 = ctx.host.osc1337.filter(v => v.startsWith('omp_session_file=')).at(-1)?.slice('omp_session_file='.length) ?? '';
-      expect(Buffer.from(lastSessionB64, 'base64').toString('utf8')).toContain('sess-new-2.json');
+      const lastSessionPath = Buffer.from(lastSessionB64, 'base64').toString('utf8');
+      expect(lastSessionPath).toContain('sess-new-2.jsonl');
+      expect(lastSessionPath.endsWith('.jsonl')).toBe(true);
 
       failNextNew = true;
       failPrevLoad = true;
@@ -13691,6 +13695,418 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     );
     const errOverlayJson = overlayWireJson();
     expect(errOverlayJson).toContain('OAuth token expired');
+
+    await ctx.shutdown();
+  });
+
+  test('non-swarm invoke_subagent renders <tool role="omp.tool.task"> + <agent>, keeps detached running state, routes HUD click / Alt+S to /agents session scope, and settles cleanly', async () => {
+    let clock = 1_700_000_000_000;
+    let promptResolver: ((res: { stopReason: string }) => void) | null = null;
+    const ctx = await createTestController({
+      newSessionId: 'sess-subagent-e2e',
+      controllerOptions: {
+        now: () => clock,
+        ecosystemRunner: async args => {
+          if (args.includes('agents') || args.includes('agent')) {
+            return { exitCode: 0, stdout: 'coder (builtin) - Default coding agent\n', stderr: '' };
+          }
+          return { exitCode: 0, stdout: '', stderr: '' };
+        },
+      },
+      onPrompt: (_rec, msg, acp) => {
+        new Promise<{ stopReason: string }>(resolve => {
+          promptResolver = resolve;
+        }).then(res => acp.reply(msg.id, res));
+        return true;
+      },
+    });
+    await ctx.boot();
+    const host = ctx.testHost!;
+    const sid = ctx.controller.store.getState().sessionId!;
+
+    await ctx.controller.submitInput('Research token refresh using a subagent');
+    await waitFor(() => promptResolver !== null);
+
+    // 1. Standard ACP tool_call omitting `name` with PascalCase rawInput (`TypeName`, `Role`, `Prompt`, `Model`, `Workspace`)
+    ctx.acp.sendUpdate(sid, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'tc-sub-e2e',
+      kind: 'other',
+      status: 'in_progress',
+      title: 'invoke_subagent',
+      rawInput: {
+        TypeName: 'research',
+        Role: 'Codebase Researcher',
+        Prompt: 'Inspect auth token refresh flow',
+        Model: 'flash',
+        Workspace: 'share',
+      },
+    });
+
+    await waitFor(() => ctx.replayWire().has('main.t0-tc-sub-e2e'));
+    let nodes = ctx.replayWire();
+    const taskNode = nodes.get('main.t0-tc-sub-e2e');
+    expect(taskNode?.p['role']).toBe('omp.tool.task');
+    expect(taskNode?.p['name']).toBe('task');
+    expect(taskNode?.p['status']).toBe('running');
+    expect(taskNode?.p['target']).toBe('Codebase Researcher (research)');
+
+    const agentNode = nodes.get('main.t0-tc-sub-e2e.tc-sub-e2e:Codebase Researcher');
+    expect(agentNode?.k).toBe('agent');
+    expect(agentNode?.p['name']).toBe('Codebase Researcher');
+    expect(agentNode?.p['agent']).toBe('research');
+    expect(agentNode?.p['model']).toBe('flash');
+    expect(agentNode?.p['status']).toBe('running');
+    expect(agentNode?.p['badges']).toEqual([{ text: 'share', tone: 'muted' }]);
+
+    expect(nodes.get('dock.activity.status.working.label')?.p['spans']).toEqual([
+      { t: 'Running subagent (Codebase Researcher)…', s: 'muted' },
+    ]);
+
+    // 2. Async subagent launch returns `Created At / Completed At` + `conversationId`, then turn hits `end_turn`
+    clock += 1000;
+    ctx.acp.sendUpdate(sid, {
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'tc-sub-e2e',
+      status: 'completed',
+      rawOutput: {
+        output: [
+          'Created At: 2026-11-26T17:00:00+08:00',
+          'Completed At: 2026-11-26T17:00:01+08:00',
+          'Subagent launched asynchronously.',
+          'conversationId: conv-sub-e2e-77',
+        ].join('\n'),
+      },
+    });
+    promptResolver!({ stopReason: 'end_turn' });
+    await waitFor(() => !ctx.controller.store.getState().isStreaming);
+
+    nodes = ctx.replayWire();
+    expect(nodes.get('main.t0-tc-sub-e2e')?.p['status']).toBe('running');
+    expect(nodes.get('main.t0-tc-sub-e2e.tc-sub-e2e:Codebase Researcher')?.p['status']).toBe('running');
+    expect(typeof nodes.get('main.t0-tc-sub-e2e.tc-sub-e2e:Codebase Researcher')?.p['stats']).toBe('object');
+    expect(nodes.get('dock.activity.status.working.label')?.p['spans']).toEqual([
+      { t: 'Subagent running (Codebase Researcher)…', s: 'muted' },
+    ]);
+    expect(nodes.get('dock.hud.running.agents.count')?.p['spans']).toEqual([{ t: '1', s: 'num' }]);
+    expect(String(nodes.get('dock.hud.running.agents')?.p['title'] ?? '')).toContain(
+      'Codebase Researcher: Inspect auth token refresh flow',
+    );
+    expect(nodes.has('dock.hud.running.jobs')).toBe(false);
+
+    // 3. Clicking `dock.hud.running.agents` opens `/agents` on `session` scope (NOT empty SwarmBoardView)
+    host.input.emitTspEvent({
+      ev: 'action',
+      sf: 'oma',
+      id: 'dock.hud.running.agents',
+      act: 'agents.open',
+    });
+    await waitFor(
+      () =>
+        ctx.controller.store.getState().picker?.kind === 'agents' &&
+        !ctx.controller.store.getState().picker?.loading,
+    );
+    expect(ctx.controller.store.getState().swarmBoardOpen).toBe(false);
+    expect(ctx.controller.store.getState().picker?.scope).toBe('session');
+    const pickerJson = JSON.stringify([...ctx.replayWire().entries()].filter(([id]) => id.startsWith('layer.modal')));
+    expect(pickerJson).toContain('Codebase Researcher');
+    expect(pickerJson).toContain('research');
+    expect(pickerJson).toContain('conv-sub-e2e-77');
+    expect(pickerJson).toContain('Inspect auth token refresh flow');
+
+    // Alt+S toggles `/agents` session inspector closed, then opens it again when no swarm exists
+    host.input.emit('\x1bs');
+    await waitFor(() => ctx.controller.store.getState().picker === null);
+    host.input.emit('\x1bs');
+    await waitFor(() => ctx.controller.store.getState().picker?.kind === 'agents');
+    expect(ctx.controller.store.getState().picker?.scope).toBe('session');
+    host.input.emit('\x1b');
+    await waitFor(() => ctx.controller.store.getState().picker === null);
+
+    // 4. Completion notice settles the detached subagent, freezes tookMs, and clears the active HUD count
+    clock += 4500;
+    ctx.acp.sendUpdate(sid, {
+      sessionUpdate: 'notice',
+      level: 'info',
+      message: 'Subagent conv-sub-e2e-77 finished with summary.',
+    });
+    await waitFor(() => !ctx.controller.store.getState().hasActiveBackgroundTasks);
+
+    nodes = ctx.replayWire();
+    expect(nodes.get('main.t0-tc-sub-e2e')?.p['status']).toBe('done');
+    expect(nodes.get('main.t0-tc-sub-e2e.tc-sub-e2e:Codebase Researcher')?.p['status']).toBe('done');
+    expect(nodes.has('dock.hud.running.agents.count')).toBe(false);
+    expect(nodes.get('dock.hud.running.agents.icon')?.p['tone']).toBe('muted');
+
+    await ctx.shutdown();
+  });
+
+  test('agy 1.5.19: parseReadToolOutput strips metadata headers & line-number prefixes and renders <code> with start line and preview cap', async () => {
+    const parsedHeadered = parseReadToolOutput(
+      [
+        'Created At: 2026-11-29T10:00:00+08:00',
+        'Completed At: 2026-11-29T10:00:01+08:00',
+        'Showing lines 42-44 of 100',
+        '42:   const x = 1;',
+        '43:   const y = 2;',
+        '44: return x + y;',
+      ].join('\n')
+    );
+    expect(parsedHeadered).toEqual({
+      codeText: ['  const x = 1;', '  const y = 2;', 'return x + y;'].join('\n'),
+      startLine: 42,
+      lineCount: 3,
+      totalLines: 100,
+      hasLineNumbers: true,
+    });
+
+    const parsedPlain = parseReadToolOutput('alpha\nbeta\n');
+    expect(parsedPlain).toEqual({
+      codeText: 'alpha\nbeta',
+      startLine: 1,
+      lineCount: 2,
+      hasLineNumbers: false,
+    });
+
+    const parsedGuard = parseReadToolOutput('8080: http');
+    expect(parsedGuard).toEqual({
+      codeText: '8080: http',
+      startLine: 1,
+      lineCount: 1,
+      hasLineNumbers: false,
+    });
+
+    let resolvePrompt: ((res: { stopReason: string }) => void) | null = null;
+    const ctx = await createTestController({
+      newSessionId: 'sess-read-1519',
+      onPrompt: (_rec, msg, acp) => {
+        new Promise<{ stopReason: string }>(resolve => {
+          resolvePrompt = resolve;
+        }).then(res => acp.reply(msg.id, res));
+        return true;
+      },
+    });
+    await ctx.boot();
+    const sid = ctx.controller.store.getState().sessionId!;
+
+    await ctx.controller.submitInput('Inspect read_file output');
+    await waitFor(() => resolvePrompt !== null);
+
+    ctx.acp.sendUpdate(sid, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'tc-read-1519',
+      kind: 'read',
+      name: 'read_file',
+      status: 'in_progress',
+      title: 'src/sample.ts',
+      rawInput: { Path: '/repo/src/sample.ts', StartLine: 42, EndLine: 44 },
+    });
+    ctx.acp.sendUpdate(sid, {
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'tc-read-1519',
+      status: 'completed',
+      rawOutput: {
+        output: [
+          'Created At: 2026-11-29T10:00:00+08:00',
+          'Completed At: 2026-11-29T10:00:01+08:00',
+          'Showing lines 42-44 of 100',
+          '42:   const x = 1;',
+          '43:   const y = 2;',
+          '44: return x + y;',
+        ].join('\n'),
+      },
+      content: [
+        {
+          type: 'content',
+          content: {
+            type: 'text',
+            text: [
+              'Showing lines 42-44 of 100',
+              '42:   const x = 1;',
+              '43:   const y = 2;',
+              '44: return x + y;',
+            ].join('\n'),
+          },
+        },
+      ],
+    });
+    resolvePrompt!({ stopReason: 'end_turn' });
+    await waitFor(() => !ctx.controller.store.getState().isStreaming);
+
+    const nodes = ctx.replayWire();
+    const toolNode = nodes.get('main.t0-tc-read-1519');
+    expect(toolNode?.p['role']).toBe('omp.tool.read');
+    expect(JSON.stringify(toolNode?.p['meta'] ?? '')).toContain('3 lines');
+    expect(nodes.get('main.t0-tc-read-1519.file.lines')?.p['text']).toBe('3 lines');
+    expect(JSON.stringify(nodes.get('main.t0-tc-read-1519.file.path')?.p['spans'] ?? '')).toContain(':42');
+
+    const codeNode = nodes.get('main.t0-tc-read-1519.out');
+    expect(codeNode?.k).toBe('code');
+    expect(codeNode?.p['text']).toBe('  const x = 1;\n  const y = 2;\nreturn x + y;');
+    expect(codeNode?.p['numbers']).toBe(true);
+    expect(codeNode?.p['start']).toBe(42);
+    expect(codeNode?.p['preview']).toEqual({ lines: 8 });
+
+    await ctx.shutdown();
+  });
+
+  test('agy 1.5.20: custom model URLs classify under Google provider and offer xhigh & max in /model and Settings defaults.thought', async () => {
+    const customUrl = 'gemini-api://generativelanguage.googleapis.com/models/custom-pro';
+    expect(inferModelProvider(customUrl)).toBe('google');
+
+    const customConfigOptions = [
+      {
+        id: 'model',
+        name: 'Model',
+        category: 'model',
+        type: 'select',
+        currentValue: 'gemini-4-carbon',
+        options: [
+          { value: 'gemini-4-carbon', name: 'Gemini 4 Carbon' },
+          { value: customUrl, name: 'Custom Pro' },
+        ],
+      },
+      {
+        id: 'thought_level',
+        name: 'Thought Level',
+        category: 'thought_level',
+        type: 'select',
+        currentValue: 'high',
+        options: [
+          { value: 'low', name: 'Low' },
+          { value: 'medium', name: 'Medium' },
+          { value: 'high', name: 'High' },
+        ],
+      },
+    ];
+
+    const ctx = await createTestController({
+      newSessionId: 'sess-custom-1520',
+      onRpc: (msg, h) => {
+        if (msg.method === 'session/new') {
+          h.newCount += 1;
+          h.reply(msg.id, {
+            sessionId: 'sess-custom-1520',
+            configOptions: customConfigOptions,
+          });
+          return true;
+        }
+      },
+    });
+    await ctx.boot();
+
+    await ctx.controller.submitInput('/model');
+    await waitFor(() => ctx.controller.store.getState().picker?.kind === 'model');
+    ctx.controller.store.setPickerSelected(customUrl);
+    await waitFor(() => ctx.controller.store.getState().picker?.selectedId === customUrl);
+
+    const pickerData = computePickerData(
+      ctx.controller.store.getState(),
+      ctx.controller.store.getState().picker!,
+      []
+    );
+    expect(pickerData.level?.steps.map(s => s.id)).toEqual([
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+      'max',
+    ]);
+    expect(pickerData.items.find(i => i.id === customUrl)?.mark?.seed).toBe('google');
+    ctx.controller.store.closePicker();
+
+    await ctx.controller.submitInput('/settings defaults');
+    await waitFor(() => ctx.controller.store.getState().settings?.page === 'defaults');
+    const settingsData = computeSettingsData(
+      ctx.controller.store.getState(),
+      ctx.controller.store.getState().settings!,
+      DEFAULT_CONFIG
+    );
+    const defaultThoughtRow = settingsData.rowById.get('defaults.thought');
+    expect(defaultThoughtRow?.control?.k).toBe('choice');
+    if (defaultThoughtRow?.control?.k === 'choice') {
+      expect(defaultThoughtRow.control.options?.map(o => o.value)).toEqual([
+        '',
+        'low',
+        'medium',
+        'high',
+        'xhigh',
+        'max',
+      ]);
+    }
+
+    await ctx.shutdown();
+  });
+
+  test('agy 1.5.20: -32002 cross-app/deleted session error cleans stale anchors, updates error text on startup and /resume, and syncs harness baseline to 1.5.20', async () => {
+    const tmp = makeTempDir();
+    const previewStore = new PreviewStore({ sessionsDir: join(tmp, 'sessions') });
+    await previewStore.save({
+      sessionId: 'sess-desktop-startup',
+      cwd: tmp,
+      title: 'Desktop App Session',
+      preview: [],
+    });
+    await previewStore.save({
+      sessionId: 'sess-desktop-switch',
+      cwd: tmp,
+      title: 'Other App Session',
+      preview: [],
+    });
+
+    const ctx = await createTestController({
+      tmp,
+      previewStore,
+      newSessionId: 'sess-fresh-1520',
+      cliArgs: ['--resume', 'sess-desktop-startup'],
+      sessions: [
+        {
+          sessionId: 'sess-desktop-switch',
+          cwd: tmp,
+          title: 'Other App Session',
+          updatedAt: '2026-11-29T10:00:00Z',
+        },
+      ],
+      onRpc: (msg, h) => {
+        if (msg.method === 'session/load') {
+          const sid = String(msg.params?.['sessionId'] ?? '');
+          if (sid === 'sess-desktop-startup' || sid === 'sess-desktop-switch') {
+            h.replyError(msg.id, -32002, 'Session not found');
+            return true;
+          }
+        }
+      },
+    });
+    await ctx.boot();
+
+    expect(ctx.controller.store.getState().agentInfo?.version).toBe('1.5.20');
+    expect(ctx.controller.store.getState().sessionId).toBe('sess-fresh-1520');
+    await waitFor(() => !existsSync(previewStore.getFilePath('sess-desktop-startup')));
+    const startupToast = ctx.controller.store.getState().activeToast?.text ?? '';
+    expect(startupToast).toContain('not found');
+    expect(startupToast).toContain('another Antigravity app');
+
+    await ctx.controller.submitInput('/resume');
+    await waitFor(
+      () =>
+        ctx.controller.store.getState().picker?.kind === 'resume' &&
+        ctx.controller.store.getState().picker?.loading === false
+    );
+    ctx.controller.store.setPickerSelected('sess-desktop-switch');
+    ctx.testHost!.input.emit('\r');
+
+    await waitFor(
+      () =>
+        !existsSync(previewStore.getFilePath('sess-desktop-switch')) &&
+        ctx.controller.store.getState().sessionId === 'sess-fresh-1520' &&
+        ctx.controller.store.getState().isReady &&
+        (ctx.controller.store.getState().activeToast?.text ?? '').includes('restored previous session')
+    );
+
+    const switchToast = ctx.controller.store.getState().activeToast?.text ?? '';
+    expect(switchToast).toContain('not found');
+    expect(switchToast).toContain('another Antigravity app');
+    expect(switchToast).toContain('restored previous session');
 
     await ctx.shutdown();
   });

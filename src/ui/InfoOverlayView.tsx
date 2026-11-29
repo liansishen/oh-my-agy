@@ -309,9 +309,13 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
       });
     }
     if (selected.agentKind) {
+      const agentDisplay =
+        selected.agentType && selected.agentType !== selected.agentKind
+          ? `${selected.agentKind} (${selected.agentType})`
+          : selected.agentKind;
       facts.push({
         k: [{ t: 'Agent', s: 'muted' }],
-        v: selected.agentKind,
+        v: agentDisplay,
       });
     }
     if (selected.model) {
@@ -324,6 +328,12 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
       facts.push({
         k: [{ t: 'Workspace', s: 'muted' }],
         v: selected.workspace,
+      });
+    }
+    if (selected.conversationId) {
+      facts.push({
+        k: [{ t: 'Conversation', s: 'muted' }],
+        v: [{ t: selected.conversationId, s: 'mono' }],
       });
     }
 

@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import type { AcpChildProcess, AcpSpawnFn } from '../src/acp/client';
+import { AcpRpcError } from '../src/acp/protocol';
 import { saveSessionPreview } from '../src/preview/store';
 import { getTranscriptPath } from '../src/state/session_metrics';
 import {
@@ -154,7 +155,7 @@ describe('resolveResumeTarget & stripOuterQuotes', () => {
     expect(stripOuterQuotes('plain-uuid')).toBe('plain-uuid');
   });
 
-  test('parses valid oma anchor JSON file (including paths with spaces and quotes)', () => {
+  test('parses valid oma anchor JSON and JSONL files (including paths with spaces and quotes)', () => {
     const dir = makeTempDir();
     const file = join(dir, 'my session anchor.json');
     writeFileSync(
@@ -177,6 +178,25 @@ describe('resolveResumeTarget & stripOuterQuotes', () => {
     expect(resolved.title).toBe('Oh My Agy 设计');
     expect(resolved.model).toBe('gemini-4-neon');
     expect(resolved.thoughtLevel).toBe('high');
+
+    const jsonlFile = join(dir, 'my session anchor.jsonl');
+    writeFileSync(
+      jsonlFile,
+      `${JSON.stringify({
+        version: 1,
+        sessionId: 'd9834138-aa41-4c57-8242-dbca52334d8f',
+        cwd: '/work/oh-my-agy',
+        title: 'JSONL Anchor',
+        model: 'gemini-4-carbon',
+      })}\n`,
+      'utf8'
+    );
+    const resolvedJsonl = resolveResumeTarget(`"${jsonlFile}"`);
+    expect(resolvedJsonl.source).toBe('anchor_file');
+    expect(resolvedJsonl.sessionId).toBe('d9834138-aa41-4c57-8242-dbca52334d8f');
+    expect(resolvedJsonl.cwd).toBe('/work/oh-my-agy');
+    expect(resolvedJsonl.title).toBe('JSONL Anchor');
+    expect(resolvedJsonl.model).toBe('gemini-4-carbon');
   });
 
   test('parses optional mode field from anchor JSON', () => {
@@ -201,24 +221,26 @@ describe('resolveResumeTarget & stripOuterQuotes', () => {
     expect(resolved.mode).toBe('plan');
   });
 
-  test('returns invalid_anchor for missing or malformed .json anchor files', () => {
+  test('returns invalid_anchor for missing or malformed .json and .jsonl anchor files', () => {
     const dir = makeTempDir();
-    const missing = join(dir, 'missing.json');
-    const resMissing = resolveResumeTarget(missing);
-    expect(resMissing.source).toBe('invalid_anchor');
-    expect(resMissing.sessionId).toBeUndefined();
+    for (const ext of ['.json', '.jsonl']) {
+      const missing = join(dir, `missing${ext}`);
+      const resMissing = resolveResumeTarget(missing);
+      expect(resMissing.source).toBe('invalid_anchor');
+      expect(resMissing.sessionId).toBeUndefined();
 
-    const broken = join(dir, 'broken.json');
-    writeFileSync(broken, '{ invalid json', 'utf8');
-    const resBroken = resolveResumeTarget(broken);
-    expect(resBroken.source).toBe('invalid_anchor');
-    expect(resBroken.sessionId).toBeUndefined();
+      const broken = join(dir, `broken${ext}`);
+      writeFileSync(broken, '{ invalid json', 'utf8');
+      const resBroken = resolveResumeTarget(broken);
+      expect(resBroken.source).toBe('invalid_anchor');
+      expect(resBroken.sessionId).toBeUndefined();
 
-    const noId = join(dir, 'noid.json');
-    writeFileSync(noId, JSON.stringify({ version: 1, cwd: 'D:/a' }), 'utf8');
-    const resNoId = resolveResumeTarget(noId);
-    expect(resNoId.source).toBe('invalid_anchor');
-    expect(resNoId.sessionId).toBeUndefined();
+      const noId = join(dir, `noid${ext}`);
+      writeFileSync(noId, JSON.stringify({ version: 1, cwd: 'D:/a' }), 'utf8');
+      const resNoId = resolveResumeTarget(noId);
+      expect(resNoId.source).toBe('invalid_anchor');
+      expect(resNoId.sessionId).toBeUndefined();
+    }
   });
 
   test('treats non-file raw ID as bare session ID', () => {
@@ -967,6 +989,61 @@ describe('runPlainRepl (--plain)', () => {
       thoughtLevel: 'low',
       modeId: 'default',
     });
+  });
+
+  test('agy 1.5.20: runPlainRepl exits with code 1 and clear cross-app/deleted error when loadSession throws -32002 without creating a new session', async () => {
+    let newSessionCalls = 0;
+    let shutdownCalled = false;
+    const stderrChunks: string[] = [];
+    const adapter: PlainAcpAdapter = {
+      async start() {},
+      async initialize() {
+        return { agentInfo: { name: 'Antigravity ACP Server', version: '1.5.20' } };
+      },
+      async newSession() {
+        newSessionCalls += 1;
+        return { sessionId: 'should-not-be-created' };
+      },
+      async loadSession() {
+        throw new AcpRpcError(-32002, 'Session not found');
+      },
+      async listSessions() {
+        return [];
+      },
+      async prompt() {
+        return { stopReason: 'end_turn' };
+      },
+      async cancel() {},
+      async closeSession() {},
+      async shutdown() {
+        shutdownCalled = true;
+      },
+      onUpdate() {},
+      onPermission() {},
+    };
+
+    const stdin = new PassThrough();
+    stdin.end();
+    const exitCode = await runPlainRepl({
+      cli: parseCliArgs(['--plain', '--conversation', 'desktop-only-123']),
+      cwd: '/work/oma',
+      adapter,
+      stdin,
+      stdout: { write: () => true },
+      stderr: {
+        write: chunk => {
+          stderrChunks.push(String(chunk));
+          return true;
+        },
+      },
+    });
+
+    expect(exitCode).toBe(1);
+    expect(newSessionCalls).toBe(0);
+    expect(shutdownCalled).toBe(true);
+    const errText = stderrChunks.join('');
+    expect(errText).toContain('conversation "desktop-only-123" not found');
+    expect(errText).toContain('another Antigravity app');
   });
 });
 

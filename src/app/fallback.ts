@@ -14,6 +14,7 @@ import {
 } from '../acp/model';
 import { normalizeDisplayPath, sameDir } from '../acp/path';
 import {
+  AcpRpcError,
   extractContentText,
   extractNoticeText,
   isRequestPermissionRequest,
@@ -310,7 +311,7 @@ export function resolveResumeTarget(raw: string): ResolvedResumeTarget {
     }
   }
 
-  if (cleaned.toLowerCase().endsWith('.json')) {
+  if (/\.jsonl?$/i.test(cleaned)) {
     return {
       source: 'invalid_anchor',
       rawInput: raw,
@@ -650,8 +651,20 @@ export async function runPlainRepl(opts: RunPlainReplOptions): Promise<number> {
       }
       if (target.sessionId) {
         replayMuted = true;
-        const loaded = await opts.adapter.loadSession(target.sessionId, target.cwd ?? opts.cwd);
-        replayMuted = false;
+        let loaded: { sessionId: string };
+        try {
+          loaded = await opts.adapter.loadSession(target.sessionId, target.cwd ?? opts.cwd);
+        } catch (err) {
+          if (err instanceof AcpRpcError && err.isSessionNotFound()) {
+            stderr.write(
+              `[oma] conversation "${target.sessionId}" not found (deleted or belongs to another Antigravity app).\n`
+            );
+            return 1;
+          }
+          throw err;
+        } finally {
+          replayMuted = false;
+        }
         sessionId = loaded.sessionId;
         resumedFromSession = true;
         resumeAnchorHint = {

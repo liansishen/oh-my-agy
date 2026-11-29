@@ -3232,4 +3232,293 @@ describe('P0/P1 commands, semantic icons, completion popup & state machine', () 
       source: 'agy',
     });
   });
+
+  test('parses real agy invoke_subagent payloads (title-only, PascalCase/JSON rawInput, Created/Completed At async launch) and settles via manage_subagents / Message', () => {
+    let clock = 500_000;
+    const app = new AppStore({ now: () => (clock += 100) });
+    const { transcript } = app;
+
+    transcript.beginUserTurn('Inspect auth module via subagent');
+    app.setStreaming(true);
+
+    // 1. Initial tool_call arrives without `name` or `rawInput` (title-only placeholder)
+    transcript.applySessionUpdate({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'tc-sub-real-1',
+      kind: 'other',
+      status: 'pending',
+      title: 'Subagent: Codebase Researcher',
+    });
+    const turn0 = transcript.turns[0]!;
+    expect(transcript.getToolById('tc-sub-real-1')?.displayName).toBe('task');
+    expect(turn0.agents).toHaveLength(1);
+    expect(turn0.agents[0]?.name).toBe('Codebase Researcher');
+
+    // 2. tool_call_update enriches with PascalCase JSON-string rawInput (`TypeName`, `Role`, `Prompt`, `Model`, `Workspace`)
+    //    MUST replace placeholder in place (never duplicate turn.agents)
+    transcript.applySessionUpdate({
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'tc-sub-real-1',
+      status: 'in_progress',
+      title: 'invoke_subagent',
+      rawInput: JSON.stringify({
+        TypeName: 'research',
+        Role: 'Codebase Researcher',
+        Prompt: 'Analyze token refresh flow',
+        Model: 'flash',
+        Workspace: 'share',
+      }),
+    });
+    expect(turn0.agents).toHaveLength(1);
+    expect(turn0.agents[0]).toMatchObject({
+      kind: 'subagent',
+      name: 'Codebase Researcher',
+      agentType: 'research',
+      task: 'Analyze token refresh flow',
+      model: 'flash',
+      workspace: 'share',
+      status: 'running',
+    });
+
+    // 3. Tool call completes synchronously in ACP while launching async subagent with Created At / Completed At headers
+    transcript.applySessionUpdate({
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'tc-sub-real-1',
+      status: 'completed',
+      rawOutput: {
+        output: [
+          'Created At: 2026-11-26T17:00:00+08:00',
+          'Completed At: 2026-11-26T17:00:01+08:00',
+          'Launched subagent asynchronously.',
+          'conversationId: conv-real-801',
+        ].join('\n'),
+      },
+    });
+    transcript.finishActiveTurn('end_turn');
+    app.setStreaming(false);
+
+    expect(transcript.hasActiveBackgroundTasks()).toBe(true);
+    expect(transcript.getToolById('tc-sub-real-1')?.backgroundRunning).toBe(true);
+    expect(turn0.agents[0]?.status).toBe('running');
+    expect(turn0.agents[0]?.endedAt).toBeUndefined();
+    expect(turn0.agents[0]?.conversationId).toBe('conv-real-801');
+
+    const snapWhileRunning = transcript.getBackgroundJobsSnapshot();
+    expect(snapWhileRunning.runningSubagentCount).toBe(1);
+    expect(snapWhileRunning.runningJobCount).toBe(0);
+    expect(snapWhileRunning.runningSubagentNames).toEqual(['Codebase Researcher']);
+    expect(snapWhileRunning.runningSubagentSummaries).toEqual([
+      'Codebase Researcher: Analyze token refresh flow',
+    ]);
+    expect(snapWhileRunning.running[0]).toMatchObject({
+      agentKind: 'subagent',
+      agentType: 'research',
+      model: 'flash',
+      workspace: 'share',
+      conversationId: 'conv-real-801',
+    });
+
+    // 4. Multi-line `[Message] sender=conv-real-801 content=...` settles the detached subagent
+    transcript.applySessionUpdate({
+      sessionUpdate: 'notice',
+      level: 'info',
+      message: [
+        '[Message] timestamp=2026-11-26T17:00:12Z sender=conv-real-801 priority=MESSAGE_PRIORITY_HIGH content=Subagent finished task.',
+        'Summary: Token refresh verified.',
+      ].join('\n'),
+    });
+    expect(transcript.hasActiveBackgroundTasks()).toBe(false);
+    expect(transcript.getToolById('tc-sub-real-1')?.backgroundRunning).toBe(false);
+    expect(turn0.agents[0]?.status).toBe('done');
+    expect(turn0.agents[0]?.endedAt).toBeDefined();
+    expect(transcript.getBackgroundJobsSnapshot().runningSubagentCount).toBe(0);
+
+    // 5. `manage_subagents` (kill / kill_all / list) settles detached subagents & non-invoke tools are NOT misclassified
+    const turnKill = transcript.beginUserTurn('Launch two subagents and manage them');
+    app.setStreaming(true);
+    transcript.applySessionUpdate({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'tc-sub-kill-1',
+      status: 'completed',
+      rawInput: { TypeName: 'self', Role: 'Verifier A', Prompt: 'Check A' },
+      rawOutput: { conversationId: 'conv-kill-1' },
+    });
+    transcript.applySessionUpdate({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'tc-sub-kill-2',
+      status: 'completed',
+      rawInput: { TypeName: 'self', Role: 'Verifier B', Prompt: 'Check B' },
+      rawOutput: { conversationId: 'conv-kill-2' },
+    });
+    transcript.applySessionUpdate({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'tc-def-sub',
+      name: 'define_subagent',
+      status: 'completed',
+      rawInput: { Name: 'helper', Description: 'Helper', SystemPrompt: 'Be helpful' },
+    });
+    transcript.applySessionUpdate({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'tc-send-msg',
+      name: 'send_message',
+      status: 'completed',
+      rawInput: { Recipient: 'conv-kill-1', Message: 'Status?' },
+    });
+    // Only the two invoke_subagent calls should register in turn.agents
+    expect(turnKill.agents.map(a => a.name)).toEqual(['Verifier A', 'Verifier B']);
+    expect(transcript.getBackgroundJobsSnapshot().runningSubagentCount).toBe(2);
+
+    transcript.applySessionUpdate({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'tc-manage-kill-1',
+      status: 'completed',
+      title: 'manage_subagents',
+      rawInput: { Action: 'kill', ConversationIds: ['conv-kill-1'] },
+    });
+    expect(transcript.getBackgroundJobsSnapshot().runningSubagentCount).toBe(1);
+    expect(turnKill.agents.find(a => a.name === 'Verifier A')?.status).toBe('aborted');
+
+    transcript.applySessionUpdate({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'tc-manage-list-empty',
+      name: 'manage_subagents',
+      status: 'completed',
+      rawInput: { Action: 'list' },
+      rawOutput: { output: 'No active subagents running.' },
+    });
+    expect(transcript.getBackgroundJobsSnapshot().runningSubagentCount).toBe(0);
+    expect(turnKill.agents.find(a => a.name === 'Verifier B')?.status).toBe('done');
+  });
+
+  test('agy 1.5.19: deduplicates tool_call_update content/rawOutput, recovers replay duration from rawOutput, and appends incremental content chunks', () => {
+    const transcript = new TranscriptStore();
+
+    // 1. Live turn: read_file receives both rawOutput (with timestamps) and clean content in the same tool_call_update
+    transcript.beginUserTurn('Read config');
+    transcript.applySessionUpdate({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'tc-read-dedup',
+      kind: 'read',
+      name: 'read_file',
+      status: 'in_progress',
+      title: 'src/app.ts',
+    });
+    transcript.applySessionUpdate({
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'tc-read-dedup',
+      status: 'completed',
+      rawOutput: {
+        output: [
+          'Created At: 2026-11-29T10:00:00.000Z',
+          'Completed At: 2026-11-29T10:00:02.000Z',
+          'Showing lines 1-2 of 10',
+          '1: line one',
+          '2: line two',
+        ].join('\n'),
+      },
+      content: [
+        {
+          type: 'content',
+          content: {
+            type: 'text',
+            text: 'Showing lines 1-2 of 10\n1: line one\n2: line two',
+          },
+        },
+      ],
+    });
+    const readTool = transcript.getToolById('tc-read-dedup')!;
+    expect(readTool.outputText).toBe('Showing lines 1-2 of 10\n1: line one\n2: line two');
+
+    // 2. MCP tool receives structured content in rawOutput + clean content block without duplicating text
+    transcript.applySessionUpdate({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'tc-mcp-dedup',
+      kind: 'other',
+      name: 'mcp_demo_list',
+      status: 'in_progress',
+    });
+    transcript.applySessionUpdate({
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'tc-mcp-dedup',
+      status: 'completed',
+      rawOutput: {
+        content: [{ type: 'text', text: 'item-a\nitem-b' }],
+      },
+      content: [
+        {
+          type: 'content',
+          content: { type: 'text', text: 'item-a\nitem-b' },
+        },
+      ],
+    });
+    expect(transcript.getToolById('tc-mcp-dedup')?.outputText).toBe('item-a\nitem-b');
+
+    // 3. Incremental content-only chunks append when distinct, and avoid repeating overlapping snapshots
+    transcript.applySessionUpdate({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'tc-stream-chunks',
+      kind: 'other',
+      name: 'mcp_stream',
+      status: 'in_progress',
+    });
+    transcript.applySessionUpdate({
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'tc-stream-chunks',
+      status: 'in_progress',
+      content: [{ type: 'content', content: { type: 'text', text: 'chunk 1' } }],
+    });
+    transcript.applySessionUpdate({
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'tc-stream-chunks',
+      status: 'in_progress',
+      content: [{ type: 'content', content: { type: 'text', text: 'chunk 2' } }],
+    });
+    transcript.applySessionUpdate({
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'tc-stream-chunks',
+      status: 'completed',
+      content: [{ type: 'content', content: { type: 'text', text: 'chunk 1\nchunk 2' } }],
+    });
+    expect(transcript.getToolById('tc-stream-chunks')?.outputText).toBe('chunk 1\nchunk 2');
+    transcript.finishActiveTurn('end_turn');
+
+    // 4. Replay recovers tookMs from rawOutput timestamps even when clean content has no Created At header
+    transcript.beginUserTurn('Replay read', [], { isReplaying: true });
+    transcript.applySessionUpdate(
+      {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'tc-replay-read',
+        kind: 'read',
+        name: 'read_file',
+        status: 'in_progress',
+        title: 'src/replayed.ts',
+      },
+      { isReplaying: true }
+    );
+    transcript.applySessionUpdate(
+      {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'tc-replay-read',
+        status: 'completed',
+        rawOutput: {
+          output: [
+            'Created At: 2026-11-29T10:00:00.000Z',
+            'Completed At: 2026-11-29T10:00:03.500Z',
+            'Showing lines 1-1 of 1',
+            '1: export const ok = true;',
+          ].join('\n'),
+        },
+        content: [
+          {
+            type: 'content',
+            content: { type: 'text', text: 'Showing lines 1-1 of 1\n1: export const ok = true;' },
+          },
+        ],
+      },
+      { isReplaying: true }
+    );
+    const replayTool = transcript.getToolById('tc-replay-read')!;
+    expect(replayTool.outputText).toBe('Showing lines 1-1 of 1\n1: export const ok = true;');
+    expect(replayTool.tookMs).toBe(3500);
+  });
 });

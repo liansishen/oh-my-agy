@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -24,6 +24,7 @@ import {
   getSessionFilePath,
   getSessionsDir,
   loadSessionPreview,
+  loadSessionPreviewDetailed,
   loadSessionPreviewMap,
   parseSessionAnchorFile,
   parseSessionAnchorFileSync,
@@ -144,7 +145,7 @@ describe('OSC 7501 / OSC 1337 / OSC 7 encoding & OscWriter', () => {
     expect(encodeOsc1337UserVar('omp_restore', '1')).toBe('\x1b]1337;SetUserVar=omp_restore=MQ==\x07');
     expect(encodeOsc1337UserVar('omp_restore', '')).toBe('\x1b]1337;SetUserVar=omp_restore=\x07');
 
-    const anchorPath = 'C:\\Users\\demo\\AppData\\Local\\oma\\sessions\\abc-123.json';
+    const anchorPath = 'C:\\Users\\demo\\AppData\\Local\\oma\\sessions\\abc-123.jsonl';
     const expectedB64 = Buffer.from(anchorPath, 'utf8').toString('base64');
     expect(encodeReopenAnchor(anchorPath)).toBe(
       `\x1b]1337;SetUserVar=omp_restore=MQ==\x07\x1b]1337;SetUserVar=omp_session_file=${expectedB64}\x07`,
@@ -366,7 +367,7 @@ describe('session preview & reopen anchor store', () => {
         platform: 'linux',
         env: { XDG_DATA_HOME: '/data' },
       }),
-    ).toBe('/data/oma/sessions/abc-123.json');
+    ).toBe('/data/oma/sessions/abc-123.jsonl');
 
     expect(sanitizeSessionId('../escape/id:1')).not.toContain('/');
     expect(sanitizeSessionId('../escape/id:1')).not.toContain('..');
@@ -398,9 +399,15 @@ describe('session preview & reopen anchor store', () => {
       ],
     });
 
-    // No leftover .tmp files
+    // No leftover .tmp files, and payload is single-line JSONL
     const entries = await readdir(sessionsDir);
-    expect(entries).toEqual(['d9834138-aa41-4c57-8242-dbca52334d8f.json']);
+    expect(entries).toEqual(['d9834138-aa41-4c57-8242-dbca52334d8f.jsonl']);
+    const rawSaved = await readFile(savedPath, 'utf8');
+    expect(rawSaved.endsWith('\n')).toBe(true);
+    expect(rawSaved.slice(0, -1)).not.toContain('\n');
+    expect((JSON.parse(rawSaved) as { sessionId: string }).sessionId).toBe(
+      'd9834138-aa41-4c57-8242-dbca52334d8f',
+    );
 
     const loaded = await loadSessionPreview('d9834138-aa41-4c57-8242-dbca52334d8f', { sessionsDir });
     expect(loaded).not.toBeNull();
@@ -437,9 +444,13 @@ describe('session preview & reopen anchor store', () => {
     expect(refFromId.source).toBe('id');
     expect(refFromId.anchor?.model).toBe('gemini-4-neon');
 
-    const refMissing = await resolveSessionRef(join(sessionsDir, 'nope.json'), { sessionsDir });
-    expect(refMissing.source).toBe('missing-file');
-    expect(refMissing.sessionId).toBeNull();
+    const refMissingJsonl = await resolveSessionRef(join(sessionsDir, 'nope.jsonl'), { sessionsDir });
+    expect(refMissingJsonl.source).toBe('missing-file');
+    expect(refMissingJsonl.sessionId).toBeNull();
+
+    const refMissingJson = await resolveSessionRef(join(sessionsDir, 'nope.json'), { sessionsDir });
+    expect(refMissingJson.source).toBe('missing-file');
+    expect(refMissingJson.sessionId).toBeNull();
 
     const map = await loadSessionPreviewMap(undefined, { sessionsDir });
     expect(map.size).toBe(1);
@@ -447,6 +458,113 @@ describe('session preview & reopen anchor store', () => {
 
     expect(await deleteSessionPreview('d9834138-aa41-4c57-8242-dbca52334d8f', { sessionsDir })).toBe(true);
     expect(await store.load('d9834138-aa41-4c57-8242-dbca52334d8f')).toBeNull();
+  });
+
+  test('reads, overrides, and cleans up legacy .json anchor files without shadowing corrupt .jsonl', async () => {
+    const sessionsDir = await makeTempDir('oma-legacy-');
+
+    await writeFile(
+      join(sessionsDir, 'sess-legacy-only.json'),
+      JSON.stringify({
+        version: 1,
+        sessionId: 'sess-legacy-only',
+        cwd: '/work/legacy',
+        title: 'Legacy Only',
+        model: 'gemini-4-carbon',
+        updatedAt: '2026-11-20T00:00:00.000Z',
+        preview: [{ role: 'user', text: 'from legacy' }],
+      }),
+      'utf8',
+    );
+    await writeFile(
+      join(sessionsDir, 'sess-override.json'),
+      JSON.stringify({
+        version: 1,
+        sessionId: 'sess-override',
+        cwd: '/work/override',
+        title: 'Old JSON Title',
+        updatedAt: '2026-11-20T00:00:00.000Z',
+        preview: [],
+      }),
+      'utf8',
+    );
+    await writeFile(
+      join(sessionsDir, 'sess-override.jsonl'),
+      `${JSON.stringify({
+        version: 1,
+        sessionId: 'sess-override',
+        cwd: '/work/override',
+        title: 'New JSONL Title',
+        updatedAt: '2026-11-21T00:00:00.000Z',
+        preview: [],
+      })}\n`,
+      'utf8',
+    );
+
+    expect((await loadSessionPreview('sess-legacy-only', { sessionsDir }))?.title).toBe('Legacy Only');
+    const detailedLegacy = await loadSessionPreviewDetailed('sess-legacy-only', { sessionsDir });
+    expect(detailedLegacy.status).toBe('found');
+    if (detailedLegacy.status === 'found') {
+      expect(detailedLegacy.record.model).toBe('gemini-4-carbon');
+    }
+
+    const syncLegacy = resolveSessionRefSync('sess-legacy-only', { sessionsDir });
+    expect(syncLegacy.source).toBe('id');
+    expect(syncLegacy.anchor?.title).toBe('Legacy Only');
+
+    const map = await loadSessionPreviewMap(undefined, { sessionsDir });
+    expect(map.get('sess-legacy-only')?.title).toBe('Legacy Only');
+    expect(map.get('sess-override')?.title).toBe('New JSONL Title');
+
+    // Saving converts legacy .json to .jsonl and cleans up the old .json file
+    await saveSessionPreview(
+      {
+        sessionId: 'sess-legacy-only',
+        cwd: '/work/legacy',
+        title: 'Migrated JSONL Title',
+        preview: [],
+      },
+      { sessionsDir },
+    );
+    const afterSaveEntries = await readdir(sessionsDir);
+    expect(afterSaveEntries).toContain('sess-legacy-only.jsonl');
+    expect(afterSaveEntries).not.toContain('sess-legacy-only.json');
+
+    // Deleting removes legacy .json when present
+    await writeFile(
+      join(sessionsDir, 'sess-delete.json'),
+      JSON.stringify({
+        version: 1,
+        sessionId: 'sess-delete',
+        cwd: '/work/delete',
+        title: 'To Delete',
+        updatedAt: '2026-11-20T00:00:00.000Z',
+        preview: [],
+      }),
+      'utf8',
+    );
+    expect(await deleteSessionPreview('sess-delete', { sessionsDir })).toBe(true);
+    expect(await loadSessionPreview('sess-delete', { sessionsDir })).toBeNull();
+
+    // Corrupt primary .jsonl returns error instead of falling back to legacy .json
+    await writeFile(
+      join(sessionsDir, 'sess-corrupt.json'),
+      JSON.stringify({
+        version: 1,
+        sessionId: 'sess-corrupt',
+        cwd: '/work/corrupt',
+        title: 'Valid Legacy',
+        updatedAt: '2026-11-20T00:00:00.000Z',
+        preview: [],
+      }),
+      'utf8',
+    );
+    await writeFile(join(sessionsDir, 'sess-corrupt.jsonl'), '{ broken jsonl', 'utf8');
+    expect(await loadSessionPreviewDetailed('sess-corrupt', { sessionsDir })).toEqual({
+      status: 'error',
+    });
+    expect(await loadSessionPreview('sess-corrupt', { sessionsDir })).toBeNull();
+    expect(resolveSessionRefSync('sess-corrupt', { sessionsDir }).anchor).toBeUndefined();
   });
 });
 

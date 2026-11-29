@@ -1193,7 +1193,9 @@ export function computePickerData(
       if (query) {
         const nameM = fuzzyMatchText(agent.name, query);
         const descM = fuzzyMatchText(agent.description ?? '', query);
-        if (!nameM && !descM) continue;
+        const typeM = fuzzyMatchText(agent.agentType ?? '', query);
+        const modelM = fuzzyMatchText(agent.model ?? '', query);
+        if (!nameM && !descM && !typeM && !modelM) continue;
         hits = nameM?.hits ?? [];
       }
 
@@ -1204,12 +1206,17 @@ export function computePickerData(
         label: agent.name,
         icon: agent.kind === 'swarm' ? 'users' : 'agent',
         dot: agent.status ? resolveAgentStatusDot(agent.status) : undefined,
-        detail: agent.description || agent.model,
+        detail: agent.description || agent.outputPreview || agent.model,
         badges: [
           {
             text: agent.kind,
             tone: agent.kind === 'subagent' || agent.kind === 'swarm' ? 'accent' : 'muted',
           },
+          ...(agent.agentType &&
+          agent.agentType !== agent.kind &&
+          agent.agentType !== agent.name
+            ? [{ text: agent.agentType, tone: 'muted' as const }]
+            : []),
           ...(agent.status
             ? [{ text: agent.status, tone: resolveAgentStatusDot(agent.status) }]
             : []),
@@ -1768,6 +1775,11 @@ function renderPickerPreview(
       );
     }
 
+    const isSessionAgent = agent.kind === 'subagent' || agent.kind === 'swarm';
+    const hasDistinctOutput = Boolean(
+      agent.outputPreview && agent.outputPreview !== agent.description
+    );
+
     return (
       <col key="agents-pv" gap="sm">
         <text key="title" text={agent.name} role="omp.picker.title" />
@@ -1776,6 +1788,9 @@ function renderPickerPreview(
           layout="grid"
           items={[
             { k: [{ t: 'Kind', s: 'muted' }], v: agent.kind },
+            ...(agent.agentType
+              ? [{ k: [{ t: 'Type', s: 'muted' as const }], v: agent.agentType }]
+              : []),
             ...(agent.status
               ? [
                   {
@@ -1787,28 +1802,46 @@ function renderPickerPreview(
             ...(agent.model
               ? [{ k: [{ t: 'Model', s: 'muted' as const }], v: [{ t: agent.model, s: 'mono' as const }] }]
               : []),
+            ...(agent.workspace
+              ? [{ k: [{ t: 'Workspace', s: 'muted' as const }], v: agent.workspace }]
+              : []),
+            ...(agent.conversationId
+              ? [
+                  {
+                    k: [{ t: 'Conversation', s: 'muted' as const }],
+                    v: [{ t: agent.conversationId, s: 'mono' as const }],
+                  },
+                ]
+              : []),
             ...(agent.path
               ? [{ k: [{ t: 'Path', s: 'muted' as const }], v: formatPathSpans(agent.path) }]
               : []),
           ]}
         />
         {agent.description ? (
-          <section key="desc" head="Description">
+          <section key="desc" head={isSessionAgent ? 'Task' : 'Description'}>
             <md key="md" text={agent.description} />
           </section>
         ) : null}
-        <text
-          key="hint"
-          wrap="word"
-          spans={[
-            {
-              t: 'Runtime main-agent switching is not supported over ACP. Launch with ',
-              s: 'muted',
-            },
-            { t: 'agy --agent <name>', s: 'code' },
-            { t: ' for a custom main agent.', s: 'muted' },
-          ]}
-        />
+        {hasDistinctOutput && agent.outputPreview ? (
+          <section key="output" head="Output">
+            <md key="md" text={agent.outputPreview} />
+          </section>
+        ) : null}
+        {!isSessionAgent ? (
+          <text
+            key="hint"
+            wrap="word"
+            spans={[
+              {
+                t: 'Runtime main-agent switching is not supported over ACP. Launch with ',
+                s: 'muted',
+              },
+              { t: 'agy --agent <name>', s: 'code' },
+              { t: ' for a custom main agent.', s: 'muted' },
+            ]}
+          />
+        ) : null}
       </col>
     );
   }

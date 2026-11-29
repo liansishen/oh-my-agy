@@ -163,6 +163,7 @@ export function inferModelProvider(modelId: string): ModelProviderId {
   if (
     prefix === 'google' ||
     bare === 'gemini' ||
+    lower.startsWith('gemini-api://') ||
     (!prefix && bare === ORCHESTRATOR_PICKER_ID) ||
     bare.startsWith('gemini-') ||
     bare.startsWith('gemini_')
@@ -286,8 +287,12 @@ export interface AgentItem {
   readonly id: string;
   readonly name: string;
   readonly kind: 'builtin' | 'custom' | 'subagent' | 'swarm';
+  readonly agentType?: string;
   readonly description?: string;
+  readonly outputPreview?: string;
   readonly model?: string;
+  readonly workspace?: string;
+  readonly conversationId?: string;
   readonly status?: string;
   readonly path?: string;
 }

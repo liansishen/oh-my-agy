@@ -7,8 +7,10 @@ import type {
 } from '@stencil-hq/tern';
 import type { SettingsPageId } from '../commands/handlers';
 import {
+  DEFAULT_FULL_THOUGHT_LEVELS,
   isOrchestratorModelId,
   resolveOrchestratorRoleThoughtLevels,
+  resolveThoughtLevelsForModel,
 } from '../acp/model';
 import {
   AGY_ARTIFACT_REVIEW_POLICY_VALUES,
@@ -431,15 +433,24 @@ function buildPageSections(
       modelOptions.push({ value: config.default_model, label: config.default_model });
     }
 
+    const configuredModelThoughtChoices = config.default_model.trim()
+      ? resolveThoughtLevelsForModel(config.default_model, controls, state.modelThoughtLevels)
+      : [];
+    const fallbackThoughtChoices = (() => {
+      const merged = new Map<string, PrefsOption>();
+      for (const c of DEFAULT_FULL_THOUGHT_LEVELS) {
+        merged.set(c.value.toLowerCase(), { value: c.value, label: c.name });
+      }
+      for (const c of controls.availableThoughtLevels) {
+        merged.set(c.value.toLowerCase(), { value: c.value, label: c.name });
+      }
+      return [...merged.values()];
+    })();
     const thoughtOptions: PrefsOption[] = [
       { value: '', label: 'Inherit agy default' },
-      ...(controls.availableThoughtLevels.length > 0
-        ? controls.availableThoughtLevels.map(t => ({ value: t.value, label: t.name }))
-        : [
-            { value: 'low', label: 'Low' },
-            { value: 'medium', label: 'Medium' },
-            { value: 'high', label: 'High' },
-          ]),
+      ...(configuredModelThoughtChoices.length > 0
+        ? configuredModelThoughtChoices.map(t => ({ value: t.value, label: t.name }))
+        : fallbackThoughtChoices),
     ];
     if (
       config.default_thought &&
