@@ -46,6 +46,14 @@ const DEFAULT_FOUR_THOUGHT_LEVELS: readonly ConfigOptionChoice[] = [
   { value: "xhigh", name: "Extra" },
 ];
 
+export const DEFAULT_FULL_THOUGHT_LEVELS: readonly ConfigOptionChoice[] = [
+  { value: "low", name: "Low" },
+  { value: "medium", name: "Medium" },
+  { value: "high", name: "High" },
+  { value: "xhigh", name: "Extra" },
+  { value: "max", name: "Max" },
+];
+
 /** `/model` 选择框中用于代表全部 Orchestrator 变体的统一合并条目 ID */
 export const ORCHESTRATOR_PICKER_ID = "orchestrator";
 
@@ -362,6 +370,14 @@ export function resolveOrchestratorRoleThoughtLevels(
 }
 
 /**
+ * 判断模型 ID 是否为用户自定义模型 URL（如 `gemini-api://<base_url>/models/<model>`）。
+ */
+export function isCustomModelId(modelId: string | null | undefined): boolean {
+  if (!modelId) return false;
+  return /^[a-z][a-z0-9+.-]*:\/\//i.test(modelId.trim());
+}
+
+/**
  * 判断候选模型是否原生支持 4 档思考深度（`low / medium / high / xhigh`）。
  * 基于 `agy` 实测：仅 `neon` 与 `hydrogen` 系列（非 Orchestrator）支持 4 档，其余支持思考的模型为 3 档。
  */
@@ -430,9 +446,11 @@ export function resolveThoughtLevelsForModel(
     labelByValue.set(c.value.toLowerCase(), c.name);
   }
 
-  const baseList = modelSupportsFourThoughtLevels(targetId)
-    ? DEFAULT_FOUR_THOUGHT_LEVELS
-    : DEFAULT_THREE_THOUGHT_LEVELS;
+  const baseList = isCustomModelId(targetId)
+    ? DEFAULT_FULL_THOUGHT_LEVELS
+    : modelSupportsFourThoughtLevels(targetId)
+      ? DEFAULT_FOUR_THOUGHT_LEVELS
+      : DEFAULT_THREE_THOUGHT_LEVELS;
 
   return baseList.map((entry) => ({
     value: entry.value,

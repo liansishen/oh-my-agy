@@ -163,6 +163,7 @@ export function inferModelProvider(modelId: string): ModelProviderId {
   if (
     prefix === 'google' ||
     bare === 'gemini' ||
+    lower.startsWith('gemini-api://') ||
     (!prefix && bare === ORCHESTRATOR_PICKER_ID) ||
     bare.startsWith('gemini-') ||
     bare.startsWith('gemini_')

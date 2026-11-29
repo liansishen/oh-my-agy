@@ -27,7 +27,7 @@ import { formatQuotaResetClock, type ExecCommandFn } from '../src/ecosystem/cli'
 import { PreviewStore } from '../src/preview/store';
 import type { GitExecFn } from '../src/state/git_status';
 import { getTranscriptPath } from '../src/state/session_metrics';
-import { COMPLETION_LIST_PREFIX, EDITOR_NODE_ID } from '../src/state/store';
+import { COMPLETION_LIST_PREFIX, EDITOR_NODE_ID, inferModelProvider } from '../src/state/store';
 import { HIDE_CURSOR, SHOW_CURSOR } from '../src/termio/osc';
 import { SafeTermOutput } from '../src/termio/output';
 import {
@@ -41,6 +41,7 @@ import {
   WELCOME_LOGO_WIDTH,
 } from '../src/ui/assets';
 import { computePickerData } from '../src/ui/PickerView';
+import { computeSettingsData } from '../src/ui/SettingsView';
 import { SWARM_POSTS_LIST_PREFIX } from '../src/ui/SwarmBoardView';
 import { parseReadToolOutput } from '../src/ui/TranscriptView';
 
@@ -13945,6 +13946,94 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     expect(codeNode?.p['numbers']).toBe(true);
     expect(codeNode?.p['start']).toBe(42);
     expect(codeNode?.p['preview']).toEqual({ lines: 8 });
+
+    await ctx.shutdown();
+  });
+
+  test('agy 1.5.20: custom model URLs classify under Google provider and offer xhigh & max in /model and Settings defaults.thought', async () => {
+    const customUrl = 'gemini-api://generativelanguage.googleapis.com/models/custom-pro';
+    expect(inferModelProvider(customUrl)).toBe('google');
+
+    const customConfigOptions = [
+      {
+        id: 'model',
+        name: 'Model',
+        category: 'model',
+        type: 'select',
+        currentValue: 'gemini-4-carbon',
+        options: [
+          { value: 'gemini-4-carbon', name: 'Gemini 4 Carbon' },
+          { value: customUrl, name: 'Custom Pro' },
+        ],
+      },
+      {
+        id: 'thought_level',
+        name: 'Thought Level',
+        category: 'thought_level',
+        type: 'select',
+        currentValue: 'high',
+        options: [
+          { value: 'low', name: 'Low' },
+          { value: 'medium', name: 'Medium' },
+          { value: 'high', name: 'High' },
+        ],
+      },
+    ];
+
+    const ctx = await createTestController({
+      newSessionId: 'sess-custom-1520',
+      onRpc: (msg, h) => {
+        if (msg.method === 'session/new') {
+          h.newCount += 1;
+          h.reply(msg.id, {
+            sessionId: 'sess-custom-1520',
+            configOptions: customConfigOptions,
+          });
+          return true;
+        }
+      },
+    });
+    await ctx.boot();
+
+    await ctx.controller.submitInput('/model');
+    await waitFor(() => ctx.controller.store.getState().picker?.kind === 'model');
+    ctx.controller.store.setPickerSelected(customUrl);
+    await waitFor(() => ctx.controller.store.getState().picker?.selectedId === customUrl);
+
+    const pickerData = computePickerData(
+      ctx.controller.store.getState(),
+      ctx.controller.store.getState().picker!,
+      []
+    );
+    expect(pickerData.level?.steps.map(s => s.id)).toEqual([
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+      'max',
+    ]);
+    expect(pickerData.items.find(i => i.id === customUrl)?.mark?.seed).toBe('google');
+    ctx.controller.store.closePicker();
+
+    await ctx.controller.submitInput('/settings defaults');
+    await waitFor(() => ctx.controller.store.getState().settings?.page === 'defaults');
+    const settingsData = computeSettingsData(
+      ctx.controller.store.getState(),
+      ctx.controller.store.getState().settings!,
+      DEFAULT_CONFIG
+    );
+    const defaultThoughtRow = settingsData.rowById.get('defaults.thought');
+    expect(defaultThoughtRow?.control.k).toBe('choice');
+    if (defaultThoughtRow?.control.k === 'choice') {
+      expect(defaultThoughtRow.control.options.map(o => o.value)).toEqual([
+        '',
+        'low',
+        'medium',
+        'high',
+        'xhigh',
+        'max',
+      ]);
+    }
 
     await ctx.shutdown();
   });
