@@ -3521,4 +3521,93 @@ describe('P0/P1 commands, semantic icons, completion popup & state machine', () 
     expect(replayTool.outputText).toBe('Showing lines 1-1 of 1\n1: export const ok = true;');
     expect(replayTool.tookMs).toBe(3500);
   });
+
+  test('keeps 3 parallel agy invoke_subagent calls with JSON conversationId running and settles them via markdown Message / exactIdOnly sync without affecting unlabeled jobs', () => {
+    let clock = 800_000;
+    const app = new AppStore({ now: () => (clock += 50) });
+    const { transcript } = app;
+
+    transcript.beginUserTurn('Audit tray via 3 parallel subagents');
+    app.setStreaming(true);
+
+    // Unrelated unlabeled running run_command that must remain untouched by exactIdOnly subagent completion
+    transcript.applySessionUpdate({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'tc-unlabeled-cmd',
+      name: 'run_command',
+      kind: 'execute',
+      status: 'completed',
+      rawInput: { CommandLine: 'sleep 20' },
+      rawOutput: { output: 'Command is running in the background' },
+    });
+
+    const roles = ['UI Layout Reviewer', 'State Wave Reviewer', 'Controller Route Reviewer'];
+    const convIds = [
+      '9d9ccfb9-84be-4b15-8d08-71c1b446bb22',
+      'c01ac7f2-83b6-4b40-a35e-74dff295306e',
+      'fe569c40-0a1c-4f2a-a2e5-4bfdb3157591',
+    ];
+
+    for (let i = 0; i < 3; i++) {
+      const id = `tc-par-sub-${i + 1}`;
+      transcript.applySessionUpdate({
+        sessionUpdate: 'tool_call',
+        toolCallId: id,
+        name: 'invoke_subagent',
+        kind: 'other',
+        status: 'in_progress',
+        title: 'invoke_subagent',
+        rawInput: {
+          Role: JSON.stringify(roles[i]),
+          TypeName: JSON.stringify('research'),
+          Model: JSON.stringify('inherit'),
+          Prompt: JSON.stringify(`Audit part ${i + 1}`),
+        },
+      });
+      transcript.applySessionUpdate({
+        sessionUpdate: 'tool_call_update',
+        toolCallId: id,
+        status: 'completed',
+        rawOutput: {
+          output: [
+            'Created At: 2026-12-03T14:48:55+08:00',
+            'Completed At: 2026-12-03T14:49:00+08:00',
+            'Created the following subagent:',
+            JSON.stringify({ conversationId: convIds[i], workspaceUris: ['file:///repo'] }, null, 2),
+            'The subagent will send you a message when it has completed its task or requires guidance. There is no need to poll for its response.',
+          ].join('\n'),
+        },
+      });
+    }
+
+    transcript.finishActiveTurn('end_turn');
+    app.setStreaming(false);
+
+    const runningSnap = transcript.getBackgroundJobsSnapshot();
+    expect(runningSnap.runningSubagentCount).toBe(3);
+    expect(runningSnap.runningJobCount).toBe(1);
+    expect(transcript.turns[0]!.agents.map(a => a.name)).toEqual(roles);
+    expect(transcript.turns[0]!.agents.map(a => a.conversationId)).toEqual(convIds);
+    expect(transcript.turns[0]!.agents.every(a => a.status === 'running')).toBe(true);
+
+    // 1. Settle first subagent via real markdown `[Message]` notice mentioning `'cancelled'`/`'failed'` in prose (must still settle as `done`)
+    transcript.applySessionUpdate({
+      sessionUpdate: 'notice',
+      level: 'info',
+      message: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-03T06:49:32Z sender=${convIds[0]} priority=MESSAGE_PRIORITY_HIGH content=- **Tray Card & Peek structure**: Verified subagent paths for 'done', 'failed', and 'cancelled'.\n</SYSTEM_MESSAGE>`,
+    });
+    expect(transcript.getBackgroundJobsSnapshot().runningSubagentCount).toBe(2);
+    expect(transcript.turns[0]!.agents[0]?.status).toBe('done');
+
+    // 2. Settle second & third via exactIdOnly transcript records + verify an unmatched exactIdOnly does NOT touch `tc-unlabeled-cmd`
+    transcript.syncTranscriptBackgroundTasks([
+      { taskId: 'unknown-conv-id', stepIndex: 90, status: 'completed', exactIdOnly: true, endedAt: 805_000 },
+      { taskId: convIds[1]!, stepIndex: 91, status: 'completed', exactIdOnly: true, endedAt: 806_000 },
+      { taskId: convIds[2]!, stepIndex: 92, status: 'completed', exactIdOnly: true, endedAt: 807_000 },
+    ]);
+    const finalSnap = transcript.getBackgroundJobsSnapshot();
+    expect(finalSnap.runningSubagentCount).toBe(0);
+    expect(finalSnap.runningJobCount).toBe(1);
+    expect(transcript.turns[0]!.agents.every(a => a.status === 'done')).toBe(true);
+  });
 });

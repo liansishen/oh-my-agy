@@ -79,6 +79,7 @@ import {
   type PreviewMessageSummary,
   type TranscriptUpdateOutcome,
 } from './transcript';
+import type { TapeView, TrayEvent, TrayViewSnapshot } from './tray';
 
 export type { SessionTitleSource, SettingsPageId };
 
@@ -102,6 +103,7 @@ export function normalizeSessionTitle(raw: string | null | undefined): string | 
 export type FocusMode =
   | 'editor'
   | 'picker'
+  | 'tape'
   | 'swarm'
   | 'git'
   | 'questions'
@@ -234,9 +236,23 @@ export interface SettingsPanelState {
   dirtyCount: number;
 }
 
-export type InfoOverlayKind = 'status' | 'context' | 'usage' | 'logout_confirm' | 'jobs';
+export type InfoOverlayKind = 'status' | 'context' | 'usage' | 'logout_confirm' | 'jobs' | 'subagent';
 
 export type { UsageQuotaBucket, UsageQuotaGroup, UsageQuotaSnapshot } from '../ecosystem/cli';
+
+export interface SubagentViewerDetail {
+  readonly ref: string;
+  readonly name: string;
+  readonly status: 'queued' | 'running' | 'done' | 'failed' | 'stopped';
+  readonly agentType?: string;
+  readonly model?: string;
+  readonly stats?: string;
+  readonly task?: string;
+  readonly durationMs?: number;
+  readonly toolCount?: number;
+  readonly tail: readonly TrayEvent[];
+  readonly outputPreview?: string;
+}
 
 export interface InfoOverlayState {
   readonly kind: InfoOverlayKind;
@@ -245,6 +261,7 @@ export interface InfoOverlayState {
   readonly contextBreakdown?: ContextBreakdown;
   readonly message?: string;
   readonly selectedJobId?: string;
+  readonly subagentDetail?: SubagentViewerDetail;
   readonly quotaLoading?: boolean;
   readonly quotaError?: string;
   readonly quota?: UsageQuotaSnapshot | null;
@@ -504,6 +521,10 @@ export interface AppState {
   readonly hour12: boolean;
   readonly supportsAside: boolean;
   readonly supportsPrefs: boolean;
+  readonly supportsTray: boolean;
+  readonly traySnapshot: TrayViewSnapshot | null;
+  readonly tapeOpen: boolean;
+  readonly tapeView: TapeView | null;
   readonly welcomeLogoBlobId?: string;
   /** Pixel bee SVG blob IDs for HUD pill, swarm animation, and member cards. */
   readonly beeHudBlobId?: string;
@@ -558,6 +579,7 @@ export interface AppStoreOptions {
   readonly hour12?: boolean;
   readonly supportsAside?: boolean;
   readonly supportsPrefs?: boolean;
+  readonly supportsTray?: boolean;
   readonly welcomeLogoBlobId?: string;
   readonly showThinking?: boolean;
   readonly expandAllTools?: boolean;
@@ -670,6 +692,10 @@ export class AppStore {
   private _hour12: boolean;
   private _supportsAside: boolean;
   private _supportsPrefs: boolean;
+  private _supportsTray: boolean;
+  private _traySnapshot: TrayViewSnapshot | null = null;
+  private _tapeOpen = false;
+  private _tapeView: TapeView | null = null;
   private _welcomeLogoBlobId: string | undefined;
   private _beeHudBlobId: string | undefined;
   private _beeActiveBlobId: string | undefined;
@@ -723,6 +749,7 @@ export class AppStore {
     this._hour12 = options.hour12 ?? false;
     this._supportsAside = options.supportsAside ?? false;
     this._supportsPrefs = options.supportsPrefs ?? true;
+    this._supportsTray = options.supportsTray ?? false;
     this._welcomeLogoBlobId = options.welcomeLogoBlobId;
     this._showThinking = options.showThinking ?? true;
     this._expandAllTools = options.expandAllTools ?? false;
@@ -840,6 +867,56 @@ export class AppStore {
       this._settingsFocused = true;
     }
     this.emit();
+  }
+
+  setSupportsTray(supportsTray: boolean): void {
+    if (this._supportsTray === supportsTray) return;
+    this._supportsTray = supportsTray;
+    if (!supportsTray) {
+      this._traySnapshot = null;
+      this._tapeOpen = false;
+      this._tapeView = null;
+    }
+    this.emit();
+  }
+
+  setTraySnapshot(snapshot: TrayViewSnapshot | null): void {
+    if (this._traySnapshot === null && snapshot === null) return;
+    if (
+      this._traySnapshot !== null &&
+      snapshot !== null &&
+      this._traySnapshot.revisionKey === snapshot.revisionKey
+    ) {
+      return;
+    }
+    this._traySnapshot = snapshot;
+    this.emit();
+  }
+
+  openTape(view: TapeView): void {
+    this._picker = null;
+    this._swarmBoardOpen = false;
+    this._gitOverlay = null;
+    this._helpOpen = false;
+    this._infoOverlay = null;
+    this._completion = EMPTY_COMPLETION;
+    this._tapeOpen = true;
+    this._tapeView = view;
+    this.emit();
+  }
+
+  updateTapeView(view: TapeView): void {
+    if (!this._tapeOpen) return;
+    this._tapeView = view;
+    this.emit();
+  }
+
+  closeTape(): boolean {
+    if (!this._tapeOpen) return false;
+    this._tapeOpen = false;
+    this._tapeView = null;
+    this.emit();
+    return true;
   }
 
   setWelcomeLogoBlobId(blobId: string | undefined): void {
@@ -1026,6 +1103,7 @@ export class AppStore {
    */
   getFocusMode(): FocusMode {
     if (this._picker !== null) return 'picker';
+    if (this._tapeOpen) return 'tape';
     if (this._swarmBoardOpen) return 'swarm';
     if (this._gitOverlay !== null) return 'git';
     if (this._infoOverlay !== null) return 'info';
@@ -1054,6 +1132,7 @@ export class AppStore {
     }
     if (
       mode === 'picker' ||
+      mode === 'tape' ||
       mode === 'swarm' ||
       mode === 'help' ||
       mode === 'info' ||
@@ -1086,7 +1165,7 @@ export class AppStore {
       }
       return null;
     }
-    if (mode === 'picker' || mode === 'swarm' || mode === 'help' || mode === 'info') {
+    if (mode === 'picker' || mode === 'tape' || mode === 'swarm' || mode === 'help' || mode === 'info') {
       return null;
     }
 
@@ -1178,6 +1257,10 @@ export class AppStore {
       hour12: this._hour12,
       supportsAside: this._supportsAside,
       supportsPrefs: this._supportsPrefs,
+      supportsTray: this._supportsTray,
+      traySnapshot: this._traySnapshot,
+      tapeOpen: this._tapeOpen,
+      tapeView: this._tapeView,
       ...(this._welcomeLogoBlobId ? { welcomeLogoBlobId: this._welcomeLogoBlobId } : {}),
       ...(this._beeHudBlobId ? { beeHudBlobId: this._beeHudBlobId } : {}),
       ...(this._beeActiveBlobId ? { beeActiveBlobId: this._beeActiveBlobId } : {}),
@@ -1551,6 +1634,9 @@ export class AppStore {
     this._swarmBoardQuery = '';
     this._swarmBoardSelectedSeq = null;
     this._swarmBoardFollow = true;
+    this._traySnapshot = null;
+    this._tapeOpen = false;
+    this._tapeView = null;
     if (!options.keepCommands) {
       this.commands.setAcpCommands([]);
     }
@@ -1583,6 +1669,8 @@ export class AppStore {
     dirtyCount?: number;
   } = {}): SettingsPanelState {
     this._picker = null;
+    this._tapeOpen = false;
+    this._tapeView = null;
     this._swarmBoardOpen = false;
     this._gitOverlay = null;
     this._helpOpen = false;
@@ -1667,12 +1755,15 @@ export class AppStore {
       contextBreakdown?: ContextBreakdown;
       message?: string;
       selectedJobId?: string;
+      subagentDetail?: SubagentViewerDetail;
       quotaLoading?: boolean;
       quotaError?: string;
       quota?: UsageQuotaSnapshot | null;
     } = {},
   ): InfoOverlayState {
     this._picker = null;
+    this._tapeOpen = false;
+    this._tapeView = null;
     this._swarmBoardOpen = false;
     this._gitOverlay = null;
     this._helpOpen = false;
@@ -1694,6 +1785,7 @@ export class AppStore {
           : {}),
       ...(data.message !== undefined ? { message: data.message } : {}),
       ...(defaultJobId !== undefined ? { selectedJobId: defaultJobId } : {}),
+      ...(data.subagentDetail !== undefined ? { subagentDetail: data.subagentDetail } : {}),
       ...(kind === 'usage'
         ? {
             quotaLoading: data.quotaLoading ?? false,
@@ -1823,6 +1915,8 @@ export class AppStore {
         )
       : undefined;
 
+    this._tapeOpen = false;
+    this._tapeView = null;
     this._swarmBoardOpen = false;
     this._gitOverlay = null;
     this._helpOpen = false;
@@ -2163,6 +2257,8 @@ export class AppStore {
     snapshot?: SwarmBoardSnapshot | null;
   } = {}): void {
     this._picker = null;
+    this._tapeOpen = false;
+    this._tapeView = null;
     this._gitOverlay = null;
     this._helpOpen = false;
     this._infoOverlay = null;
@@ -2173,6 +2269,7 @@ export class AppStore {
     }
     if (options.filterAgent !== undefined) {
       this._swarmBoardFilterAgent = options.filterAgent;
+      this._swarmBoardSelectedSeq = null;
     }
     if (options.follow !== undefined) {
       this._swarmBoardFollow = options.follow;
@@ -2444,6 +2541,8 @@ export class AppStore {
 
   openHelp(): void {
     this._picker = null;
+    this._tapeOpen = false;
+    this._tapeView = null;
     this._swarmBoardOpen = false;
     this._gitOverlay = null;
     this._infoOverlay = null;
@@ -2458,6 +2557,8 @@ export class AppStore {
 
   openGitOverlay(): void {
     this._picker = null;
+    this._tapeOpen = false;
+    this._tapeView = null;
     this._swarmBoardOpen = false;
     this._infoOverlay = null;
     this._helpOpen = false;

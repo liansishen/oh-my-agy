@@ -1084,8 +1084,11 @@ export function extractToolOutputText(rawOutput: unknown): string | undefined {
     return undefined;
   }
   const rec = rawOutput as Record<string, unknown>;
-  if (typeof rec.output === "string" && rec.output.length > 0) {
-    return rec.output;
+  for (const key of ["output", "Output", "result", "Result", "response", "Response"] as const) {
+    const val = rec[key];
+    if (typeof val === "string" && val.length > 0) {
+      return val;
+    }
   }
   const parts: string[] = [];
   if (typeof rec.stdout === "string" && rec.stdout.length > 0) {
@@ -1111,6 +1114,9 @@ export function extractToolOutputText(rawOutput: unknown): string | undefined {
   }
   if (typeof rec.text === "string" && rec.text.length > 0) {
     return rec.text;
+  }
+  if (typeof rec.content === "string" && rec.content.length > 0) {
+    return rec.content;
   }
   if (Array.isArray(rec.content)) {
     const joined: string[] = [];

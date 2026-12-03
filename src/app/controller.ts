@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
   connect,
+  type ActionEvent,
   type EditEvent,
   type ErrorEvent,
   type FocusEvent,
@@ -138,7 +139,13 @@ import {
   type ResumeSessionEntry,
   type SessionTitleSource,
   type SkillItem,
+  type SubagentViewerDetail,
 } from '../state/store';
+import {
+  SubagentActivityWatcher,
+  type WatchedConversationTarget,
+  type WatchedJobLogTarget,
+} from '../state/subagent_watcher';
 import {
   applyTodoOperation,
   areAllTodosFinished,
@@ -160,8 +167,19 @@ import {
 import {
   buildElicitationContent,
   type AttachmentItem,
+  type BackgroundJobItem,
   type PlanState,
+  type SubagentEntry,
 } from '../state/transcript';
+import {
+  buildTapeView,
+  buildTraySnapshot,
+  extractJobLogPath,
+  formatTrayModelLabel,
+  TrayMemory,
+  type TrayAgentItem,
+  type TrayEvent,
+} from '../state/tray';
 import {
   loadSwarmBoard,
   watchSwarmBoard,
@@ -186,7 +204,7 @@ import {
   getSwarmBeeAssets,
   WELCOME_LOGO_STYLESHEET,
 } from '../ui/assets';
-import { resolveOrbitSwarmBees } from '../ui/ComposerView';
+import { ENABLE_SWARM_ORBIT_FX, resolveOrbitSwarmBees } from '../ui/ComposerView';
 import { computePickerData } from '../ui/PickerView';
 import { RenderScheduler } from '../ui/scheduler';
 import { computeSettingsData, SETTINGS_PAGES } from '../ui/SettingsView';
@@ -691,6 +709,9 @@ export class AppController {
   #backgroundDoneTimer: ReturnType<typeof setTimeout> | undefined = undefined;
   #toolWatchTimer: ReturnType<typeof setInterval> | undefined = undefined;
   #lastWatchedRunningJobs = -1;
+  #trayMemory = new TrayMemory();
+  #subagentWatcher: SubagentActivityWatcher;
+  #tapeTimer: ReturnType<typeof setInterval> | undefined = undefined;
   #replayDrainActive = false;
   #replayDrainResolve: (() => void) | null = null;
   #replayDrainReject: ((err: Error) => void) | null = null;
@@ -754,6 +775,15 @@ export class AppController {
       ...(this.#baseBrainDir ? { baseBrainDir: this.#baseBrainDir } : {}),
       now: this.#now,
     });
+    this.#subagentWatcher = new SubagentActivityWatcher({
+      ...(this.#baseBrainDir ? { pathOpts: { baseBrainDir: this.#baseBrainDir } } : {}),
+      now: this.#now,
+      onChange: () => {
+        if (!this.#shuttingDown) {
+          this.#refreshTray(true);
+        }
+      },
+    });
 
     const initialCwd = options.cwd ?? process.cwd();
     this.#fileIndexer = options.fileIndexer ?? new WorkspaceFileIndexer(initialCwd);
@@ -783,6 +813,7 @@ export class AppController {
       recentModels: this.#config.recent_models,
       hour12: this.session.caps.hour12,
       supportsAside: this.session.caps.features.includes('aside'),
+      supportsTray: this.session.caps.features.includes('tray'),
       supportsPrefs:
         this.session.caps.kinds.length === 0 || this.session.caps.kinds.includes('prefs'),
       welcomeLogoBlobId: initialWelcomeLogoBlobId,
@@ -931,7 +962,8 @@ export class AppController {
   #syncSwarmFxStylesheet(features: readonly string[] = this.session.caps.features): void {
     const supportsStyles = features.includes('styles');
     const state = this.store.getState();
-    const orbitBees = supportsStyles ? resolveOrbitSwarmBees(state) : [];
+    const orbitBees =
+      ENABLE_SWARM_ORBIT_FX && supportsStyles ? resolveOrbitSwarmBees(state) : [];
 
     if (orbitBees.length > 0) {
       const nextSig = orbitBees.map(b => (b.isWorking ? 'W' : 'S')).join(',');
@@ -1044,12 +1076,14 @@ export class AppController {
     this.#clearDoneIdleTimer();
     this.#clearBackgroundDoneTimer();
     this.#clearToolWatchTimer();
+    this.#clearTapeTimer();
     this.#clearTodoAutoClearTimer();
     this.#todoServer?.dispose();
     this.#todoServer = null;
     this.#cancelReplayDrain();
     this.#cancelPendingReplayedServerRequests();
     this.#stopSwarmWatcher();
+    this.#subagentWatcher.dispose();
     this.#gitProbePendingForce = false;
     this.#metricsTracker.setSession(null);
     this.#lastTpsStoreFlushAt = 0;
@@ -1211,6 +1245,9 @@ export class AppController {
     this.#lifecycle = { phase: 'idle', epoch: nextEpoch };
     this.#todoServer?.revokeSessionRoute();
     if (options.resetStore) {
+      this.#clearTapeTimer();
+      this.#trayMemory.reset();
+      this.#subagentWatcher.reset();
       this.store.resetSessionState({ keepCommands: true });
       this.#lastAutoSessionTitle = null;
       this.#syncTerminalTitle();
@@ -1239,8 +1276,11 @@ export class AppController {
     this.#stopSwarmWatcher();
     this.#clearBackgroundDoneTimer();
     this.#clearToolWatchTimer();
+    this.#clearTapeTimer();
     this.#clearDoneIdleTimer();
     this.#clearTodoAutoClearTimer();
+    this.#trayMemory.reset();
+    this.#subagentWatcher.reset();
     this.#todoExpanded = false;
     this.#todoHudDismissed = false;
     this.#pendingTodoSyncReminder = null;
@@ -2230,6 +2270,7 @@ export class AppController {
         ) {
           this.#metricsTracker.pauseForTools();
         }
+        this.#refreshTray(false);
         this.#syncToolWatchTimer();
       } else if (update.sessionUpdate === 'notice') {
         const noticeText = extractNoticeText(update);
@@ -2252,6 +2293,7 @@ export class AppController {
             this.osc.setStatusIdle();
           }
         }
+        this.#refreshTray(false);
         this.#syncToolWatchTimer();
       }
 
@@ -2621,13 +2663,19 @@ export class AppController {
       return;
     }
     if (event.ev === 'features') {
+      const nextSupportsTray = event.features.includes('tray');
       this.store.setSupportsAside(event.features.includes('aside'));
+      this.store.setSupportsTray(nextSupportsTray);
+      if (!nextSupportsTray) {
+        this.#subagentWatcher.reset();
+      }
       this.store.setWelcomeLogoBlobId(
         this.#uploadWelcomeLogo(this.session.caps.dark, event.features)
       );
       this.#syncAllBeeBlobs(this.session.caps.dark, event.features);
       this.#syncWelcomeLogoStylesheet(event.features);
       this.#syncSwarmFxStylesheet(event.features);
+      this.#refreshTray(false);
       this.scheduler.renderNow();
       this.syncFocus();
       this.osc.reassertCursorHidden();
@@ -2654,6 +2702,30 @@ export class AppController {
     if (event.ev === 'motion') {
       this.scheduler.renderNow();
       return;
+    }
+    if (event.ev === 'action') {
+      const actionEv = event as ActionEvent;
+      let act = actionEv.act;
+      let ref = typeof actionEv.value === 'string' ? actionEv.value : '';
+      if (ref === '') {
+        const eq = act.indexOf('=');
+        if (eq >= 0) {
+          ref = act.slice(eq + 1);
+          act = act.slice(0, eq);
+        }
+      }
+      if (
+        act === 'tray.open' ||
+        act === 'tray.peek' ||
+        act === 'tray.thread' ||
+        act === 'tray.dismiss' ||
+        act === 'fleet.tape' ||
+        act === 'agents.open' ||
+        act === 'jobs.open'
+      ) {
+        this.#handleTrayAction(act, ref);
+        return;
+      }
     }
   }
 
@@ -2726,6 +2798,7 @@ export class AppController {
       !key.meta &&
       !state.isBusy &&
       !state.picker &&
+      !state.tapeOpen &&
       !state.swarmBoardOpen &&
       !state.gitOverlay &&
       !state.infoOverlay &&
@@ -2741,6 +2814,14 @@ export class AppController {
     // Priority 2a: Modal <picker>
     if (state.picker) {
       await this.#handlePickerKey(key);
+      return;
+    }
+
+    // Priority 2a+: Modal Work Tape overlay (`omp.overlay.tape`)
+    if (state.tapeOpen) {
+      if (name === 'escape' || (name === 'q' && !key.ctrl && !key.alt && !key.meta)) {
+        this.#closeTape(true);
+      }
       return;
     }
 
@@ -4180,6 +4261,7 @@ export class AppController {
     const endedSnap = this.#metricsTracker.endStreamTurn();
     this.#applySessionMetricsSnapshot(endedSnap);
     this.store.setStreaming(false);
+    this.#refreshTray(false);
     this.#syncToolWatchTimer();
     if (!this.store.isBusy) {
       this.#pendingBackgroundDone = false;
@@ -4278,6 +4360,7 @@ export class AppController {
         this.#workingStartedAt = this.#now();
       }
       this.osc.setStatusWorking();
+      this.#refreshTray(false);
       this.scheduler.renderNow();
 
       const runPrompt = async (): Promise<void> => {
@@ -4421,6 +4504,7 @@ export class AppController {
           }
 
           // Flush final non-streaming frame & settle turn BEFORE emitting OSC 7501 `state=done`
+          this.#refreshTray(false);
           this.scheduler.renderNow();
           if (!stillBusy && finishedTurn) {
             this.scheduler.settleTurn(finishedTurn.index);
@@ -4675,6 +4759,7 @@ export class AppController {
     }
 
     this.#clearToolWatchTimer();
+    this.#refreshTray(false);
     this.scheduler.renderNow();
     this.syncFocus();
   }
@@ -4717,6 +4802,7 @@ export class AppController {
     this.store.pushToast(`Detached "${detached.label}" as background daemon`, 'info', {
       ttl: 2500,
     });
+    this.#refreshTray(false);
     this.scheduler.renderNow();
   }
 
@@ -4912,6 +4998,7 @@ export class AppController {
     }
 
     this.store.setSwarmSnapshot(snapshot, { fromInitialLoad: options.fromInitialLoad });
+    this.#refreshTray(false);
     this.#syncSwarmFxStylesheet();
     this.#reconcileBackgroundActivity(prevBusy);
 
@@ -4928,11 +5015,15 @@ export class AppController {
     this.scheduler.renderNow();
   }
 
-  async #openSwarmBoard(initialQuery: string): Promise<void> {
+  async #openSwarmBoard(
+    initialQuery: string,
+    options: { readonly filterAgent?: string | null } = {},
+  ): Promise<void> {
     this.#pickerLoadToken += 1;
 
     this.store.openSwarmBoard({
       query: initialQuery,
+      ...(options.filterAgent !== undefined ? { filterAgent: options.filterAgent } : {}),
       follow: true,
     });
 
@@ -4955,6 +5046,245 @@ export class AppController {
     if (!this.store.closeSwarmBoard()) return;
     this.scheduler.renderNow();
     this.syncFocus();
+  }
+
+  #clearTapeTimer(): void {
+    if (this.#tapeTimer !== undefined) {
+      clearInterval(this.#tapeTimer);
+      this.#tapeTimer = undefined;
+    }
+  }
+
+  #refreshTray(scheduleRender = true): boolean {
+    const state = this.store.getState();
+    if (!state.supportsTray) {
+      if (state.traySnapshot !== null) {
+        this.store.setTraySnapshot(null);
+      }
+      if (state.tapeOpen) {
+        this.#closeTape(false);
+      }
+      return false;
+    }
+
+    const turns = this.store.transcript.turns;
+    const jobs = this.store.transcript.getBackgroundJobsSnapshot();
+    const jobLogPaths = new Map<string, string>();
+    for (const rec of this.#metricsTracker.getTranscriptBackgroundTasks()) {
+      if (rec.logPath) {
+        jobLogPaths.set(rec.taskId, rec.logPath);
+      }
+    }
+
+    const convTargets = new Map<string, boolean>();
+    const setConvTarget = (conversationId: string | undefined, active: boolean): void => {
+      if (!conversationId) return;
+      const prev = convTargets.get(conversationId) ?? false;
+      convTargets.set(conversationId, prev || active);
+    };
+
+    if (state.swarmSnapshot) {
+      const isSwarmActive = state.swarmSnapshot.isSwarmActive;
+      for (const member of state.swarmSnapshot.members) {
+        if (member.role === 'coordinator' || member.name === 'coordinator') continue;
+        setConvTarget(
+          member.conversationId,
+          member.status === 'working' || (member.status === 'waiting' && isSwarmActive),
+        );
+      }
+    }
+    for (const turn of turns) {
+      for (const ag of turn.agents) {
+        if (ag.kind !== 'subagent') continue;
+        setConvTarget(ag.conversationId, ag.status === 'running' || ag.status === 'pending');
+      }
+    }
+    for (const job of jobs.all) {
+      if (job.agentKind === 'subagent') {
+        setConvTarget(job.conversationId, job.status === 'running');
+      }
+    }
+
+    const watchedConversations: WatchedConversationTarget[] = Array.from(
+      convTargets.entries(),
+      ([conversationId, active]) => ({ conversationId, active }),
+    );
+    const watchedJobLogs: WatchedJobLogTarget[] = [];
+    for (const job of jobs.all) {
+      if (
+        job.agentId !== undefined ||
+        !job.isDetached ||
+        job.status === 'cancelled' ||
+        (job.replayed && job.status !== 'running')
+      ) {
+        continue;
+      }
+      const logPath = extractJobLogPath(job, jobLogPaths);
+      if (!logPath) continue;
+      watchedJobLogs.push({
+        jobId: job.id,
+        logPath,
+        active: job.status === 'running',
+      });
+    }
+    this.#subagentWatcher.syncTargets(watchedConversations, watchedJobLogs);
+
+    const next = buildTraySnapshot(
+      {
+        swarmSnapshot: state.swarmSnapshot,
+        turns,
+        jobs,
+        isStreaming: state.isStreaming,
+        mainModelId: state.controls.currentModelId ?? undefined,
+        mainUsageSize: state.usage?.size,
+        watcher: this.#subagentWatcher,
+        jobLogPaths,
+        commandSummaries: this.#metricsTracker.getCommandSummaries(),
+        now: this.#now(),
+      },
+      this.#trayMemory,
+    );
+    const changed = state.traySnapshot?.revisionKey !== next.revisionKey;
+    if (changed) {
+      this.store.setTraySnapshot(next);
+    }
+    if (state.tapeOpen) {
+      const tapeView = buildTapeView(next, this.#subagentWatcher, jobs, this.#now());
+      this.store.updateTapeView(tapeView);
+    }
+    if (scheduleRender && changed) {
+      this.scheduler.markDirty();
+    }
+    return changed;
+  }
+
+  #openTape(): void {
+    this.#pickerLoadToken += 1;
+    this.#refreshTray(false);
+    const state = this.store.getState();
+    const turns = this.store.transcript.turns;
+    const jobs = this.store.transcript.getBackgroundJobsSnapshot();
+    const snap =
+      state.traySnapshot ??
+      buildTraySnapshot(
+        {
+          swarmSnapshot: state.swarmSnapshot,
+          turns,
+          jobs,
+          isStreaming: state.isStreaming,
+          mainModelId: state.controls.currentModelId ?? undefined,
+          mainUsageSize: state.usage?.size,
+          watcher: this.#subagentWatcher,
+          commandSummaries: this.#metricsTracker.getCommandSummaries(),
+          now: this.#now(),
+        },
+        this.#trayMemory,
+      );
+    const view = buildTapeView(snap, this.#subagentWatcher, jobs, this.#now());
+    this.store.openTape(view);
+    this.#clearTapeTimer();
+    this.#tapeTimer = setInterval(() => {
+      if (this.#shuttingDown || !this.store.getState().tapeOpen) {
+        this.#clearTapeTimer();
+        return;
+      }
+      const curState = this.store.getState();
+      const curSnap = curState.traySnapshot;
+      if (!curSnap) return;
+      const curJobs = this.store.transcript.getBackgroundJobsSnapshot();
+      this.store.updateTapeView(buildTapeView(curSnap, this.#subagentWatcher, curJobs, this.#now()));
+      this.scheduler.markDirty();
+    }, 1000);
+    this.scheduler.renderNow();
+    this.syncFocus();
+  }
+
+  #closeTape(render = true): void {
+    this.#clearTapeTimer();
+    const closed = this.store.closeTape();
+    if (closed && render) {
+      this.scheduler.renderNow();
+      this.syncFocus();
+    }
+  }
+
+  #handleTrayAction(rawAct: string, rawRef: string): void {
+    let act = rawAct;
+    let ref = rawRef;
+    if (ref === '') {
+      const eq = act.indexOf('=');
+      if (eq >= 0) {
+        ref = act.slice(eq + 1);
+        act = act.slice(0, eq);
+      }
+    }
+
+    if (act === 'fleet.tape') {
+      if (ref === 'off' || ref === 'close') {
+        this.#closeTape(true);
+      } else if (ref === 'on' || ref === 'open') {
+        this.#openTape();
+      } else if (this.store.getState().tapeOpen) {
+        this.#closeTape(true);
+      } else {
+        this.#openTape();
+      }
+      return;
+    }
+
+    if (act === 'agents.open') {
+      this.#closeTape(false);
+      if (this.store.getState().hasSwarm) {
+        void this.#openSwarmBoard('');
+      } else {
+        void this.#openPicker('agents', '', { scope: 'session' });
+      }
+      return;
+    }
+
+    if (act === 'jobs.open') {
+      this.#closeTape(false);
+      this.#openInfoOverlay('jobs');
+      return;
+    }
+
+    if (act === 'tray.dismiss') {
+      if (ref) {
+        this.#trayMemory.dismissed.add(ref);
+      }
+      if (this.#trayMemory.peekRef === ref) {
+        this.#trayMemory.peekRef = undefined;
+      }
+      this.#refreshTray(false);
+      this.scheduler.renderNow();
+      return;
+    }
+
+    if (act === 'tray.peek') {
+      if (ref && this.store.getState().tapeOpen) {
+        this.#closeTape(false);
+      }
+      this.#trayMemory.peekRef =
+        !ref || this.#trayMemory.peekRef === ref ? undefined : ref;
+      this.#refreshTray(false);
+      this.scheduler.renderNow();
+      return;
+    }
+
+    if (act === 'tray.open' || act === 'tray.thread') {
+      this.#closeTape(false);
+      this.#trayMemory.peekRef = undefined;
+      this.#refreshTray(false);
+      if (ref.startsWith('job:')) {
+        this.#openInfoOverlay('jobs', { selectedJobId: ref.slice('job:'.length) });
+      } else if (ref.startsWith('subagent:') || ref.startsWith('swarm:')) {
+        this.#openSubagentOverlay(ref);
+      } else if (ref === 'done') {
+        this.#trayMemory.peekRef = 'done';
+        this.#refreshTray(false);
+        this.scheduler.renderNow();
+      }
+    }
   }
 
   async #refreshSwarmBoard(): Promise<void> {
@@ -7196,13 +7526,17 @@ export class AppController {
     }
   }
 
-  #openInfoOverlay(kind: 'status' | 'context' | 'usage' | 'logout_confirm' | 'jobs'): void {
+  #openInfoOverlay(
+    kind: 'status' | 'context' | 'usage' | 'logout_confirm' | 'jobs',
+    options: { readonly selectedJobId?: string } = {},
+  ): void {
     this.#pickerLoadToken += 1;
     this.#usageQuotaLoadToken += 1;
     const usageToken = this.#usageQuotaLoadToken;
     this.store.openInfoOverlay(kind, {
       configPath: this.#configPath,
       agySettingsPath: this.#agySettingsPath,
+      ...(options.selectedJobId !== undefined ? { selectedJobId: options.selectedJobId } : {}),
       ...(kind === 'usage' ? { quotaLoading: true } : {}),
     });
     this.scheduler.renderNow();
@@ -7210,6 +7544,202 @@ export class AppController {
     if (kind === 'usage') {
       void this.#loadUsageQuota(usageToken);
     }
+  }
+
+  #openSubagentOverlay(ref: string): void {
+    this.#pickerLoadToken += 1;
+    const state = this.store.getState();
+    const turns = this.store.transcript.turns;
+    const jobs = this.store.transcript.getBackgroundJobsSnapshot();
+    const isSwarmRef = ref.startsWith('swarm:');
+    const swarmMemberName = isSwarmRef ? ref.slice('swarm:'.length) : undefined;
+    const dedupKey = ref.startsWith('subagent:')
+      ? ref.slice('subagent:'.length)
+      : (swarmMemberName ?? ref);
+    const now = this.#now();
+
+    let trayAgent: TrayAgentItem | undefined;
+    let doneEntry:
+      | {
+          readonly id: string;
+          readonly name: string;
+          readonly status: 'done' | 'failed' | 'stopped';
+          readonly meta: string;
+          readonly line: string;
+          readonly conversationId?: string;
+        }
+      | undefined;
+    for (const item of state.traySnapshot?.items ?? []) {
+      if (item.item === 'agent' && item.ref === ref) {
+        trayAgent = item;
+        break;
+      }
+      if (item.item === 'done') {
+        const hit = item.entries.find(e => e.id === ref);
+        if (hit) {
+          doneEntry = hit;
+          break;
+        }
+      }
+    }
+
+    const swarmSnap = isSwarmRef ? state.swarmSnapshot : undefined;
+    const swarmMember =
+      swarmSnap && swarmMemberName ? swarmSnap.memberByName[swarmMemberName] : undefined;
+    const swarmBoardMsgs =
+      swarmSnap && swarmMemberName
+        ? swarmSnap.messages.filter(m => m.agent === swarmMemberName)
+        : [];
+    const latestSwarmMsg =
+      swarmBoardMsgs.length > 0 ? swarmBoardMsgs[swarmBoardMsgs.length - 1] : undefined;
+
+    let swarmTask =
+      swarmSnap && swarmMemberName
+        ? swarmSnap.plan?.tasks[swarmMemberName]
+        : undefined;
+    if (!swarmTask && swarmSnap && swarmMemberName) {
+      for (const msg of swarmSnap.messages) {
+        if (msg.agent === 'coordinator' && msg.mentions.includes(swarmMemberName)) {
+          swarmTask = msg.text;
+          break;
+        }
+      }
+    }
+
+    let transcriptAgent: SubagentEntry | undefined;
+    if (!isSwarmRef) {
+      for (let ti = turns.length - 1; ti >= 0 && !transcriptAgent; ti--) {
+        const turn = turns[ti]!;
+        for (const ag of turn.agents) {
+          if (ag.kind === 'subagent' && (ag.conversationId ?? ag.id) === dedupKey) {
+            transcriptAgent = ag;
+            break;
+          }
+        }
+      }
+    }
+    const transcriptJob: BackgroundJobItem | undefined = isSwarmRef
+      ? undefined
+      : jobs.all.find(
+          j => j.agentKind === 'subagent' && (j.conversationId ?? j.id) === dedupKey,
+        );
+
+    const conversationId =
+      trayAgent?.conversationId ??
+      doneEntry?.conversationId ??
+      swarmMember?.conversationId ??
+      transcriptAgent?.conversationId ??
+      transcriptJob?.conversationId;
+    const snap = conversationId ? this.#subagentWatcher.getSnapshot(conversationId) : undefined;
+    const tail: TrayEvent[] = snap
+      ? snap.recentTools.map(ev => ({
+          tool: ev.verb,
+          text: ev.subject || ev.label,
+          state: ev.state,
+          age: ev.state === 'run' && now - ev.t0 > 5000 ? now - ev.t0 : undefined,
+        }))
+      : [];
+
+    const swarmStatus: SubagentViewerDetail['status'] | undefined = swarmMember
+      ? swarmMember.status === 'working'
+        ? 'running'
+        : swarmMember.status === 'stopped' || swarmMember.status === 'killed'
+          ? (latestSwarmMsg?.badges.some(b => b.tag === 'done') ? 'done' : 'stopped')
+          : latestSwarmMsg?.badges.some(
+                b => b.tag === 'blocked' || b.tag === 'error' || b.tag === 'failed',
+              )
+            ? 'failed'
+            : !swarmSnap?.isSwarmActive || latestSwarmMsg?.badges.some(b => b.tag === 'done')
+              ? 'done'
+              : 'running'
+      : undefined;
+
+    const status: SubagentViewerDetail['status'] =
+      trayAgent?.status ??
+      doneEntry?.status ??
+      swarmStatus ??
+      (transcriptAgent
+        ? transcriptAgent.status === 'pending'
+          ? 'queued'
+          : transcriptAgent.status === 'running'
+            ? 'running'
+            : transcriptAgent.status === 'failed'
+              ? 'failed'
+              : transcriptAgent.status === 'aborted'
+                ? 'stopped'
+                : 'done'
+        : transcriptJob?.status === 'running'
+          ? 'running'
+          : transcriptJob?.status === 'failed'
+            ? 'failed'
+            : transcriptJob?.status === 'cancelled'
+              ? 'stopped'
+              : 'done');
+
+    const durationMs =
+      trayAgent?.duration ??
+      transcriptJob?.tookMs ??
+      (snap?.firstTimestampMs !== undefined && snap.lastActivityMs !== undefined
+        ? Math.max(0, snap.lastActivityMs - snap.firstTimestampMs)
+        : transcriptAgent?.endedAt !== undefined
+          ? Math.max(0, transcriptAgent.endedAt - transcriptAgent.startedAt)
+          : transcriptJob?.endedAt !== undefined
+            ? Math.max(0, transcriptJob.endedAt - transcriptJob.startedAt)
+            : undefined);
+
+    const agentType =
+      trayAgent?.type ||
+      swarmMember?.role ||
+      transcriptAgent?.agentType ||
+      transcriptJob?.agentType;
+    const resolvedModel =
+      trayAgent?.model ||
+      formatTrayModelLabel(snap?.model || swarmMember?.model || transcriptAgent?.model || transcriptJob?.model);
+    const resolvedTask =
+      trayAgent?.task ||
+      swarmTask ||
+      transcriptAgent?.task ||
+      transcriptJob?.title;
+    const boardOutputPreview =
+      swarmBoardMsgs.length > 0
+        ? swarmBoardMsgs.slice(-6).map(m => `#${m.seq} [${m.time}] ${m.text}`).join('\n\n')
+        : undefined;
+    const outputPreview =
+      boardOutputPreview ||
+      transcriptAgent?.outputPreview ||
+      transcriptJob?.outputText ||
+      (isSwarmRef ? snap?.lastAssistantLine : undefined) ||
+      doneEntry?.line;
+
+    const subagentDetail: SubagentViewerDetail = {
+      ref,
+      name:
+        trayAgent?.name ??
+        doneEntry?.name ??
+        swarmMember?.name ??
+        swarmMemberName ??
+        transcriptAgent?.name ??
+        transcriptJob?.title ??
+        transcriptJob?.label ??
+        'subagent',
+      status,
+      ...(agentType ? { agentType } : {}),
+      ...(resolvedModel ? { model: resolvedModel } : {}),
+      ...(trayAgent?.stats ? { stats: trayAgent.stats } : {}),
+      ...(resolvedTask ? { task: resolvedTask } : {}),
+      ...(durationMs !== undefined ? { durationMs } : {}),
+      ...(trayAgent?.tools !== undefined
+        ? { toolCount: trayAgent.tools }
+        : snap && snap.toolCount > 0
+          ? { toolCount: snap.toolCount }
+          : {}),
+      tail,
+      ...(outputPreview ? { outputPreview } : {}),
+    };
+
+    this.store.openInfoOverlay('subagent', { subagentDetail });
+    this.scheduler.renderNow();
+    this.syncFocus();
   }
 
   async #loadUsageQuota(loadToken: number): Promise<void> {
@@ -8555,6 +9085,7 @@ export class AppController {
         return;
       }
       void this.#syncSessionMetricsFromTranscript();
+      this.#refreshTray(true);
       const runningJobs =
         this.store.transcript.getBackgroundJobsSnapshot().runningJobCount;
       if (runningJobs !== this.#lastWatchedRunningJobs) {
@@ -8674,6 +9205,9 @@ export class AppController {
           this.#scheduleBackgroundDone(this.#backgroundDoneGraceMs);
         }
       }
+    }
+    if (this.#refreshTray(false)) {
+      dirty = true;
     }
     if (dirty) {
       this.scheduler.markDirty();
@@ -9308,6 +9842,9 @@ export class AppController {
           },
           onOpenJobs: () => {
             this.#openInfoOverlay('jobs');
+          },
+          onTrayAction: (act, ref) => {
+            this.#handleTrayAction(act, ref);
           },
           onOpenGit: () => {
             void this.#openGitOverlay();

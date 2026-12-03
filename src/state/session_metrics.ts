@@ -74,10 +74,15 @@ export type TranscriptScheduleKind = 'timer' | 'cron';
 export interface TranscriptBackgroundTaskRecord {
   readonly taskId: string;
   readonly stepIndex: number;
+  readonly title?: string;
   readonly description?: string;
   readonly logPath?: string;
   readonly scheduleKind?: TranscriptScheduleKind;
+  readonly agentKind?: 'subagent';
+  readonly agentType?: string;
+  readonly model?: string;
   readonly isDaemon?: boolean;
+  readonly exactIdOnly?: boolean;
   readonly startedAt?: number;
   readonly status: 'running' | 'completed' | 'failed' | 'cancelled';
   readonly endedAt?: number;
@@ -178,7 +183,7 @@ export function estimateTextTokens(text: string): number {
   return asciiCount / ASCII_CHARS_PER_TOKEN + nonAsciiCount / NON_ASCII_CHARS_PER_TOKEN;
 }
 
-function formatCompactCount(n: number): string {
+export function formatCompactCount(n: number): string {
   if (!Number.isFinite(n) || n < 0) return '0';
   if (n >= 1_000_000) {
     const val = n / 1_000_000;
@@ -275,12 +280,25 @@ interface ParsedTranscriptLine {
     readonly description?: string;
     readonly logPath?: string;
     readonly scheduleKind?: TranscriptScheduleKind;
+    readonly agentKind?: 'subagent';
+    readonly exactIdOnly?: boolean;
     readonly startedAt?: number;
   };
+  readonly plannerSubagentToolCalls?: readonly {
+    readonly stepIndex?: number;
+    readonly role?: string;
+    readonly typeName?: string;
+    readonly model?: string;
+    readonly prompt?: string;
+  }[];
   readonly plannerDaemonToolCalls?: readonly {
     readonly stepIndex?: number;
     readonly toolName: 'run_command' | 'schedule';
     readonly hints: readonly string[];
+  }[];
+  readonly plannerCommandSummaries?: readonly {
+    readonly command: string;
+    readonly summary: string;
   }[];
   readonly backgroundTasksListed?: {
     readonly tasks: readonly {
@@ -293,10 +311,12 @@ interface ParsedTranscriptLine {
   readonly backgroundTaskTerminals?: readonly {
     readonly taskId: string;
     readonly status: 'completed' | 'failed' | 'cancelled';
+    readonly exactIdOnly?: boolean;
     readonly endedAt?: number;
   }[];
   readonly backgroundTaskMessageSenders?: readonly {
     readonly taskId: string;
+    readonly isSubagentReply?: boolean;
     readonly endedAt?: number;
   }[];
   readonly backgroundTasksNoneRunning?: {
@@ -323,6 +343,9 @@ const TRANSCRIPT_SUBAGENT_TERMINAL_RE =
   /\bSubagent\s+["'`]?([A-Za-z0-9._:/-]+)["'`]?\s+(?:(?:was|has|is)\s+)?(finished|completed|failed|killed|cancelled|canceled|stopped|terminated|aborted|errored)\b/gi;
 const TRANSCRIPT_BG_STILL_RUNNING_RE =
   /\b(?:still\s+running|continues?\s+to\s+run|notification\s+timeout)\b/i;
+const TRANSCRIPT_SUBAGENT_CREATED_RE = /\bCreated\s+the\s+following\s+subagent\b/i;
+const TRANSCRIPT_SUBAGENT_CONV_ID_RE =
+  /(?:["'`])?\bconversationId\b["'`]?\s*:\s*["']([A-Za-z0-9._:-]+)["']/i;
 
 function isLineNonTerminalRunningNotice(
   text: string,
@@ -358,15 +381,28 @@ function parseDaemonFlag(value: unknown): boolean {
   return cleaned === 'true';
 }
 
-function stripQuotedArgString(value: unknown): string | undefined {
+export function normalizeCommandLookupKey(command: string): string {
+  return command.replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
+export function stripQuotedArgString(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
   const trimmed = value.trim();
   if (trimmed.length === 0) return undefined;
-  if (
-    trimmed.length >= 2 &&
-    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
-      (trimmed.startsWith("'") && trimmed.endsWith("'")))
-  ) {
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (typeof parsed === 'string') {
+        const inner = parsed.trim();
+        return inner.length > 0 ? inner : undefined;
+      }
+    } catch {
+      // Fallback to simple outer quote stripping below
+    }
+    const inner = trimmed.slice(1, -1).trim();
+    return inner.length > 0 ? inner : undefined;
+  }
+  if (trimmed.length >= 2 && trimmed.startsWith("'") && trimmed.endsWith("'")) {
     const inner = trimmed.slice(1, -1).trim();
     return inner.length > 0 ? inner : undefined;
   }
@@ -440,7 +476,7 @@ function stripLeadingTranscriptTimestamps(content: string): string {
   return lines.slice(idx).join('\n').trim();
 }
 
-function parseTranscriptTimestampMs(raw: Record<string, unknown>): number | undefined {
+export function parseTranscriptTimestampMs(raw: Record<string, unknown>): number | undefined {
   const iso =
     typeof raw.created_at === 'string'
       ? raw.created_at
@@ -517,7 +553,7 @@ const CACHE_READ_TOKEN_KEYS = [
 ] as const;
 const OUTPUT_TOKEN_KEYS = ['output_tokens', 'outputTokens'] as const;
 
-function extractTokenFields(obj: Record<string, unknown>): {
+export function extractTokenFields(obj: Record<string, unknown>): {
   input?: number;
   cacheRead?: number;
   output?: number;
@@ -642,20 +678,37 @@ function parseTranscriptLine(line: string): ParsedTranscriptLine | null {
   let backgroundTaskTerminals: Array<{
     readonly taskId: string;
     readonly status: 'completed' | 'failed' | 'cancelled';
+    readonly exactIdOnly?: boolean;
     readonly endedAt?: number;
   }> | undefined;
   let backgroundTaskMessageSenders: Array<{
     readonly taskId: string;
+    readonly isSubagentReply?: boolean;
     readonly endedAt?: number;
   }> | undefined;
   let backgroundTasksNoneRunning: ParsedTranscriptLine['backgroundTasksNoneRunning'];
   let backgroundTasksResetAll: ParsedTranscriptLine['backgroundTasksResetAll'];
   let backgroundTasksListed: ParsedTranscriptLine['backgroundTasksListed'];
+  let plannerSubagentToolCalls:
+    | Array<{
+        readonly stepIndex?: number;
+        readonly role?: string;
+        readonly typeName?: string;
+        readonly model?: string;
+        readonly prompt?: string;
+      }>
+    | undefined;
   let plannerDaemonToolCalls:
     | Array<{
         readonly stepIndex?: number;
         readonly toolName: 'run_command' | 'schedule';
         readonly hints: readonly string[];
+      }>
+    | undefined;
+  let plannerCommandSummaries:
+    | Array<{
+        readonly command: string;
+        readonly summary: string;
       }>
     | undefined;
   if ((recordType === 'SYSTEM_MESSAGE' || rawSource === 'SYSTEM') && typeof raw.content === 'string') {
@@ -711,29 +764,33 @@ function parseTranscriptLine(line: string): ParsedTranscriptLine | null {
           status: mapTranscriptTerminalVerb(schedTerm[1]),
           ...(endedAt !== undefined ? { endedAt } : {}),
         });
-      } else if (!TRANSCRIPT_BG_STILL_RUNNING_RE.test(body)) {
-        const subTerm =
-          /\bsubagent\b[\s\S]*?\b(finished|completed|failed|killed|cancelled|canceled|stopped|terminated|aborted|errored)\b/i.exec(
-            body,
-          );
-        if (subTerm?.[1]) {
-          if (!backgroundTaskTerminals) {
-            backgroundTaskTerminals = [];
+      } else {
+        if (!TRANSCRIPT_BG_STILL_RUNNING_RE.test(body)) {
+          const subTerm =
+            /^\s*(?:subagent\b[^\r\n]{0,80}|status\s*:\s*)\b(finished|completed|failed|killed|cancelled|canceled|stopped|terminated|aborted|errored)\b/i.exec(
+              body,
+            );
+          if (subTerm?.[1]) {
+            if (!backgroundTaskTerminals) {
+              backgroundTaskTerminals = [];
+            }
+            backgroundTaskTerminals.push({
+              taskId: senderId,
+              status: mapTranscriptTerminalVerb(subTerm[1]),
+              ...(!senderId.includes('/') ? { exactIdOnly: true } : {}),
+              ...(endedAt !== undefined ? { endedAt } : {}),
+            });
           }
-          backgroundTaskTerminals.push({
-            taskId: senderId,
-            status: mapTranscriptTerminalVerb(subTerm[1]),
-            ...(endedAt !== undefined ? { endedAt } : {}),
-          });
         }
+        if (!backgroundTaskMessageSenders) {
+          backgroundTaskMessageSenders = [];
+        }
+        backgroundTaskMessageSenders.push({
+          taskId: senderId,
+          ...(!senderId.includes('/') ? { isSubagentReply: true } : {}),
+          ...(endedAt !== undefined ? { endedAt } : {}),
+        });
       }
-      if (!backgroundTaskMessageSenders) {
-        backgroundTaskMessageSenders = [];
-      }
-      backgroundTaskMessageSenders.push({
-        taskId: senderId,
-        ...(endedAt !== undefined ? { endedAt } : {}),
-      });
     }
     if (TRANSCRIPT_BG_SERVER_RESET_RE.test(raw.content)) {
       backgroundTasksResetAll = endedAt !== undefined ? { endedAt } : {};
@@ -744,48 +801,62 @@ function parseTranscriptLine(line: string): ParsedTranscriptLine | null {
     const body = stripLeadingTranscriptTimestamps(raw.content);
     if (body.length > 0 && !/^Command\s+exited\s+with\s+code\b/i.test(body)) {
       const endedAt = parseTranscriptTimestampMs(raw);
-      const termMatch = TRANSCRIPT_GENERIC_TASK_TERMINAL_RE.exec(body);
-      if (termMatch?.[1] && termMatch[2]) {
-        if (!backgroundTaskTerminals) {
-          backgroundTaskTerminals = [];
-        }
-        backgroundTaskTerminals.push({
-          taskId: termMatch[1].replace(/[.,;)]+$/, ''),
-          status: mapTranscriptTerminalVerb(termMatch[2]),
-          ...(endedAt !== undefined ? { endedAt } : {}),
-        });
-      } else if (TRANSCRIPT_GENERIC_NO_BG_TASKS_RE.test(body)) {
-        backgroundTasksNoneRunning = endedAt !== undefined ? { endedAt } : {};
+      const convMatch = TRANSCRIPT_SUBAGENT_CREATED_RE.test(body)
+        ? TRANSCRIPT_SUBAGENT_CONV_ID_RE.exec(body)
+        : null;
+      if (convMatch?.[1]) {
+        const stepIndex = asNonNegativeFiniteNumber(raw.step_index ?? raw.stepIndex);
+        backgroundTaskStarted = {
+          taskId: convMatch[1].replace(/[.,;)]+$/, ''),
+          ...(stepIndex !== undefined ? { stepIndex } : {}),
+          agentKind: 'subagent',
+          exactIdOnly: true,
+          ...(endedAt !== undefined ? { startedAt: endedAt } : {}),
+        };
       } else {
-        const listedTasks = parseManageTaskListJson(body);
-        if (listedTasks !== null) {
-          backgroundTasksListed = {
-            tasks: listedTasks,
+        const termMatch = TRANSCRIPT_GENERIC_TASK_TERMINAL_RE.exec(body);
+        if (termMatch?.[1] && termMatch[2]) {
+          if (!backgroundTaskTerminals) {
+            backgroundTaskTerminals = [];
+          }
+          backgroundTaskTerminals.push({
+            taskId: termMatch[1].replace(/[.,;)]+$/, ''),
+            status: mapTranscriptTerminalVerb(termMatch[2]),
             ...(endedAt !== undefined ? { endedAt } : {}),
-          };
+          });
+        } else if (TRANSCRIPT_GENERIC_NO_BG_TASKS_RE.test(body)) {
+          backgroundTasksNoneRunning = endedAt !== undefined ? { endedAt } : {};
         } else {
-          const bodyLines = body
-            .split(/\r?\n/)
-            .map((line) => line.trim())
-            .filter((line) => line.length > 0);
-          if (
-            bodyLines.length > 0 &&
-            bodyLines.every((line) => TRANSCRIPT_GENERIC_TASK_STATUS_LINE_RE.test(line))
-          ) {
-            for (const line of bodyLines) {
-              const statusMatch = TRANSCRIPT_GENERIC_TASK_STATUS_LINE_RE.exec(line);
-              const taskId = statusMatch?.[1]?.replace(/[.,;)]+$/, '');
-              const statusToken = statusMatch?.[2]?.toUpperCase();
-              if (!taskId || !statusToken) continue;
-              if (!TRANSCRIPT_TERMINAL_STATUS_TOKENS.has(statusToken)) continue;
-              if (!backgroundTaskTerminals) {
-                backgroundTaskTerminals = [];
+          const listedTasks = parseManageTaskListJson(body);
+          if (listedTasks !== null) {
+            backgroundTasksListed = {
+              tasks: listedTasks,
+              ...(endedAt !== undefined ? { endedAt } : {}),
+            };
+          } else {
+            const bodyLines = body
+              .split(/\r?\n/)
+              .map((line) => line.trim())
+              .filter((line) => line.length > 0);
+            if (
+              bodyLines.length > 0 &&
+              bodyLines.every((line) => TRANSCRIPT_GENERIC_TASK_STATUS_LINE_RE.test(line))
+            ) {
+              for (const line of bodyLines) {
+                const statusMatch = TRANSCRIPT_GENERIC_TASK_STATUS_LINE_RE.exec(line);
+                const taskId = statusMatch?.[1]?.replace(/[.,;)]+$/, '');
+                const statusToken = statusMatch?.[2]?.toUpperCase();
+                if (!taskId || !statusToken) continue;
+                if (!TRANSCRIPT_TERMINAL_STATUS_TOKENS.has(statusToken)) continue;
+                if (!backgroundTaskTerminals) {
+                  backgroundTaskTerminals = [];
+                }
+                backgroundTaskTerminals.push({
+                  taskId,
+                  status: mapTranscriptTerminalVerb(statusToken),
+                  ...(endedAt !== undefined ? { endedAt } : {}),
+                });
               }
-              backgroundTaskTerminals.push({
-                taskId,
-                status: mapTranscriptTerminalVerb(statusToken),
-                ...(endedAt !== undefined ? { endedAt } : {}),
-              });
             }
           }
         }
@@ -819,10 +890,60 @@ function parseTranscriptLine(line: string): ParsedTranscriptLine | null {
       const plannerStepIdx = asNonNegativeFiniteNumber(raw.step_index ?? raw.stepIndex);
       for (const tc of rawToolCalls) {
         if (!isPlainObject(tc)) continue;
-        const toolNameRaw = typeof tc['name'] === 'string' ? tc['name'].trim().toLowerCase() : '';
-        if (toolNameRaw !== 'run_command' && toolNameRaw !== 'schedule') continue;
+        const toolNameRaw =
+          typeof tc['name'] === 'string'
+            ? tc['name'].trim().toLowerCase().replace(/^default_api:/, '')
+            : '';
         const argsRec = isPlainObject(tc['args']) ? tc['args'] : null;
         if (!argsRec) continue;
+        if (toolNameRaw === 'invoke_subagent' || toolNameRaw === 'subagent') {
+          const role =
+            stripQuotedArgString(argsRec['Role']) ??
+            stripQuotedArgString(argsRec['role']) ??
+            stripQuotedArgString(argsRec['Name']) ??
+            stripQuotedArgString(argsRec['name']);
+          const typeName =
+            stripQuotedArgString(argsRec['TypeName']) ??
+            stripQuotedArgString(argsRec['typeName']) ??
+            stripQuotedArgString(argsRec['type_name']);
+          const model =
+            stripQuotedArgString(argsRec['Model']) ??
+            stripQuotedArgString(argsRec['model']);
+          const prompt =
+            stripQuotedArgString(argsRec['Prompt']) ??
+            stripQuotedArgString(argsRec['prompt']) ??
+            stripQuotedArgString(argsRec['Task']) ??
+            stripQuotedArgString(argsRec['task']);
+          if (!plannerSubagentToolCalls) {
+            plannerSubagentToolCalls = [];
+          }
+          plannerSubagentToolCalls.push({
+            ...(plannerStepIdx !== undefined ? { stepIndex: plannerStepIdx } : {}),
+            ...(role !== undefined ? { role } : {}),
+            ...(typeName !== undefined ? { typeName } : {}),
+            ...(model !== undefined ? { model } : {}),
+            ...(prompt !== undefined ? { prompt } : {}),
+          });
+          continue;
+        }
+        if (toolNameRaw !== 'run_command' && toolNameRaw !== 'schedule') continue;
+        if (toolNameRaw === 'run_command') {
+          const cmdHint =
+            stripQuotedArgString(argsRec['CommandLine']) ??
+            stripQuotedArgString(argsRec['command']);
+          const summaryHint =
+            stripQuotedArgString(argsRec['toolSummary']) ??
+            stripQuotedArgString(argsRec['ToolSummary']);
+          if (cmdHint && summaryHint) {
+            if (!plannerCommandSummaries) {
+              plannerCommandSummaries = [];
+            }
+            plannerCommandSummaries.push({
+              command: cmdHint,
+              summary: summaryHint,
+            });
+          }
+        }
         if (!parseDaemonFlag(argsRec['IsDaemon'] ?? argsRec['isDaemon'] ?? argsRec['is_daemon'])) {
           continue;
         }
@@ -859,7 +980,9 @@ function parseTranscriptLine(line: string): ParsedTranscriptLine | null {
     !explicitUserInput &&
     !checkpoint &&
     !backgroundTaskStarted &&
+    !plannerSubagentToolCalls &&
     !plannerDaemonToolCalls &&
+    !plannerCommandSummaries &&
     !backgroundTasksListed &&
     (!backgroundTaskTerminals || backgroundTaskTerminals.length === 0) &&
     (!backgroundTaskMessageSenders || backgroundTaskMessageSenders.length === 0) &&
@@ -877,7 +1000,9 @@ function parseTranscriptLine(line: string): ParsedTranscriptLine | null {
     ...(explicitUserInput ? { explicitUserInput } : {}),
     ...(checkpoint ? { checkpoint } : {}),
     ...(backgroundTaskStarted ? { backgroundTaskStarted } : {}),
+    ...(plannerSubagentToolCalls ? { plannerSubagentToolCalls } : {}),
     ...(plannerDaemonToolCalls ? { plannerDaemonToolCalls } : {}),
+    ...(plannerCommandSummaries ? { plannerCommandSummaries } : {}),
     ...(backgroundTasksListed ? { backgroundTasksListed } : {}),
     ...(backgroundTaskTerminals && backgroundTaskTerminals.length > 0
       ? { backgroundTaskTerminals }
@@ -938,10 +1063,18 @@ export class SessionMetricsTracker {
   // Incremental background task & step activity tracking from transcript.jsonl
   private _bgTaskSeq = 0;
   private readonly _transcriptBgTasks = new Map<string, TranscriptBackgroundTaskRecord>();
+  private readonly _commandSummaries = new Map<string, string>();
   private _pendingPlannerDaemons: Array<{
     readonly stepIndex?: number;
     readonly toolName: 'run_command' | 'schedule';
     readonly hints: readonly string[];
+  }> = [];
+  private _pendingPlannerSubagents: Array<{
+    readonly stepIndex?: number;
+    readonly role?: string;
+    readonly typeName?: string;
+    readonly model?: string;
+    readonly prompt?: string;
   }> = [];
   private _bgBaselineMaxStepIndex: number | null = null;
   private _hasTranscriptData = false;
@@ -1042,7 +1175,9 @@ export class SessionMetricsTracker {
 
     this._bgTaskSeq = 0;
     this._transcriptBgTasks.clear();
+    this._commandSummaries.clear();
     this._pendingPlannerDaemons = [];
+    this._pendingPlannerSubagents = [];
     this._bgBaselineMaxStepIndex = null;
     this._hasTranscriptData = false;
     this._activityStepSeq = 0;
@@ -1104,6 +1239,16 @@ export class SessionMetricsTracker {
       }
     }
     return out;
+  }
+
+  getCommandSummaries(): ReadonlyMap<string, string> {
+    return this._commandSummaries;
+  }
+
+  getCommandSummary(command: string | undefined): string | undefined {
+    if (!command) return undefined;
+    const key = normalizeCommandLookupKey(command);
+    return key ? this._commandSummaries.get(key) : undefined;
   }
 
   getSnapshot(): SessionMetricsSnapshot {
@@ -1363,6 +1508,7 @@ export class SessionMetricsTracker {
       this._bgTaskSeq = 0;
       this._transcriptBgTasks.clear();
       this._pendingPlannerDaemons = [];
+      this._pendingPlannerSubagents = [];
       this._bgBaselineMaxStepIndex = null;
       this._hasTranscriptData = false;
       this._activityStepSeq = 0;
@@ -1510,10 +1656,78 @@ export class SessionMetricsTracker {
             : {}),
         };
       }
+      if (parsed.plannerCommandSummaries && parsed.plannerCommandSummaries.length > 0) {
+        for (const entry of parsed.plannerCommandSummaries) {
+          const key = normalizeCommandLookupKey(entry.command);
+          if (!key) continue;
+          if (this._commandSummaries.has(key)) {
+            this._commandSummaries.delete(key);
+          }
+          this._commandSummaries.set(key, entry.summary);
+          if (this._commandSummaries.size > 200) {
+            const oldest = this._commandSummaries.keys().next().value;
+            if (oldest !== undefined) {
+              this._commandSummaries.delete(oldest);
+            }
+          }
+        }
+        for (const [taskId, rec] of this._transcriptBgTasks.entries()) {
+          if (rec.title !== undefined || !rec.description) continue;
+          const summary = this.getCommandSummary(rec.description);
+          if (summary) {
+            this._transcriptBgTasks.set(taskId, { ...rec, title: summary });
+          }
+        }
+      }
       if (parsed.plannerDaemonToolCalls && parsed.plannerDaemonToolCalls.length > 0) {
         this._pendingPlannerDaemons = [...parsed.plannerDaemonToolCalls];
       }
-      if (parsed.backgroundTaskStarted) {
+      if (parsed.plannerSubagentToolCalls && parsed.plannerSubagentToolCalls.length > 0) {
+        this._pendingPlannerSubagents = [...parsed.plannerSubagentToolCalls];
+      }
+      if (parsed.backgroundTaskStarted?.agentKind === 'subagent') {
+        const started = parsed.backgroundTaskStarted;
+        const stepIndex = started.stepIndex ?? ++this._bgTaskSeq;
+        if (started.stepIndex !== undefined) {
+          this._bgTaskSeq = Math.max(this._bgTaskSeq, stepIndex);
+        }
+        const meta = this._pendingPlannerSubagents.shift();
+        const existing = this._transcriptBgTasks.get(started.taskId);
+        if (!existing || existing.status === 'running') {
+          this._transcriptBgTasks.set(started.taskId, {
+            taskId: started.taskId,
+            stepIndex,
+            agentKind: 'subagent',
+            exactIdOnly: true,
+            ...(meta?.role
+              ? { title: meta.role }
+              : existing?.title !== undefined
+                ? { title: existing.title }
+                : {}),
+            ...(meta?.prompt
+              ? { description: meta.prompt }
+              : existing?.description !== undefined
+                ? { description: existing.description }
+                : {}),
+            ...(meta?.typeName
+              ? { agentType: meta.typeName }
+              : existing?.agentType !== undefined
+                ? { agentType: existing.agentType }
+                : {}),
+            ...(meta?.model
+              ? { model: meta.model }
+              : existing?.model !== undefined
+                ? { model: existing.model }
+                : {}),
+            ...(started.startedAt !== undefined
+              ? { startedAt: started.startedAt }
+              : existing?.startedAt !== undefined
+                ? { startedAt: existing.startedAt }
+                : {}),
+            status: 'running',
+          });
+        }
+      } else if (parsed.backgroundTaskStarted) {
         const started = parsed.backgroundTaskStarted;
         const stepIndex = started.stepIndex ?? ++this._bgTaskSeq;
         if (started.stepIndex !== undefined) {
@@ -1556,9 +1770,13 @@ export class SessionMetricsTracker {
         if (!existing || existing.status === 'running') {
           const scheduleKind = started.scheduleKind ?? existing?.scheduleKind;
           const isDaemon = matchedDaemon || existing?.isDaemon;
+          const matchedTitle =
+            (started.description ? this.getCommandSummary(started.description) : undefined) ??
+            existing?.title;
           this._transcriptBgTasks.set(started.taskId, {
             taskId: started.taskId,
             stepIndex,
+            ...(matchedTitle !== undefined ? { title: matchedTitle } : {}),
             ...(started.description !== undefined
               ? { description: started.description }
               : existing?.description !== undefined
@@ -1596,7 +1814,9 @@ export class SessionMetricsTracker {
         }
         const listEndedAt = parsed.backgroundTasksListed.endedAt;
         for (const [taskId, rec] of this._transcriptBgTasks.entries()) {
-          if (rec.status !== 'running' || listedIds.has(taskId)) continue;
+          if (rec.status !== 'running' || listedIds.has(taskId) || rec.agentKind === 'subagent') {
+            continue;
+          }
           const nextEndedAt = listEndedAt ?? rec.endedAt;
           this._transcriptBgTasks.set(taskId, {
             ...rec,
@@ -1612,6 +1832,7 @@ export class SessionMetricsTracker {
             this._transcriptBgTasks.set(term.taskId, {
               ...existing,
               status: term.status,
+              ...(term.exactIdOnly ? { exactIdOnly: true } : {}),
               ...(term.endedAt !== undefined
                 ? { endedAt: term.endedAt }
                 : existing.endedAt !== undefined
@@ -1624,6 +1845,7 @@ export class SessionMetricsTracker {
               taskId: term.taskId,
               stepIndex,
               status: term.status,
+              ...(term.exactIdOnly ? { exactIdOnly: true } : {}),
               ...(term.endedAt !== undefined ? { endedAt: term.endedAt } : {}),
             });
           }
@@ -1632,24 +1854,37 @@ export class SessionMetricsTracker {
       if (parsed.backgroundTaskMessageSenders) {
         for (const msg of parsed.backgroundTaskMessageSenders) {
           const existing = this._transcriptBgTasks.get(msg.taskId);
-          if (!existing || existing.status !== 'running' || existing.scheduleKind !== 'timer') {
-            continue;
+          if (existing) {
+            if (
+              existing.status === 'running' &&
+              (existing.scheduleKind === 'timer' || existing.agentKind === 'subagent')
+            ) {
+              this._transcriptBgTasks.set(msg.taskId, {
+                ...existing,
+                status: 'completed',
+                ...(msg.endedAt !== undefined
+                  ? { endedAt: msg.endedAt }
+                  : existing.endedAt !== undefined
+                    ? { endedAt: existing.endedAt }
+                    : {}),
+              });
+            }
+          } else if (msg.isSubagentReply) {
+            const stepIndex = ++this._bgTaskSeq;
+            this._transcriptBgTasks.set(msg.taskId, {
+              taskId: msg.taskId,
+              stepIndex,
+              status: 'completed',
+              exactIdOnly: true,
+              ...(msg.endedAt !== undefined ? { endedAt: msg.endedAt } : {}),
+            });
           }
-          this._transcriptBgTasks.set(msg.taskId, {
-            ...existing,
-            status: 'completed',
-            ...(msg.endedAt !== undefined
-              ? { endedAt: msg.endedAt }
-              : existing.endedAt !== undefined
-                ? { endedAt: existing.endedAt }
-                : {}),
-          });
         }
       }
       if (parsed.backgroundTasksNoneRunning) {
         const sweepEndedAt = parsed.backgroundTasksNoneRunning.endedAt;
         for (const [taskId, rec] of this._transcriptBgTasks.entries()) {
-          if (rec.status !== 'running') continue;
+          if (rec.status !== 'running' || rec.agentKind === 'subagent') continue;
           const nextEndedAt = sweepEndedAt ?? rec.endedAt;
           this._transcriptBgTasks.set(taskId, {
             ...rec,
@@ -1684,7 +1919,7 @@ export class SessionMetricsTracker {
   }
 }
 
-async function readFileSlice(filePath: string, offset: number, length: number): Promise<Buffer> {
+export async function readFileSlice(filePath: string, offset: number, length: number): Promise<Buffer> {
   const fh = await fs.open(filePath, 'r');
   try {
     const out = Buffer.allocUnsafe(length);

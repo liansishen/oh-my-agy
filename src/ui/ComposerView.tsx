@@ -31,12 +31,21 @@ import {
   type ModalPickerKind,
 } from '../state/store';
 import type { BackgroundJobsSnapshot, PlanState, TranscriptTurn } from '../state/transcript';
+import type { TrayViewSnapshot } from '../state/tray';
 import { BEE_HUD_SIZE, BEE_ORBIT_SIZE, MAX_ORBIT_BEES, type OrbitBeeSpec } from './assets';
+import { TrayView } from './TrayView';
 
 export interface OrbitBeeEntry extends OrbitBeeSpec {
   readonly name: string;
   readonly blobId: string;
 }
+
+/**
+ * Temporary gate to hide perimeter orbiting bees (`oma.swarm.fx`) while
+ * keeping the Fleet Tray (`omp.tray`) clean above the composer. Set to `true`
+ * to re-enable without deleting any orbiting bee code.
+ */
+export const ENABLE_SWARM_ORBIT_FX = false;
 
 /**
  * Resolves the exact list of orbiting pixel bees to display around `omp.editor`
@@ -94,6 +103,7 @@ export interface ComposerCallbacks {
   readonly onOpenAgents?: () => void;
   readonly onOpenJobs?: () => void;
   readonly onOpenGit?: () => void;
+  readonly onTrayAction?: (act: string, ref: string) => void;
 }
 
 export interface ComposerViewProps {
@@ -103,6 +113,7 @@ export interface ComposerViewProps {
   readonly todoExpanded?: boolean;
   readonly todoHudDismissed?: boolean;
   readonly jobs?: BackgroundJobsSnapshot;
+  readonly tray?: TrayViewSnapshot | null;
   readonly activeTurn?: TranscriptTurn;
   readonly hasTurns: boolean;
   readonly commands?: readonly SlashCommandDef[];
@@ -142,6 +153,7 @@ export function resolveStreamingWorkingPhase(
       tool.endedAt === undefined &&
       !tool.backgroundRunning
     ) {
+      const intent = tool.intent?.trim();
       const matchingAgent = activeTurn.agents.find(a => a.toolCallId === tool.toolCallId);
       if (
         matchingAgent &&
@@ -149,12 +161,12 @@ export function resolveStreamingWorkingPhase(
         matchingAgent.name.toLowerCase() !== 'subagent'
       ) {
         return {
-          label: `Running subagent (${matchingAgent.name})…`,
+          label: intent || `Running subagent (${matchingAgent.name})…`,
           startedAt: tool.startedAt,
         };
       }
       const key = tool.displayName.trim().toLowerCase();
-      const label = STREAMING_TOOL_LABELS[key] ?? `Running ${tool.displayName}…`;
+      const label = intent || STREAMING_TOOL_LABELS[key] || `Running ${tool.displayName}…`;
       return { label, startedAt: tool.startedAt };
     }
   }
@@ -372,6 +384,7 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
     todoExpanded,
     todoHudDismissed,
     jobs,
+    tray,
     activeTurn,
     commands,
     workingStartedAt,
@@ -486,11 +499,14 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
   const runningDaemons = jobs?.runningDaemonCount ?? 0;
   const blockingRunningJobs = Math.max(0, runningJobs - runningDaemons);
 
+  const supportsTray = Boolean(state.supportsTray);
+  const trayHasCards = Boolean(supportsTray && tray && tray.items.length > 0);
+  const trayCaption = supportsTray && !showWorkingBar ? tray?.caption : undefined;
   const showSwarmBeeSeg = hasSwarm;
   const showGenericAgentsSeg = !hasSwarm && (runningAgents > 0 || inspectableAgents > 0);
   const showJobsSeg = runningJobs > 0;
-  const showHudRow = showSwarmBeeSeg || showGenericAgentsSeg || showJobsSeg;
-  const showActivityRow = showWorkingBar || hasPlan;
+  const showHudRow = !supportsTray && (showSwarmBeeSeg || showGenericAgentsSeg || showJobsSeg);
+  const showActivityRow = showWorkingBar || hasPlan || trayHasCards;
 
   const swarmBadgeCount = isSwarmWorking
     ? Math.max(1, swarmWorkingCount)
@@ -546,13 +562,15 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
       : undefined;
 
   // Dynamic perimeter bees matching the real active (non-retired) member count while in swarm mode
-  const orbitBees = resolveOrbitSwarmBees(state);
+  const orbitBees = ENABLE_SWARM_ORBIT_FX ? resolveOrbitSwarmBees(state) : [];
   const plannerCapsule = resolveOrchestratorRoleCapsuleDisplay('planner', state);
   const executorCapsule = resolveOrchestratorRoleCapsuleDisplay('executor', state);
 
   return (
     <col>
-      {showHudRow ? (
+      {supportsTray ? (
+        <row key="hud" role="omp.hud" justify="end" hidden={true} />
+      ) : showHudRow ? (
         <row key="hud" role="omp.hud" justify="end">
           <row key="running" role="omp.hud.pill" align="center">
             {showSwarmBeeSeg ? (
@@ -689,6 +707,16 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
             </col>
           ) : null}
 
+          {!showWorkingBar && trayCaption ? (
+            <text
+              key="caption"
+              role="omp.tray.caption"
+              text={trayCaption}
+              wrap="none"
+              truncate="end"
+            />
+          ) : null}
+
           {hasPlan && plan ? (
             <checklist
               key="todo"
@@ -723,6 +751,14 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
             />
           ) : null}
         </row>
+      ) : null}
+
+      {supportsTray ? (
+        <TrayView
+          snapshot={tray ?? null}
+          now={now}
+          onAction={(act, ref) => callbacks.onTrayAction?.(act, ref)}
+        />
       ) : null}
 
       <col

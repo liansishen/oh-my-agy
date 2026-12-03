@@ -1,0 +1,1040 @@
+/**
+ * Incremental watcher for subagent / Swarm worker `transcript.jsonl` files and
+ * background job log files.
+ *
+ * Reads only newly appended bytes via `stat(size, mtimeMs)` + byte offsets so
+ * monitoring 4-10 parallel Swarm workers stays lightweight and non-blocking.
+ */
+
+import * as fs from 'node:fs/promises';
+import * as path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  extractTokenFields,
+  getTranscriptPath,
+  parseTranscriptTimestampMs,
+  readFileSlice,
+  stripQuotedArgString,
+  type TranscriptPathOptions,
+} from './session_metrics';
+
+export function normalizeLocalLogPath(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  let trimmed = raw.trim();
+  if (
+    (trimmed.startsWith('`') && trimmed.endsWith('`')) ||
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'")) ||
+    (trimmed.startsWith('<') && trimmed.endsWith('>'))
+  ) {
+    trimmed = trimmed.slice(1, -1).trim();
+  }
+  if (!trimmed) return undefined;
+  if (/^file:\/\//i.test(trimmed)) {
+    try {
+      return fileURLToPath(trimmed);
+    } catch {
+      return trimmed.replace(/^file:\/\//i, '');
+    }
+  }
+  return trimmed;
+}
+
+export interface FleetTarget {
+  readonly kind: 'file' | 'agent' | 'job' | 'url';
+  readonly value: string;
+  readonly line?: number;
+}
+
+export interface SubagentToolEvent {
+  readonly tool: string;
+  readonly verb: string;
+  readonly subject: string;
+  readonly label: string;
+  readonly state: 'run' | 'ok' | 'err';
+  readonly t0: number;
+  readonly t1?: number;
+  readonly target?: FleetTarget;
+  readonly added?: number;
+  readonly removed?: number;
+  readonly isWaitingTool?: boolean;
+}
+
+export interface SubagentTranscriptSnapshot {
+  readonly conversationId: string;
+  readonly firstTimestampMs?: number;
+  readonly lastActivityMs?: number;
+  readonly model?: string;
+  readonly contextTokens?: number;
+  readonly totalTokens: number;
+  readonly toolCount: number;
+  readonly currentCall?: SubagentToolEvent;
+  /** Most recent tool events, newest first (capped at 10). */
+  readonly recentTools: readonly SubagentToolEvent[];
+  /** Chronological tool events for Work Tape, oldest first (capped at 400). */
+  readonly spans: readonly SubagentToolEvent[];
+  readonly lastAssistantLine?: string;
+  readonly isWaitingOnOwnWork: boolean;
+  readonly revision: number;
+}
+
+export interface WatchedConversationTarget {
+  readonly conversationId: string;
+  readonly active: boolean;
+}
+
+export interface WatchedJobLogTarget {
+  readonly jobId: string;
+  readonly logPath: string;
+  readonly active: boolean;
+}
+
+export interface SubagentActivityWatcherOptions {
+  readonly pathOpts?: TranscriptPathOptions;
+  readonly intervalMs?: number;
+  readonly now?: () => number;
+  readonly onChange: () => void;
+}
+
+const DEFAULT_POLL_INTERVAL_MS = 800;
+const MIN_POLL_INTERVAL_MS = 20;
+const MAX_SPANS_PER_CONVERSATION = 400;
+const MAX_RECENT_TOOLS = 10;
+const MAX_JOB_LOG_TAIL_BYTES = 8 * 1024;
+const MAX_JOB_LOG_LINES = 4;
+const MAX_SUBJECT_LEN = 72;
+const MAX_ASSISTANT_LINE_LEN = 160;
+
+const FENCE_LINE_RE = /^\s{0,3}(`{3,}|~{3,})/;
+const RULE_LINE_RE = /^\s{0,3}([-*_])(\s*\1){2,}\s*$/;
+const COMPLETED_AT_RE = /^Completed\s+At:\s*([^\r\n]+)$/im;
+const EXIT_CODE_NONZERO_RE = /^Command\s+exited\s+with\s+code\s+([1-9]\d*)\b/im;
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function collapseSingleLine(text: string, maxLen: number): string {
+  const single = text.replace(/[\x00-\x1f\x7f]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (single.length <= maxLen) return single;
+  return `${single.slice(0, Math.max(0, maxLen - 1)).trimEnd()}…`;
+}
+
+function firstStringField(
+  obj: Record<string, unknown> | null,
+  keys: readonly string[],
+): string | undefined {
+  if (!obj) return undefined;
+  for (const key of keys) {
+    const decoded = stripQuotedArgString(obj[key]);
+    if (decoded !== undefined) {
+      return decoded;
+    }
+  }
+  return undefined;
+}
+
+function firstPositiveIntField(
+  obj: Record<string, unknown> | null,
+  keys: readonly string[],
+): number | undefined {
+  if (!obj) return undefined;
+  for (const key of keys) {
+    const val = obj[key];
+    if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
+      return Math.trunc(val);
+    }
+    const decoded = stripQuotedArgString(val);
+    if (decoded && /^\d+$/.test(decoded)) {
+      const parsed = Number.parseInt(decoded, 10);
+      if (Number.isFinite(parsed) && parsed > 0) {
+        return parsed;
+      }
+    }
+  }
+  return undefined;
+}
+
+function pathBasename(rawPath: string): string {
+  const trimmed = rawPath.trim();
+  if (!trimmed) return '';
+  const winIdx = trimmed.lastIndexOf('\\');
+  const posixIdx = trimmed.lastIndexOf('/');
+  const idx = Math.max(winIdx, posixIdx);
+  return idx >= 0 ? trimmed.slice(idx + 1) || trimmed : trimmed;
+}
+
+function parseArgsRecord(rawArgs: unknown): Record<string, unknown> | null {
+  if (typeof rawArgs === 'string') {
+    const trimmed = rawArgs.trim();
+    if (!trimmed.startsWith('{')) return null;
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      return isPlainObject(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+  return isPlainObject(rawArgs) ? rawArgs : null;
+}
+
+function computeLineDelta(before: string, after: string): { added: number; removed: number } {
+  const oldLines = before === '' ? [] : before.split(/\r?\n/);
+  const newLines = after === '' ? [] : after.split(/\r?\n/);
+  let prefix = 0;
+  while (
+    prefix < oldLines.length &&
+    prefix < newLines.length &&
+    oldLines[prefix] === newLines[prefix]
+  ) {
+    prefix += 1;
+  }
+  let suffix = 0;
+  while (
+    suffix < oldLines.length - prefix &&
+    suffix < newLines.length - prefix &&
+    oldLines[oldLines.length - 1 - suffix] === newLines[newLines.length - 1 - suffix]
+  ) {
+    suffix += 1;
+  }
+  const removed = Math.max(0, oldLines.length - prefix - suffix);
+  const added = Math.max(0, newLines.length - prefix - suffix);
+  return { added, removed };
+}
+
+function extractEditDiffCounts(
+  args: Record<string, unknown> | null,
+): { added?: number; removed?: number } {
+  if (!args) return {};
+  let added = 0;
+  let removed = 0;
+  let sawDelta = false;
+
+  const target =
+    stripQuotedArgString(args['Target']) ??
+    stripQuotedArgString(args['TargetContent']) ??
+    stripQuotedArgString(args['old_string']);
+  const replacement =
+    stripQuotedArgString(args['Replacement']) ??
+    stripQuotedArgString(args['ReplacementContent']) ??
+    stripQuotedArgString(args['new_string']);
+
+  if (target !== undefined || replacement !== undefined) {
+    const delta = computeLineDelta(target ?? '', replacement ?? '');
+    added += delta.added;
+    removed += delta.removed;
+    sawDelta = true;
+  }
+
+  const edits = Array.isArray(args['Edits'])
+    ? args['Edits']
+    : Array.isArray(args['ReplacementChunks'])
+      ? args['ReplacementChunks']
+      : null;
+  if (edits) {
+    for (const entry of edits) {
+      if (!isPlainObject(entry)) continue;
+      const t =
+        stripQuotedArgString(entry['Target']) ??
+        stripQuotedArgString(entry['TargetContent']) ??
+        '';
+      const r =
+        stripQuotedArgString(entry['Replacement']) ??
+        stripQuotedArgString(entry['ReplacementContent']) ??
+        '';
+      if (t !== '' || r !== '') {
+        const delta = computeLineDelta(t, r);
+        added += delta.added;
+        removed += delta.removed;
+        sawDelta = true;
+      }
+    }
+  }
+
+  if (!sawDelta || (added === 0 && removed === 0)) return {};
+  return { added, removed };
+}
+
+function capitalizeVerb(rawTool: string): string {
+  const words = rawTool.replace(/_+/g, ' ').trim();
+  if (!words) return 'Tool';
+  return words.charAt(0).toUpperCase() + words.slice(1);
+}
+
+function formatToolCallEvent(
+  rawToolName: string,
+  rawArgs: unknown,
+  t0: number,
+): SubagentToolEvent {
+  const tool = rawToolName.trim().replace(/^default_api:/i, '') || 'tool';
+  const lower = tool.toLowerCase();
+  const args = parseArgsRecord(rawArgs);
+
+  let verb: string;
+  let subject = '';
+  let target: FleetTarget | undefined;
+  let added: number | undefined;
+  let removed: number | undefined;
+  let isWaitingTool = false;
+
+  if (lower === 'read_file' || lower === 'view_file' || lower === 'read') {
+    verb = 'Read';
+    const filePath = firstStringField(args, [
+      'Path',
+      'path',
+      'AbsolutePath',
+      'filePath',
+      'file_path',
+      'TargetFile',
+    ]);
+    const startLine = firstPositiveIntField(args, ['StartLine', 'startLine', 'start_line']);
+    const endLine = firstPositiveIntField(args, ['EndLine', 'endLine', 'end_line']);
+    if (filePath) {
+      const base = pathBasename(filePath);
+      if (startLine !== undefined && endLine !== undefined) {
+        subject = `${base}:${startLine}-${endLine}`;
+      } else if (startLine !== undefined) {
+        subject = `${base}:${startLine}`;
+      } else {
+        subject = base;
+      }
+      target = {
+        kind: 'file',
+        value: filePath,
+        ...(startLine !== undefined ? { line: startLine } : {}),
+      };
+    }
+  } else if (
+    lower === 'edit_file' ||
+    lower === 'replace_file_content' ||
+    lower === 'multi_replace_file_content' ||
+    lower === 'edit'
+  ) {
+    verb = 'Edit';
+    const filePath = firstStringField(args, [
+      'Path',
+      'path',
+      'TargetFile',
+      'filePath',
+      'file_path',
+      'Target',
+    ]);
+    if (filePath) {
+      subject = pathBasename(filePath);
+      target = { kind: 'file', value: filePath };
+    }
+    const diffCounts = extractEditDiffCounts(args);
+    added = diffCounts.added;
+    removed = diffCounts.removed;
+  } else if (lower === 'write_file' || lower === 'write_to_file' || lower === 'write') {
+    verb = 'Write';
+    const filePath = firstStringField(args, [
+      'Path',
+      'path',
+      'TargetFile',
+      'filePath',
+      'file_path',
+    ]);
+    if (filePath) {
+      subject = pathBasename(filePath);
+      target = { kind: 'file', value: filePath };
+    }
+  } else if (lower === 'run_command' || lower === 'bash' || lower === 'shell') {
+    verb = 'Run';
+    const summary = firstStringField(args, ['toolSummary', 'ToolSummary']);
+    const cmd = firstStringField(args, ['CommandLine', 'command', 'cmd', 'script']);
+    subject = collapseSingleLine(summary ?? cmd ?? '', MAX_SUBJECT_LEN);
+  } else if (lower === 'search_web' || lower === 'web_search') {
+    verb = 'Web';
+    const query = firstStringField(args, ['query', 'Query']);
+    subject = query ? collapseSingleLine(query, MAX_SUBJECT_LEN) : '';
+  } else if (lower === 'read_url_content' || lower === 'read_url') {
+    verb = 'Web';
+    const url = firstStringField(args, ['Url', 'url']);
+    subject = url ? collapseSingleLine(url, MAX_SUBJECT_LEN) : '';
+    if (url && /^https?:\/\//i.test(url)) {
+      target = { kind: 'url', value: url };
+    }
+  } else if (lower === 'grep' || lower === 'rg' || lower === 'grep_search') {
+    verb = 'Grep';
+    const query = firstStringField(args, ['Query', 'query', 'pattern', 'Pattern']);
+    const searchPath = firstStringField(args, ['SearchPath', 'SearchDirectory', 'Path', 'path']);
+    subject = collapseSingleLine(
+      query ?? (searchPath ? pathBasename(searchPath) : ''),
+      MAX_SUBJECT_LEN,
+    );
+    if (searchPath) {
+      target = { kind: 'file', value: searchPath };
+    }
+  } else if (lower === 'find' || lower === 'find_by_name' || lower === 'list_dir') {
+    verb = 'Find';
+    const pat = firstStringField(args, ['Pattern', 'pattern']);
+    const dir = firstStringField(args, [
+      'SearchDirectory',
+      'DirectoryPath',
+      'Path',
+      'path',
+    ]);
+    subject = collapseSingleLine(
+      pat ?? (dir ? pathBasename(dir) : ''),
+      MAX_SUBJECT_LEN,
+    );
+    if (dir) {
+      target = { kind: 'file', value: dir };
+    }
+  } else if (lower === 'swarm_wait') {
+    verb = 'Wait';
+    subject = 'board';
+    isWaitingTool = true;
+  } else if (lower === 'schedule') {
+    verb = 'Schedule';
+    const prompt = firstStringField(args, ['Prompt', 'prompt', 'CronExpression', 'cronExpression']);
+    const dur = args?.['DurationSeconds'];
+    subject = collapseSingleLine(
+      prompt ?? (typeof dur === 'number' && Number.isFinite(dur) ? `${dur}s` : ''),
+      MAX_SUBJECT_LEN,
+    );
+    isWaitingTool = true;
+  } else {
+    verb = capitalizeVerb(tool);
+    const rawSubj = firstStringField(args, [
+      'toolSummary',
+      'ToolSummary',
+      'Description',
+      'description',
+      'Path',
+      'path',
+      'CommandLine',
+      'command',
+      'Query',
+      'query',
+      'Prompt',
+      'prompt',
+      'Message',
+      'message',
+      'action',
+    ]);
+    if (rawSubj) {
+      subject = collapseSingleLine(
+        rawSubj.includes('/') || rawSubj.includes('\\')
+          ? pathBasename(rawSubj)
+          : rawSubj,
+        MAX_SUBJECT_LEN,
+      );
+    }
+  }
+
+  const label = subject ? `${verb} ${subject}` : verb;
+  return {
+    tool,
+    verb,
+    subject,
+    label,
+    state: 'run',
+    t0,
+    ...(target ? { target } : {}),
+    ...(added !== undefined ? { added } : {}),
+    ...(removed !== undefined ? { removed } : {}),
+    ...(isWaitingTool ? { isWaitingTool: true } : {}),
+  };
+}
+
+function extractFirstPlainLine(content: string): string | undefined {
+  let inFence = false;
+  for (const rawLine of content.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    if (FENCE_LINE_RE.test(trimmed)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence || RULE_LINE_RE.test(trimmed)) continue;
+    const stripped = trimmed
+      .replace(/^(>\s?)+/, '')
+      .replace(/^#{1,6}\s+/, '')
+      .replace(/^([-*+]|\d+[.)])\s+/, '')
+      .replace(/^\[[ xX]\]\s+/, '')
+      .replace(/[*_`]+/g, '')
+      .trim();
+    if (stripped) {
+      return collapseSingleLine(stripped, MAX_ASSISTANT_LINE_LEN);
+    }
+  }
+  return undefined;
+}
+
+function parseGenericCompletedAt(raw: Record<string, unknown>, content: string): number | undefined {
+  const match = COMPLETED_AT_RE.exec(content);
+  if (match?.[1]) {
+    const ms = Date.parse(match[1].trim());
+    if (Number.isFinite(ms)) return ms;
+  }
+  return parseTranscriptTimestampMs(raw);
+}
+
+interface MutableConversationState {
+  readonly conversationId: string;
+  readonly filePath: string;
+  active: boolean;
+  byteOffset: number;
+  lastMtimeMs: number | null;
+  pendingBytes: Buffer;
+  firstTimestampMs?: number;
+  lastActivityMs?: number;
+  model?: string;
+  contextTokens?: number;
+  totalTokens: number;
+  toolCount: number;
+  spans: SubagentToolEvent[];
+  openIndices: number[];
+  lastAssistantLine?: string;
+  revision: number;
+  cachedSnapshot?: SubagentTranscriptSnapshot;
+}
+
+interface MutableJobLogState {
+  readonly jobId: string;
+  readonly logPath: string;
+  active: boolean;
+  size: number;
+  mtimeMs: number | null;
+  tailLines: readonly string[];
+}
+
+export class SubagentActivityWatcher {
+  private readonly _pathOpts: TranscriptPathOptions;
+  private readonly _intervalMs: number;
+  private readonly _now: () => number;
+  private readonly _onChange: () => void;
+
+  private readonly _conversations = new Map<string, MutableConversationState>();
+  private readonly _jobLogs = new Map<string, MutableJobLogState>();
+
+  private _timer: ReturnType<typeof setInterval> | undefined;
+  private _refreshInFlight: Promise<boolean> | null = null;
+  private _refreshQueued = false;
+  private _disposed = false;
+
+  constructor(options: SubagentActivityWatcherOptions) {
+    this._pathOpts = options.pathOpts ?? {};
+    this._intervalMs = Math.max(
+      MIN_POLL_INTERVAL_MS,
+      options.intervalMs ?? DEFAULT_POLL_INTERVAL_MS,
+    );
+    this._now = options.now ?? (() => Date.now());
+    this._onChange = options.onChange;
+  }
+
+  getSnapshot(conversationId: string): SubagentTranscriptSnapshot | undefined {
+    const state = this._conversations.get(conversationId.trim());
+    if (!state) return undefined;
+    if (!state.cachedSnapshot || state.cachedSnapshot.revision !== state.revision) {
+      state.cachedSnapshot = this.buildSnapshot(state);
+    }
+    return state.cachedSnapshot;
+  }
+
+  getJobLogTail(logPath: string): readonly string[] | undefined {
+    const normalized = normalizeLocalLogPath(logPath);
+    return normalized ? this._jobLogs.get(normalized)?.tailLines : undefined;
+  }
+
+  syncTargets(
+    conversations: readonly WatchedConversationTarget[],
+    jobLogs: readonly WatchedJobLogTarget[],
+  ): void {
+    if (this._disposed) return;
+
+    let needsImmediateFlush = false;
+    let hasActive = false;
+
+    const nextConvActive = new Map<string, boolean>();
+    for (const target of conversations) {
+      const id = target.conversationId.trim();
+      if (!id) continue;
+      nextConvActive.set(id, (nextConvActive.get(id) ?? false) || target.active);
+    }
+
+    for (const [id, active] of nextConvActive) {
+      if (active) hasActive = true;
+      const existing = this._conversations.get(id);
+      if (!existing) {
+        this._conversations.set(id, {
+          conversationId: id,
+          filePath: getTranscriptPath(id, this._pathOpts),
+          active,
+          byteOffset: 0,
+          lastMtimeMs: null,
+          pendingBytes: Buffer.alloc(0),
+          totalTokens: 0,
+          toolCount: 0,
+          spans: [],
+          openIndices: [],
+          revision: 0,
+        });
+        needsImmediateFlush = true;
+      } else if (existing.active !== active) {
+        if (existing.active && !active) {
+          // One final flush pass when transitioning active -> settled
+          needsImmediateFlush = true;
+        }
+        existing.active = active;
+      }
+    }
+
+    for (const existing of this._conversations.values()) {
+      if (!nextConvActive.has(existing.conversationId)) {
+        if (existing.active) {
+          existing.active = false;
+          needsImmediateFlush = true;
+        }
+      }
+    }
+
+    const nextJobActive = new Map<string, WatchedJobLogTarget>();
+    for (const target of jobLogs) {
+      const logPath = normalizeLocalLogPath(target.logPath);
+      if (!logPath) continue;
+      const prev = nextJobActive.get(logPath);
+      nextJobActive.set(logPath, {
+        jobId: target.jobId,
+        logPath,
+        active: Boolean(prev?.active || target.active),
+      });
+    }
+
+    for (const [logPath, target] of nextJobActive) {
+      if (target.active) hasActive = true;
+      const existing = this._jobLogs.get(logPath);
+      if (!existing) {
+        this._jobLogs.set(logPath, {
+          jobId: target.jobId,
+          logPath,
+          active: target.active,
+          size: -1,
+          mtimeMs: null,
+          tailLines: [],
+        });
+        needsImmediateFlush = true;
+      } else if (existing.active !== target.active) {
+        if (existing.active && !target.active) {
+          needsImmediateFlush = true;
+        }
+        existing.active = target.active;
+      }
+    }
+
+    for (const existing of this._jobLogs.values()) {
+      if (!nextJobActive.has(existing.logPath)) {
+        if (existing.active) {
+          existing.active = false;
+          needsImmediateFlush = true;
+        }
+      }
+    }
+
+    if (hasActive) {
+      this.ensureTimer();
+    } else {
+      this.clearTimer();
+    }
+
+    if (needsImmediateFlush) {
+      void this.refreshNow();
+    }
+  }
+
+  async refreshNow(): Promise<boolean> {
+    if (this._disposed) return false;
+    if (this._refreshInFlight) {
+      this._refreshQueued = true;
+      return this._refreshInFlight;
+    }
+
+    const run = async (): Promise<boolean> => {
+      let changed = false;
+      do {
+        this._refreshQueued = false;
+        const convList = Array.from(this._conversations.values());
+        const logList = Array.from(this._jobLogs.values());
+        const results = await Promise.all([
+          ...convList.map(c => this.pollConversation(c)),
+          ...logList.map(l => this.pollJobLog(l)),
+        ]);
+        if (results.some(Boolean)) {
+          changed = true;
+        }
+      } while (this._refreshQueued && !this._disposed);
+
+      if (changed && !this._disposed) {
+        this._onChange();
+      }
+      return changed;
+    };
+
+    const p = run().finally(() => {
+      if (this._refreshInFlight === p) {
+        this._refreshInFlight = null;
+      }
+    });
+    this._refreshInFlight = p;
+    return p;
+  }
+
+  reset(): void {
+    this.clearTimer();
+    this._conversations.clear();
+    this._jobLogs.clear();
+    this._refreshQueued = false;
+  }
+
+  dispose(): void {
+    this._disposed = true;
+    this.reset();
+  }
+
+  private ensureTimer(): void {
+    if (this._timer !== undefined || this._disposed) return;
+    this._timer = setInterval(() => {
+      void this.refreshNow();
+    }, this._intervalMs);
+    this._timer.unref?.();
+  }
+
+  private clearTimer(): void {
+    if (this._timer !== undefined) {
+      clearInterval(this._timer);
+      this._timer = undefined;
+    }
+  }
+
+  private async pollConversation(state: MutableConversationState): Promise<boolean> {
+    if (this._disposed) return false;
+
+    let size: number;
+    let mtimeMs: number;
+    try {
+      const st = await fs.stat(state.filePath);
+      if (!st.isFile()) return false;
+      size = st.size;
+      mtimeMs = st.mtimeMs;
+    } catch {
+      return false;
+    }
+
+    if (size === state.byteOffset && mtimeMs === state.lastMtimeMs) {
+      return false;
+    }
+
+    let truncated = false;
+    if (size < state.byteOffset) {
+      state.byteOffset = 0;
+      state.lastMtimeMs = null;
+      state.pendingBytes = Buffer.alloc(0);
+      state.firstTimestampMs = undefined;
+      state.lastActivityMs = undefined;
+      state.model = undefined;
+      state.contextTokens = undefined;
+      state.totalTokens = 0;
+      state.toolCount = 0;
+      state.spans = [];
+      state.openIndices = [];
+      state.lastAssistantLine = undefined;
+      truncated = true;
+    }
+
+    const readFrom = state.byteOffset;
+    const bytesToRead = size - readFrom;
+    if (bytesToRead <= 0) {
+      state.lastMtimeMs = mtimeMs;
+      if (truncated) {
+        state.revision += 1;
+        state.cachedSnapshot = undefined;
+        return true;
+      }
+      return false;
+    }
+
+    let chunk: Buffer;
+    try {
+      chunk = await readFileSlice(state.filePath, readFrom, bytesToRead);
+    } catch {
+      return false;
+    }
+
+    if (this._disposed || this._conversations.get(state.conversationId) !== state) {
+      return false;
+    }
+
+    const changed = this.consumeTranscriptChunk(state, chunk, readFrom === 0);
+    state.byteOffset = readFrom + chunk.length;
+    state.lastMtimeMs = mtimeMs;
+
+    if (changed || truncated) {
+      state.revision += 1;
+      state.cachedSnapshot = undefined;
+    }
+    return changed || truncated;
+  }
+
+  private consumeTranscriptChunk(
+    state: MutableConversationState,
+    chunk: Buffer,
+    isStartOfFile: boolean,
+  ): boolean {
+    if (chunk.length === 0) return false;
+
+    const combined =
+      state.pendingBytes.length > 0 ? Buffer.concat([state.pendingBytes, chunk]) : chunk;
+    const lastNl = combined.lastIndexOf(0x0a);
+    if (lastNl === -1) {
+      state.pendingBytes = Buffer.from(combined);
+      return false;
+    }
+
+    const complete = combined.subarray(0, lastNl + 1);
+    const tail = combined.subarray(lastNl + 1);
+    state.pendingBytes = tail.length > 0 ? Buffer.from(tail) : Buffer.alloc(0);
+
+    let text = complete.toString('utf8');
+    if (isStartOfFile && text.charCodeAt(0) === 0xfeff) {
+      text = text.slice(1);
+    }
+
+    let changed = false;
+    for (const rawLine of text.split(/\r?\n/)) {
+      const trimmed = rawLine.trim();
+      if (!trimmed) continue;
+      let raw: unknown;
+      try {
+        raw = JSON.parse(trimmed);
+      } catch {
+        continue;
+      }
+      if (!isPlainObject(raw)) continue;
+
+      const ts = parseTranscriptTimestampMs(raw);
+      if (ts !== undefined) {
+        if (state.firstTimestampMs === undefined || ts < state.firstTimestampMs) {
+          state.firstTimestampMs = ts;
+        }
+        if (state.lastActivityMs === undefined || ts > state.lastActivityMs) {
+          state.lastActivityMs = ts;
+        }
+      }
+
+      const recordType = typeof raw['type'] === 'string' ? raw['type'].toUpperCase() : '';
+      if (recordType === 'PLANNER_RESPONSE') {
+        const turnTs = ts ?? this._now();
+        this.closeOpenEvents(state, turnTs, 'ok');
+
+        if (typeof raw['model'] === 'string' && raw['model'].trim().length > 0) {
+          const nextModel = raw['model'].trim();
+          if (state.model !== nextModel) {
+            state.model = nextModel;
+            changed = true;
+          }
+        }
+
+        const fields = extractTokenFields(raw);
+        const uncached = fields.input ?? 0;
+        const cacheRead = fields.cacheRead ?? 0;
+        const output = fields.output ?? 0;
+        const turnTotal = uncached + cacheRead + output;
+        if (turnTotal > 0) {
+          state.contextTokens = turnTotal;
+          state.totalTokens += turnTotal;
+          changed = true;
+        }
+
+        if (typeof raw['content'] === 'string' && raw['content'].trim().length > 0) {
+          const line = extractFirstPlainLine(raw['content']);
+          if (line && line !== state.lastAssistantLine) {
+            state.lastAssistantLine = line;
+            changed = true;
+          }
+        }
+
+        const rawToolCalls = Array.isArray(raw['tool_calls'])
+          ? raw['tool_calls']
+          : Array.isArray(raw['toolCalls'])
+            ? raw['toolCalls']
+            : [];
+        for (const tc of rawToolCalls) {
+          if (!isPlainObject(tc)) continue;
+          const toolName = typeof tc['name'] === 'string' ? tc['name'] : '';
+          if (!toolName.trim()) continue;
+          state.toolCount += 1;
+          const ev = formatToolCallEvent(toolName, tc['args'], turnTs);
+          this.appendSpan(state, ev);
+          changed = true;
+        }
+      } else if (recordType === 'GENERIC') {
+        const content = typeof raw['content'] === 'string' ? raw['content'] : '';
+        const t1 = parseGenericCompletedAt(raw, content) ?? this._now();
+        if (state.lastActivityMs === undefined || t1 > state.lastActivityMs) {
+          state.lastActivityMs = t1;
+        }
+        const rawStatus =
+          typeof raw['status'] === 'string' ? raw['status'].trim().toUpperCase() : '';
+        const failed =
+          rawStatus === 'FAILED' ||
+          rawStatus === 'ERROR' ||
+          rawStatus === 'CANCELLED' ||
+          EXIT_CODE_NONZERO_RE.test(content);
+        if (this.closeOldestOpenEvent(state, t1, failed ? 'err' : 'ok')) {
+          changed = true;
+        }
+      }
+    }
+
+    return changed;
+  }
+
+  private appendSpan(state: MutableConversationState, ev: SubagentToolEvent): void {
+    const idx = state.spans.length;
+    state.spans.push(ev);
+    if (ev.state === 'run') {
+      state.openIndices.push(idx);
+    }
+    if (state.spans.length > MAX_SPANS_PER_CONVERSATION) {
+      const drop = state.spans.length - MAX_SPANS_PER_CONVERSATION;
+      state.spans.splice(0, drop);
+      state.openIndices = state.openIndices
+        .map(i => i - drop)
+        .filter(i => i >= 0);
+    }
+  }
+
+  private closeOldestOpenEvent(
+    state: MutableConversationState,
+    t1: number,
+    closeState: 'ok' | 'err',
+  ): boolean {
+    const idx = state.openIndices.shift();
+    if (idx === undefined) return false;
+    const prev = state.spans[idx];
+    if (!prev || prev.state !== 'run') return false;
+    state.spans[idx] = {
+      ...prev,
+      state: closeState,
+      t1: Math.max(prev.t0, t1),
+    };
+    return true;
+  }
+
+  private closeOpenEvents(
+    state: MutableConversationState,
+    t1: number,
+    closeState: 'ok' | 'err',
+  ): void {
+    if (state.openIndices.length === 0) return;
+    for (const idx of state.openIndices) {
+      const prev = state.spans[idx];
+      if (!prev || prev.state !== 'run') continue;
+      state.spans[idx] = {
+        ...prev,
+        state: closeState,
+        t1: Math.max(prev.t0, t1),
+      };
+    }
+    state.openIndices = [];
+  }
+
+  private buildSnapshot(state: MutableConversationState): SubagentTranscriptSnapshot {
+    const recentTools: SubagentToolEvent[] = [];
+    for (
+      let i = state.spans.length - 1;
+      i >= 0 && recentTools.length < MAX_RECENT_TOOLS;
+      i--
+    ) {
+      recentTools.push(state.spans[i]!);
+    }
+
+    let currentCall: SubagentToolEvent | undefined;
+    for (let i = state.openIndices.length - 1; i >= 0; i--) {
+      const candidate = state.spans[state.openIndices[i]!];
+      if (candidate?.state === 'run') {
+        currentCall = candidate;
+        break;
+      }
+    }
+    if (!currentCall && state.spans.length > 0) {
+      currentCall = state.spans[state.spans.length - 1];
+    }
+
+    const isWaitingOnOwnWork =
+      currentCall?.state === 'run' && currentCall.isWaitingTool === true;
+
+    return {
+      conversationId: state.conversationId,
+      ...(state.firstTimestampMs !== undefined ? { firstTimestampMs: state.firstTimestampMs } : {}),
+      ...(state.lastActivityMs !== undefined ? { lastActivityMs: state.lastActivityMs } : {}),
+      ...(state.model !== undefined ? { model: state.model } : {}),
+      ...(state.contextTokens !== undefined ? { contextTokens: state.contextTokens } : {}),
+      totalTokens: state.totalTokens,
+      toolCount: state.toolCount,
+      ...(currentCall ? { currentCall } : {}),
+      recentTools,
+      spans: state.spans.slice(),
+      ...(state.lastAssistantLine !== undefined ? { lastAssistantLine: state.lastAssistantLine } : {}),
+      isWaitingOnOwnWork,
+      revision: state.revision,
+    };
+  }
+
+  private async pollJobLog(state: MutableJobLogState): Promise<boolean> {
+    if (this._disposed) return false;
+    let size: number;
+    let mtimeMs: number;
+    try {
+      const st = await fs.stat(state.logPath);
+      if (!st.isFile()) return false;
+      size = st.size;
+      mtimeMs = st.mtimeMs;
+    } catch {
+      return false;
+    }
+
+    if (size === state.size && mtimeMs === state.mtimeMs) {
+      return false;
+    }
+
+    const offset = Math.max(0, size - MAX_JOB_LOG_TAIL_BYTES);
+    const length = size - offset;
+    let nextLines: string[] = [];
+    if (length > 0) {
+      let buf: Buffer;
+      try {
+        buf = await readFileSlice(state.logPath, offset, length);
+      } catch {
+        return false;
+      }
+      if (this._disposed || this._jobLogs.get(state.logPath) !== state) {
+        return false;
+      }
+      let text = buf.toString('utf8');
+      if (offset > 0) {
+        const firstNl = text.indexOf('\n');
+        if (firstNl >= 0) {
+          text = text.slice(firstNl + 1);
+        }
+      }
+      const cleaned: string[] = [];
+      for (const rawLine of text.split(/\r?\n/)) {
+        const single = rawLine.replace(/[\x00-\x1f\x7f]+/g, ' ').trim();
+        if (single) cleaned.push(single);
+      }
+      nextLines = cleaned.slice(-MAX_JOB_LOG_LINES);
+    }
+
+    state.size = size;
+    state.mtimeMs = mtimeMs;
+    const same =
+      nextLines.length === state.tailLines.length &&
+      nextLines.every((l, idx) => l === state.tailLines[idx]);
+    if (same) return false;
+    state.tailLines = nextLines;
+    return true;
+  }
+}

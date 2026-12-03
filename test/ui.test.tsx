@@ -1887,18 +1887,19 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     expect(host.findWireNodes(n => n.p?.['role'] === 'oma.bee.hud').length).toBeGreaterThan(0);
 
     // 1. `/swarm 做点事` MUST pass through untouched to `agy acp`, NEVER open Swarm Board overlay,
-    //    and trigger `oma-swarm-fx` while the swarm is actively running (`isSwarmWorking === true`)
+    //    and keeps orbiting `oma.swarm.fx` hidden while `ENABLE_SWARM_ORBIT_FX = false`
     await controller.submitInput('/swarm 做点事');
     await waitFor(() => receivedPrompts.includes('/swarm 做点事') && !controller.store.getState().isStreaming);
     expect(controller.store.getState().swarmTriggeredInSession).toBe(true);
-    const fxSheet = host.tspMessages.find(
-      m => m.verb === 's' && m.body['name'] === 'oma-swarm-fx' && typeof m.body['css'] === 'string'
-    );
-    expect(fxSheet).toBeDefined();
-    expect(String(fxSheet?.body['css'] ?? '')).toContain('@keyframes oma-bee-orbit');
-    expect(String(fxSheet?.body['css'] ?? '')).not.toContain('url(');
-    expect(String(fxSheet?.body['css'] ?? '')).not.toContain('position: fixed');
-    expect(host.findWireNodes(n => n.p?.['role'] === 'oma.swarm.fx').length).toBeGreaterThan(0);
+    expect(SWARM_BEE_EFFECT_CSS).toContain('@keyframes oma-bee-orbit');
+    expect(SWARM_BEE_EFFECT_CSS).not.toContain('url(');
+    expect(SWARM_BEE_EFFECT_CSS).not.toContain('position: fixed');
+    expect(
+      host.tspMessages.find(
+        m => m.verb === 's' && m.body['name'] === 'oma-swarm-fx' && typeof m.body['css'] === 'string'
+      )
+    ).toBeUndefined();
+    expect(host.findWireNodes(n => n.p?.['role'] === 'oma.swarm.fx')).toHaveLength(0);
     expect(controller.store.getState().swarmBoardOpen).toBe(false);
     expect(controller.store.getState().picker).toBeNull();
     expect(controller.isSwarmWatcherActive).toBe(true);
@@ -4002,18 +4003,14 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
 
     await waitFor(() => controller.store.isSwarmWorking === true);
 
-    // Stylesheet installed (ONLY perimeter bee animation, zero composer box animation) + dynamic bee count matching actual active members (2: coordinator + worker-bee)
+    // Orbiting bee CSS remains intact while `oma.swarm.fx` node & stylesheet are temporarily hidden;
+    // HUD bee capsule and active swarm composer controls remain mounted.
+    expect(SWARM_BEE_EFFECT_CSS).toContain('@keyframes oma-bee-orbit');
     expect(SWARM_BEE_EFFECT_CSS).not.toContain('oma-swarm-glow');
     const fx2Msg = host.tspMessages.filter(m => m.verb === 's' && m.body['name'] === 'oma-swarm-fx').pop();
-    expect(typeof fx2Msg?.body['css']).toBe('string');
-    expect(String(fx2Msg?.body['css'])).toContain('oma.swarm.bee-2');
-    expect(String(fx2Msg?.body['css'])).not.toContain('oma.swarm.bee-3');
-    expect(String(fx2Msg?.body['css'])).not.toContain('oma-swarm-glow');
+    expect(fx2Msg).toBeUndefined();
     current = replayCurrentWireNodes();
-    expect(current.has('dock.composer.swarm-fx')).toBe(true);
-    expect(current.has('dock.composer.swarm-fx.bee-1')).toBe(true);
-    expect(current.has('dock.composer.swarm-fx.bee-2')).toBe(true);
-    expect(current.has('dock.composer.swarm-fx.bee-3')).toBe(false);
+    expect(current.has('dock.composer.swarm-fx')).toBe(false);
     expect(current.has('dock.hud.running.agents.bee')).toBe(true);
     expect(current.get('dock.hud.running.agents.bee')?.p['role']).toBe('oma.bee.hud');
     expect(current.has('dock.composer.bar.stop')).toBe(true);
@@ -4039,11 +4036,10 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     );
     await waitFor(() => controller.store.getState().swarmSnapshot?.counts.activeMembers === 5);
     current = replayCurrentWireNodes();
-    expect(current.has('dock.composer.swarm-fx.bee-5')).toBe(true);
-    expect(current.has('dock.composer.swarm-fx.bee-6')).toBe(false);
-    const fx5Msg = host.tspMessages.filter(m => m.verb === 's' && m.body['name'] === 'oma-swarm-fx').pop();
-    expect(String(fx5Msg?.body['css'])).toContain('oma.swarm.bee-5');
-    expect(String(fx5Msg?.body['css'])).not.toContain('oma.swarm.bee-6');
+    expect(current.has('dock.composer.swarm-fx')).toBe(false);
+    expect(
+      host.tspMessages.filter(m => m.verb === 's' && m.body['name'] === 'oma-swarm-fx')
+    ).toHaveLength(0);
 
     // Steering during active swarm (`!isStreaming && isSwarmWorking`): typing switches Stop -> Send & Enter succeeds!
     host.input.emit('Add extra unit test');
@@ -4109,11 +4105,11 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     await waitFor(() => host.osc7501.slice(oscLenBeforeSwarm).includes('state=done'));
 
     current = replayCurrentWireNodes();
-    // Swarm animation (`oma.swarm.fx` / `oma-swarm-fx`) unmounts and unloads once swarm stops running, while static HUD bee stays
+    // Orbiting bee FX stays hidden while static HUD bee stays and Stop switches back to Send
     expect(current.has('dock.composer.swarm-fx')).toBe(false);
-    const fxUnloadMsg = host.tspMessages.filter(m => m.verb === 's' && m.body['name'] === 'oma-swarm-fx').pop();
-    expect(fxUnloadMsg).toBeDefined();
-    expect(fxUnloadMsg?.body['css'] ?? null).toBeNull();
+    expect(
+      host.tspMessages.filter(m => m.verb === 's' && m.body['name'] === 'oma-swarm-fx')
+    ).toHaveLength(0);
     expect(current.has('dock.hud.running.agents.bee')).toBe(true);
     expect(current.has('dock.composer.bar.send')).toBe(true);
     expect(current.has('dock.composer.bar.stop')).toBe(false);
