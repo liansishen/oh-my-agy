@@ -45,7 +45,7 @@ import {
   parseOrchestratorModelSpec,
   type AgyOrchestratorSettings,
 } from '../config/agy_settings';
-import type { ToolDisplayMode } from '../config/config';
+import type { QueuedMessageBehavior, ToolDisplayMode } from '../config/config';
 import { DraftEngine, type DraftEngineOptions } from '../editor/draft';
 import { InputHistory, type InputHistoryOptions } from '../editor/history';
 import {
@@ -447,6 +447,17 @@ export interface ContextUsageState {
   readonly cost?: { readonly amount: number; readonly currency: string };
 }
 
+export type PendingMessageMode = 'follow-up' | 'steer';
+
+export interface QueuedMessageItem {
+  readonly id: string;
+  readonly text: string;
+  readonly attachments: readonly AttachmentItem[];
+  readonly suppressedMentions: readonly string[];
+  readonly mode: PendingMessageMode;
+  readonly createdAt: number;
+}
+
 export type ConnectionStatus =
   | 'initializing'
   | 'ready'
@@ -564,6 +575,8 @@ export interface AppState {
   readonly queuedQuestionCount: number;
   readonly completion: CompletionPopupState;
   readonly pendingAttachments: readonly AttachmentItem[];
+  readonly queuedMessages: readonly QueuedMessageItem[];
+  readonly queuedMessagesBehavior: QueuedMessageBehavior;
   readonly toasts: readonly ToastItem[];
   readonly activeToast: ToastItem | null;
   readonly crashError: CrashBannerState | null;
@@ -585,6 +598,7 @@ export interface AppStoreOptions {
   readonly showThinking?: boolean;
   readonly expandAllTools?: boolean;
   readonly toolDisplayMode?: ToolDisplayMode;
+  readonly queuedMessagesBehavior?: QueuedMessageBehavior;
   readonly orchestratorSettings?: AgyOrchestratorSettings;
   readonly terminalRows?: number;
   readonly initialAgentVersion?: string;
@@ -733,6 +747,9 @@ export class AppStore {
   private _completion: CompletionPopupState = EMPTY_COMPLETION;
 
   private _pendingAttachments: AttachmentItem[] = [];
+  private _queuedMessages: QueuedMessageItem[] = [];
+  private _queuedMessageSeq = 0;
+  private _queuedMessagesBehavior: QueuedMessageBehavior;
   private _toasts: ToastItem[] = [];
   private _toastSeq = 0;
 
@@ -755,6 +772,7 @@ export class AppStore {
     this._showThinking = options.showThinking ?? true;
     this._expandAllTools = options.expandAllTools ?? false;
     this._toolDisplayMode = options.toolDisplayMode ?? 'all';
+    this._queuedMessagesBehavior = options.queuedMessagesBehavior ?? 'queue';
     this._lastVisibleToolDisplayMode =
       this._toolDisplayMode === 'hidden' ? 'compact' : this._toolDisplayMode;
     this._orchestratorSettings = options.orchestratorSettings ?? {};
@@ -1297,6 +1315,8 @@ export class AppStore {
       queuedQuestionCount: this._questionQueue.length,
       completion: this._completion,
       pendingAttachments: this._pendingAttachments,
+      queuedMessages: [...this._queuedMessages],
+      queuedMessagesBehavior: this._queuedMessagesBehavior,
       toasts: this._toasts,
       activeToast,
       crashError: this._crashError,
@@ -1625,6 +1645,7 @@ export class AppStore {
     this._sessionTitleSource = null;
     this._isStreaming = false;
     this._pendingAttachments = [];
+    this._queuedMessages = [];
     this._completion = EMPTY_COMPLETION;
     this._swarmSnapshot = null;
     this._hasSwarmHint = false;
@@ -3387,6 +3408,70 @@ export class AppStore {
     const prev = this._pendingAttachments;
     if (prev.length === 0) return [];
     this._pendingAttachments = [];
+    this.emit();
+    return prev;
+  }
+
+  setQueuedMessagesBehavior(behavior: QueuedMessageBehavior): void {
+    if (this._queuedMessagesBehavior === behavior) return;
+    this._queuedMessagesBehavior = behavior;
+    this.emit();
+  }
+
+  enqueueMessage(input: {
+    readonly text: string;
+    readonly attachments?: readonly AttachmentItem[];
+    readonly suppressedMentions?: readonly string[];
+    readonly mode?: PendingMessageMode;
+    readonly front?: boolean;
+  }): QueuedMessageItem {
+    const item: QueuedMessageItem = {
+      id: `q-${++this._queuedMessageSeq}`,
+      text: input.text,
+      attachments: [...(input.attachments ?? [])],
+      suppressedMentions: [...(input.suppressedMentions ?? [])],
+      mode: input.mode ?? 'follow-up',
+      createdAt: this._now(),
+    };
+    this._queuedMessages = input.front
+      ? [item, ...this._queuedMessages]
+      : [...this._queuedMessages, item];
+    this.emit();
+    return item;
+  }
+
+  shiftQueuedMessage(): QueuedMessageItem | undefined {
+    if (this._queuedMessages.length === 0) return undefined;
+    const [head, ...rest] = this._queuedMessages;
+    this._queuedMessages = rest;
+    this.emit();
+    return head;
+  }
+
+  popLastQueuedMessage(): QueuedMessageItem | undefined {
+    if (this._queuedMessages.length === 0) return undefined;
+    const last = this._queuedMessages[this._queuedMessages.length - 1];
+    this._queuedMessages = this._queuedMessages.slice(0, -1);
+    this.emit();
+    return last;
+  }
+
+  removeQueuedMessage(id: string): QueuedMessageItem | undefined {
+    const idx = this._queuedMessages.findIndex((item) => item.id === id);
+    if (idx < 0) return undefined;
+    const target = this._queuedMessages[idx]!;
+    this._queuedMessages = [
+      ...this._queuedMessages.slice(0, idx),
+      ...this._queuedMessages.slice(idx + 1),
+    ];
+    this.emit();
+    return target;
+  }
+
+  clearQueuedMessages(): QueuedMessageItem[] {
+    if (this._queuedMessages.length === 0) return [];
+    const prev = [...this._queuedMessages];
+    this._queuedMessages = [];
     this.emit();
     return prev;
   }

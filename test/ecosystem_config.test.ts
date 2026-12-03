@@ -428,6 +428,7 @@ describe('src/config/config.ts recent_models & atomic saveConfig', () => {
         tool_display: 'compact',
         tool_preview_lines: 24,
         todo_provider: 'native',
+        queued_messages: 'queue',
         osc_7501: true,
         reopen_anchor: false,
       },

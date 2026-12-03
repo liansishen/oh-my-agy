@@ -2527,14 +2527,14 @@ export class TranscriptStore {
   beginUserTurn(
     text: string,
     attachments: readonly AttachmentItem[] = [],
-    options: { readonly isReplaying?: boolean } = {},
+    options: { readonly isReplaying?: boolean; readonly preserveRunningTools?: boolean } = {},
   ): TranscriptTurn {
     const now = this._now();
     // Defensively close any lingering running thoughts / deferred background turn
     if (this.activeTurn) {
       const prevTurn = this.activeTurn;
       this.finalizeRunningThoughts(prevTurn, { now });
-      if (!options.isReplaying) {
+      if (!options.isReplaying && !options.preserveRunningTools) {
         for (const task of this._detachedBgTasks.values()) {
           if (
             task.status === 'running' &&
@@ -2594,6 +2594,38 @@ export class TranscriptStore {
     this._turns.push(turn);
     this._activeTurnIndex = index;
     return turn;
+  }
+
+  /**
+   * Roll back an unsettled empty tail turn created right before a transient busy
+   * rejection on a concurrent steer `session/prompt`, restoring the prior turn as active.
+   */
+  rollbackEmptyTurn(turnIndex: number): boolean {
+    if (turnIndex < 0 || turnIndex !== this._turns.length - 1) return false;
+    const tail = this._turns[turnIndex];
+    if (
+      !tail ||
+      tail.settled ||
+      tail.timeline.length > 0 ||
+      tail.toolCalls.length > 0 ||
+      tail.notices.length > 0 ||
+      tail.agents.length > 0 ||
+      tail.thoughts.length > 0 ||
+      tail.assistantSegments.length > 0
+    ) {
+      return false;
+    }
+    this._turns.pop();
+    if (this._turns.length === 0) {
+      this._activeTurnIndex = -1;
+      return true;
+    }
+    const prev = this._turns[this._turns.length - 1]!;
+    prev.status = 'streaming';
+    prev.endedAt = undefined;
+    this._activeTurnIndex = prev.index;
+    this.bumpTurn(prev);
+    return true;
   }
 
   /**

@@ -3626,3 +3626,120 @@ describe('P0/P1 commands, semantic icons, completion popup & state machine', () 
     expect(transcript.turns[0]!.agents.every(a => a.status === 'done')).toBe(true);
   });
 });
+
+describe('QueuedMessages & Transcript steer primitives', () => {
+  test('AppStore queuedMessages supports FIFO enqueue, front steer, popLast, remove, clear, and resetSessionState', () => {
+    let tick = 1000;
+    const app = new AppStore({
+      cwd: '/tmp/queue-unit',
+      now: () => ++tick,
+      queuedMessagesBehavior: 'queue',
+    });
+
+    expect(app.getState().queuedMessagesBehavior).toBe('queue');
+    app.setQueuedMessagesBehavior('steer');
+    expect(app.getState().queuedMessagesBehavior).toBe('steer');
+
+    const imgAtt = {
+      id: 'att-img-1',
+      kind: 'image' as const,
+      name: 'img.png',
+      mime: 'image/png',
+      base64Data: 'AAAA',
+    };
+    const q1 = app.enqueueMessage({
+      text: 'first follow-up',
+      attachments: [imgAtt],
+      suppressedMentions: ['/tmp/queue-unit/secret.txt'],
+      mode: 'follow-up',
+    });
+    const q2 = app.enqueueMessage({
+      text: 'second follow-up',
+      mode: 'follow-up',
+    });
+    const qSteer = app.enqueueMessage({
+      text: 'urgent steer',
+      mode: 'steer',
+      front: true,
+    });
+
+    expect(app.getState().queuedMessages.map(item => item.id)).toEqual([
+      qSteer.id,
+      q1.id,
+      q2.id,
+    ]);
+    expect(app.getState().queuedMessages[0]?.mode).toBe('steer');
+    expect(app.getState().queuedMessages[1]?.attachments).toHaveLength(1);
+    expect(app.getState().queuedMessages[1]?.suppressedMentions).toEqual([
+      '/tmp/queue-unit/secret.txt',
+    ]);
+
+    expect(app.shiftQueuedMessage()?.id).toBe(qSteer.id);
+    expect(app.popLastQueuedMessage()?.id).toBe(q2.id);
+    expect(app.getState().queuedMessages.map(item => item.id)).toEqual([q1.id]);
+
+    const q3 = app.enqueueMessage({ text: 'third follow-up' });
+    expect(app.removeQueuedMessage(q1.id)?.text).toBe('first follow-up');
+    expect(app.getState().queuedMessages.map(item => item.id)).toEqual([q3.id]);
+
+    const cleared = app.clearQueuedMessages();
+    expect(cleared.map(item => item.text)).toEqual(['third follow-up']);
+    expect(app.getState().queuedMessages).toHaveLength(0);
+
+    app.enqueueMessage({ text: 'across reset' });
+    expect(app.getState().queuedMessages).toHaveLength(1);
+    app.resetSessionState({ keepCommands: true });
+    expect(app.getState().queuedMessages).toHaveLength(0);
+  });
+
+  test('TranscriptStore preserves running background tools across steer beginUserTurn and rolls back empty tail turns cleanly', () => {
+    let now = 50_000;
+    const transcript = new TranscriptStore({ now: () => (now += 100) });
+
+    const turn0 = transcript.beginUserTurn('primary turn');
+    transcript.applySessionUpdate({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'tc-swarm-wait-keep',
+      name: 'swarm_wait',
+      kind: 'other',
+      status: 'in_progress',
+      title: 'swarm_wait',
+      rawInput: { since: 0 },
+    });
+
+    // Steer turn must close turn0 without cancelling in-progress tools
+    const turn1 = transcript.beginUserTurn('steer direction', [], {
+      preserveRunningTools: true,
+    });
+    expect(turn1.index).toBe(1);
+    expect(turn0.toolCalls[0]?.status).toBe('running');
+    expect(transcript.activeTurn?.index).toBe(1);
+
+    // Rollback empty tail turn (e.g. after transient -32003 busy) restores turn0 as active & streaming
+    expect(transcript.rollbackEmptyTurn(turn1.index)).toBe(true);
+    expect(transcript.turns).toHaveLength(1);
+    expect(transcript.activeTurn?.index).toBe(0);
+    expect(turn0.status).toBe('streaming');
+
+    // Steer turn with content must refuse rollback
+    const turn1Again = transcript.beginUserTurn('steer accepted', [], {
+      preserveRunningTools: true,
+    });
+    transcript.applySessionUpdate({
+      sessionUpdate: 'agent_message_chunk',
+      content: { type: 'text', text: 'Working on steer' },
+    });
+    expect(transcript.rollbackEmptyTurn(turn1Again.index)).toBe(false);
+    expect(transcript.turns).toHaveLength(2);
+    expect(turn0.toolCalls[0]?.status).toBe('running');
+
+    // Original running tool on turn0 can still finish normally
+    transcript.applySessionUpdate({
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'tc-swarm-wait-keep',
+      status: 'completed',
+      rawOutput: { output: 'Woken by board post' },
+    });
+    expect(turn0.toolCalls[0]?.status).toBe('done');
+  });
+});

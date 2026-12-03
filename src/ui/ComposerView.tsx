@@ -29,6 +29,7 @@ import {
   formatContextUsage,
   type AppState,
   type ModalPickerKind,
+  type QueuedMessageItem,
 } from '../state/store';
 import type { BackgroundJobsSnapshot, PlanState, TranscriptTurn } from '../state/transcript';
 import type { TrayViewSnapshot } from '../state/tray';
@@ -104,6 +105,8 @@ export interface ComposerCallbacks {
   readonly onOpenJobs?: () => void;
   readonly onOpenGit?: () => void;
   readonly onTrayAction?: (act: string, ref: string) => void;
+  readonly onEditQueuedMessage?: (id: string) => void;
+  readonly onSteerQueuedMessage?: (id: string) => void;
 }
 
 export interface ComposerViewProps {
@@ -365,6 +368,15 @@ export function computeEditorGhost(
   return trailingSpace.length > 0 ? found.argHint : ` ${found.argHint}`;
 }
 
+/** Format a queued message entry onto a compact single line for `omp.queue.item`. */
+export function formatQueuedMessageLine(item: QueuedMessageItem): string {
+  const singleLine = item.text.replace(/\t+/g, ' ').replace(/\s*\r?\n\s*/g, ' ↵ ').trim();
+  const attCount = item.attachments.length;
+  if (attCount === 0) return singleLine;
+  const suffix = attCount === 1 ? '1 attachment' : `${attCount} attachments`;
+  return singleLine.length > 0 ? `${singleLine} (+${suffix})` : suffix;
+}
+
 /**
  * Bottom dock region aligned 1:1 with `omp`'s native TSP 3-layer dock layout,
  * enhanced with:
@@ -372,9 +384,9 @@ export function computeEditorGhost(
  *    when the session is in swarm mode (`state.hasSwarm`).
  * 2. Orbiting pixel bees (`oma.swarm.fx`) around `omp.editor` while `state.isSwarmWorking`.
  * 3. Live muted placeholder & `omp.working` banner during swarm/background activity.
- * 4. Smart Stop/Send button toggling: shows `Stop` while `isStreaming` or while
+ * 4. Smart Stop/Send button toggling: shows `Stop` while `isStreaming` or
  *    background/swarm tasks run with an empty draft, and switches to `Send` as soon as
- *    the user types steering/follow-up text or adds attachments (`!isStreaming`).
+ *    the user types steering/follow-up text or adds attachments (`hasDraftOrAttachments`).
  */
 export function ComposerView(props: ComposerViewProps): JSX.Element {
   const {
@@ -421,7 +433,7 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
 
   const hasDraftOrAttachments =
     draft.text.trim().length > 0 || state.pendingAttachments.length > 0;
-  const showStopButton = state.isStreaming || (isBackgroundBusy && !hasDraftOrAttachments);
+  const showStopButton = (state.isStreaming || isBackgroundBusy) && !hasDraftOrAttachments;
 
   const placeholder: string | readonly (string | SpanData)[] = !state.isReady
     ? state.connectionStatus === 'ready'
@@ -437,28 +449,46 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
         ? 'Permission pending: press y (allow) · a (always) · n (deny), or type to reply'
         : isSwarmWorking && draft.text.length === 0
           ? [{ t: formatSwarmWorkingPlaceholder(swarmWorkingNames, swarmWorkingCount), s: 'muted' }]
-          : !state.isStreaming &&
-              !isSwarmWorking &&
-              hasActiveBgTasks &&
-              runningSubagentCount > 0 &&
-              runningJobs === 0 &&
-              draft.text.length === 0
+          : state.isStreaming && draft.text.length === 0
             ? [
                 {
-                  t: formatSubagentWorkingPlaceholder(runningSubagentNames, runningSubagentCount),
+                  t:
+                    state.queuedMessagesBehavior === 'queue'
+                      ? 'Enter to queue · Ctrl+Enter or Ctrl+G to steer · Esc to stop'
+                      : 'Enter to steer · Ctrl+Q or Ctrl+G to queue · Esc to stop',
                   s: 'muted',
                 },
               ]
-            : !state.isStreaming && hasActiveBgTasks && draft.text.length === 0
+            : !state.isStreaming &&
+                !isSwarmWorking &&
+                hasActiveBgTasks &&
+                runningSubagentCount > 0 &&
+                runningJobs === 0 &&
+                draft.text.length === 0
               ? [
                   {
-                    t: 'Background task running… — type to add context, or /jobs to inspect',
+                    t: formatSubagentWorkingPlaceholder(runningSubagentNames, runningSubagentCount),
                     s: 'muted',
                   },
                 ]
-              : state.sessionTitle && state.sessionTitle.trim().length > 0
-                ? [{ t: `“${state.sessionTitle.trim()}”`, s: 'em' }]
-                : 'What are we cooking?';
+              : !state.isStreaming && hasActiveBgTasks && draft.text.length === 0
+                ? [
+                    {
+                      t: 'Background task running… — type to add context, or /jobs to inspect',
+                      s: 'muted',
+                    },
+                  ]
+                : state.sessionTitle && state.sessionTitle.trim().length > 0
+                  ? [{ t: `“${state.sessionTitle.trim()}”`, s: 'em' }]
+                  : 'What are we cooking?';
+
+  const sendTitle = isSwarmWorking
+    ? 'Send to swarm  Enter  (Ctrl+Q queue)'
+    : state.isStreaming && state.queuedMessagesBehavior === 'queue'
+      ? 'Queue message  Enter  (Ctrl+Enter / Ctrl+G steer)'
+      : state.isStreaming && state.queuedMessagesBehavior === 'steer'
+        ? 'Steer turn  Enter  (Ctrl+Q / Ctrl+G queue)'
+        : 'Send  Enter';
 
   const usageText = formatContextUsage(state.usage);
   const costText = state.usage?.cost ? formatSessionCost(state.usage.cost) : null;
@@ -761,6 +791,71 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
         />
       ) : null}
 
+      {state.queuedMessages.length > 0 ? (
+        <col key="queue" role="omp.queue" gap="xs">
+          {state.queuedMessages.map((item, index) => {
+            const kind = item.mode === 'steer' ? 'steering' : 'follow-up';
+            const lead = index === 0 && state.queuedMessages.length > 1;
+            return (
+              <row
+                key={item.id}
+                role="omp.queue.item"
+                align="center"
+                gap="sm"
+                title={kind === 'steering' ? 'Steering' : 'Queued · sends after current turn'}
+              >
+                <icon
+                  key="icon"
+                  name={kind === 'steering' ? 'send' : 'clock'}
+                  role={`omp.queue.icon.${kind}`}
+                />
+                <text
+                  key="text"
+                  text={formatQueuedMessageLine(item)}
+                  wrap="none"
+                  truncate="end"
+                  grow={1}
+                />
+                {lead ? (
+                  <badge
+                    key="count"
+                    text={`${state.queuedMessages.length} queued`}
+                    title={`${state.queuedMessages.length} messages queued`}
+                    role="omp.queue.count"
+                  />
+                ) : null}
+                {kind === 'follow-up' ? (
+                  <row
+                    key="steer"
+                    role="omp.queue.edit"
+                    gap="xs"
+                    align="center"
+                    title="Send now (steer current turn)"
+                    actions={{ click: 'queue.steer' }}
+                    onClick={() => callbacks.onSteerQueuedMessage?.(item.id)}
+                  >
+                    <icon key="ico" name="send" />
+                    <text key="lbl" text="Now" wrap="none" />
+                  </row>
+                ) : null}
+                <row
+                  key="edit"
+                  role="omp.queue.edit"
+                  gap="xs"
+                  align="center"
+                  title="Edit queued message  ⌥↑"
+                  actions={{ click: 'queue.edit' }}
+                  onClick={() => callbacks.onEditQueuedMessage?.(item.id)}
+                >
+                  <kbd key="kbd" keys={['alt', 'up']} />
+                  <text key="lbl" text="Edit" wrap="none" />
+                </row>
+              </row>
+            );
+          })}
+        </col>
+      ) : null}
+
       <col
         key="composer"
         role="omp.editor"
@@ -996,7 +1091,7 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
               key="send"
               role="omp.composer.send"
               keys={['enter']}
-              title="Send  Enter"
+              title={sendTitle}
               actions={{ click: 'submit' }}
               onClick={() => callbacks.onSubmit()}
             />

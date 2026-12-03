@@ -72,6 +72,7 @@ import {
   getConfigPath,
   isSemverAtLeast,
   loadConfig,
+  normalizeQueuedMessageBehavior,
   normalizeTodoProvider,
   normalizeToolDisplayMode,
   resolveEffectiveTodoProvider,
@@ -136,6 +137,7 @@ import {
   type McpServerItem,
   type ModalPickerKind,
   type PluginItem,
+  type QueuedMessageItem,
   type ResumeSessionEntry,
   type SessionTitleSource,
   type SkillItem,
@@ -227,6 +229,18 @@ const GIT_PROBE_MIN_INTERVAL_MS = 1500;
 const TPS_FLUSH_MIN_INTERVAL_MS = 120;
 
 export { isSemverAtLeast } from '../config/config';
+
+export type PromptDeliveryMode = 'auto' | 'queue' | 'steer' | 'alternate';
+
+function isAcpTransientBusyError(err: unknown): boolean {
+  if (err instanceof AcpRpcError && err.code === -32003) {
+    return true;
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  return /session_busy|already.*(?:running|processing|in progress)|executor has not processed/i.test(
+    msg
+  );
+}
 
 export interface ClipboardService {
   readImage(): Promise<ClipboardImage | null>;
@@ -341,6 +355,7 @@ function cloneConfig(config: OmaConfig): OmaConfig {
       tool_display: normalizeToolDisplayMode(config.ui.tool_display),
       tool_preview_lines: config.ui.tool_preview_lines,
       todo_provider: normalizeTodoProvider(config.ui.todo_provider),
+      queued_messages: normalizeQueuedMessageBehavior(config.ui?.queued_messages),
       osc_7501: config.ui.osc_7501,
       reopen_anchor: config.ui.reopen_anchor,
     },
@@ -678,8 +693,14 @@ export class AppController {
   #awaitingSwarmCoordinatorReply = false;
   #swarmCoordinatorReplied = false;
   #deferredSettleTurnIndex: number | null = null;
-  #activePromptTask: Promise<void> | null = null;
+  #deferredPromptResult: Awaited<ReturnType<AcpClient['prompt']>> | null = null;
+  #unsettledSteerTurnIndices: number[] = [];
+  #promptSeq = 0;
+  #inFlightPrompts = new Map<number, Promise<void>>();
   #promptSubmitting = false;
+  #awaitingPromptSend = false;
+  #drainingQueue = false;
+  #turnCancelRequested = false;
   #acpClientAlive = false;
   #logoutInFlightClient: AcpClient | null = null;
   #reconnectInFlight: Promise<void> | null = null;
@@ -810,6 +831,7 @@ export class AppController {
       autoCollapseThought: this.#config.ui.auto_collapse_thought,
       collapseCompacted: this.#config.ui.collapse_compacted,
       toolDisplayMode: normalizeToolDisplayMode(this.#config.ui.tool_display),
+      queuedMessagesBehavior: normalizeQueuedMessageBehavior(this.#config.ui.queued_messages),
       recentModels: this.#config.recent_models,
       hour12: this.session.caps.hour12,
       supportsAside: this.session.caps.features.includes('aside'),
@@ -1115,8 +1137,8 @@ export class AppController {
           }
           await client.close({ sessionId: sid, timeoutMs: 500 }).catch(() => {});
         }
-        if (this.#activePromptTask) {
-          await this.#activePromptTask.catch(() => {});
+        if (this.#inFlightPrompts.size > 0) {
+          await Promise.allSettled([...this.#inFlightPrompts.values()]);
         }
         // Wait for any accepted serialized config and session anchor writes before exiting
         await this.#configSaveChain.catch(() => {});
@@ -1296,8 +1318,15 @@ export class AppController {
     this.#awaitingSwarmCoordinatorReply = false;
     this.#swarmCoordinatorReplied = false;
     this.#deferredSettleTurnIndex = null;
+    this.#deferredPromptResult = null;
+    this.#unsettledSteerTurnIndices = [];
     this.#workingStartedAt = undefined;
-    this.#activePromptTask = null;
+    this.#inFlightPrompts.clear();
+    this.#promptSubmitting = false;
+    this.#awaitingPromptSend = false;
+    this.#drainingQueue = false;
+    this.#turnCancelRequested = false;
+    const clearedQueueCount = this.store.getState().queuedMessages.length;
 
     this.#lifecycle =
       mode === 'replaying'
@@ -1318,6 +1347,13 @@ export class AppController {
           };
 
     this.store.resetSessionState({ keepCommands: true });
+    if (clearedQueueCount > 0) {
+      this.store.pushToast(
+        `Cleared ${clearedQueueCount} queued message${clearedQueueCount === 1 ? '' : 's'} from previous session`,
+        'info',
+        { ttl: 2400 }
+      );
+    }
     this.#syncSwarmFxStylesheet();
     this.scheduler.resetSession();
 
@@ -2600,6 +2636,16 @@ export class AppController {
       `agy acp exited unexpectedly${info.code !== null ? ` (exit code ${info.code})` : ''}.`;
 
     this.#resetLifecycleToIdle({ abortError: new Error(crashMessage) });
+    this.#inFlightPrompts.clear();
+    this.#promptSubmitting = false;
+    this.#awaitingPromptSend = false;
+    this.#drainingQueue = false;
+    this.#turnCancelRequested = false;
+    this.#unsettledSteerTurnIndices = [];
+    const restoredOnCrash = this.store.clearQueuedMessages();
+    if (restoredOnCrash.length > 0) {
+      this.#restoreQueuedMessagesToEditor(restoredOnCrash);
+    }
     this.#stopSwarmWatcher();
     this.#clearBackgroundDoneTimer();
     this.#pendingBackgroundDone = false;
@@ -2609,6 +2655,7 @@ export class AppController {
     this.#awaitingSwarmCoordinatorReply = false;
     this.#swarmCoordinatorReplied = false;
     this.#deferredSettleTurnIndex = null;
+    this.#deferredPromptResult = null;
     this.#workingStartedAt = undefined;
     this.store.transcript.cancelActiveBackgroundTasks('cancelled');
 
@@ -2993,9 +3040,48 @@ export class AppController {
     if (name === 'enter' && !key.shift && !key.alt && !key.ctrl && !key.meta) {
       const text = this.store.draft.text;
       if (text.trim().length > 0 || state.pendingAttachments.length > 0) {
-        await this.submitInput(text);
+        await this.submitInput(text, { mode: 'auto' });
       }
       return;
+    }
+
+    if (name === 'enter' && key.ctrl && !key.shift && !key.alt && !key.meta) {
+      const text = this.store.draft.text;
+      if (text.trim().length > 0 || state.pendingAttachments.length > 0) {
+        await this.submitInput(text, { mode: 'steer' });
+      }
+      return;
+    }
+
+    if (name === 'g' && key.ctrl && !key.alt && !key.meta) {
+      const text = this.store.draft.text;
+      if (text.trim().length > 0 || state.pendingAttachments.length > 0) {
+        await this.submitInput(text, { mode: 'alternate' });
+      }
+      return;
+    }
+
+    if (name === 'q' && key.ctrl && !key.alt && !key.meta) {
+      const text = this.store.draft.text;
+      if (text.trim().length > 0 || state.pendingAttachments.length > 0) {
+        await this.submitInput(text, { mode: 'queue' });
+      }
+      return;
+    }
+
+    if (
+      name === 'up' &&
+      ((key.alt && !key.ctrl && !key.meta) || (key.shift && !key.ctrl && !key.alt && !key.meta))
+    ) {
+      if (state.queuedMessages.length > 0) {
+        this.#dequeueQueuedMessageToEditor();
+        return;
+      }
+      if (key.alt) {
+        this.store.pushToast('No queued messages to edit', 'info', { ttl: 1600 });
+        this.scheduler.renderNow();
+        return;
+      }
     }
 
     if (name === 'p' && key.alt && !key.ctrl && !key.meta) {
@@ -3994,7 +4080,10 @@ export class AppController {
     // Isolate standalone `send` events whose payload differs from the current composer draft so
     // pending draft attachments are never leaked and the user's draft + attachments stay intact.
     const matchesCurrentDraft = event.text === this.store.draft.text;
-    await this.submitInput(event.text, { isolated: !matchesCurrentDraft });
+    await this.submitInput(event.text, {
+      isolated: !matchesCurrentDraft,
+      mode: 'auto',
+    });
   }
 
   async #handleCtrlV(): Promise<void> {
@@ -4081,9 +4170,13 @@ export class AppController {
 
   async submitInput(
     rawText: string,
-    options: { readonly isolated?: boolean } = {},
+    options: {
+      readonly isolated?: boolean;
+      readonly mode?: PromptDeliveryMode;
+    } = {},
   ): Promise<void> {
     const isolated = options.isolated === true;
+    const deliveryMode: PromptDeliveryMode = options.mode ?? 'auto';
     const text = rawText.trim();
     const pendingAttachments = isolated
       ? []
@@ -4102,10 +4195,15 @@ export class AppController {
       dispatched.isCommand &&
       (pendingAttachments.length === 0 || dispatched.action.type === 'passthrough_prompt')
     ) {
+      const passthroughSuppressed = isolated
+        ? new Set<string>()
+        : new Set(this.#suppressedMentionPaths);
       if (!isolated) {
         this.store.draft.reset();
-        if (dispatched.action.type === 'passthrough_prompt' && pendingAttachments.length > 0) {
-          this.store.clearAttachments();
+        if (dispatched.action.type === 'passthrough_prompt') {
+          if (pendingAttachments.length > 0) {
+            this.store.clearAttachments();
+          }
           this.#suppressedMentionPaths.clear();
         }
       }
@@ -4116,22 +4214,31 @@ export class AppController {
         this.#commandExecutor({
           preserveDraft: isolated,
           attachments: pendingAttachments,
+          mode: deliveryMode,
+          suppressedMentions: passthroughSuppressed,
         })
       );
       return;
     }
 
-    await this.#sendPromptToAcp(text, pendingAttachments, { preserveDraft: isolated });
+    await this.#sendPromptToAcp(text, pendingAttachments, {
+      preserveDraft: isolated,
+      mode: deliveryMode,
+    });
   }
 
   #commandExecutor(
     options: {
       readonly preserveDraft?: boolean;
       readonly attachments?: readonly AttachmentItem[];
+      readonly mode?: PromptDeliveryMode;
+      readonly suppressedMentions?: ReadonlySet<string>;
     } = {},
   ): CommandActionExecutor {
     const preserveDraft = options.preserveDraft === true;
     const passthroughAttachments = options.attachments ?? [];
+    const passthroughMode: PromptDeliveryMode = options.mode ?? 'auto';
+    const passthroughSuppressed = options.suppressedMentions;
     const copyByIndex = async (index?: number) => {
       const idx = index && index >= 1 ? index : 1;
       const md = this.store.transcript.getAssistantMarkdownByReverseIndex(idx);
@@ -4236,12 +4343,11 @@ export class AppController {
         await this.shutdown({ cleanExit: true, exitCode: 0 });
       },
       passthroughPrompt: async (text: string) => {
-        if (/^\/swarm(?:\s|$)/i.test(text.trim())) {
-          this.store.setHasSwarm(true);
-          this.#syncSwarmFxStylesheet();
-          this.#ensureSwarmWatcher(undefined, { refreshNow: true });
-        }
-        await this.#sendPromptToAcp(text, passthroughAttachments, { preserveDraft });
+        await this.#sendPromptToAcp(text, passthroughAttachments, {
+          preserveDraft,
+          mode: passthroughMode,
+          suppressedMentions: passthroughSuppressed,
+        });
       },
       unknownCommand: (commandName, _rawText, suggestions) => {
         const hint =
@@ -4277,12 +4383,37 @@ export class AppController {
     }
   }
 
+  #activateSwarmIfNeeded(text: string): void {
+    if (/^\/swarm(?:\s|$)/i.test(text.trim())) {
+      this.store.setHasSwarm(true);
+      this.#syncSwarmFxStylesheet();
+      this.#ensureSwarmWatcher(undefined, { refreshNow: true });
+    }
+  }
+
+  #resolveRunningDeliveryMode(
+    mode: PromptDeliveryMode,
+    state: ReturnType<AppStore['getState']>
+  ): 'queue' | 'steer' {
+    if (mode === 'queue') return 'queue';
+    if (mode === 'steer') return 'steer';
+    const isSwarm = state.isSwarmWorking || this.#awaitingSwarmCoordinatorReply;
+    const defaultMode: 'queue' | 'steer' = isSwarm ? 'steer' : state.queuedMessagesBehavior;
+    if (mode === 'alternate') {
+      return defaultMode === 'steer' ? 'queue' : 'steer';
+    }
+    return defaultMode;
+  }
+
   async #sendPromptToAcp(
     text: string,
     attachments: readonly AttachmentItem[],
-    options: { readonly preserveDraft?: boolean } = {},
+    options: {
+      readonly preserveDraft?: boolean;
+      readonly mode?: PromptDeliveryMode;
+      readonly suppressedMentions?: ReadonlySet<string>;
+    } = {},
   ): Promise<void> {
-    const preserveDraft = options.preserveDraft === true;
     const client = this.#acpClient;
     const state = this.store.getState();
 
@@ -4300,22 +4431,86 @@ export class AppController {
       return;
     }
 
-    if (state.isStreaming || this.#activePromptTask !== null || this.#promptSubmitting) {
-      this.store.pushToast('Wait for current turn to finish or press Esc to stop', 'info');
-      this.scheduler.renderNow();
+    const preserveDraft = options.preserveDraft === true;
+    const requestedMode: PromptDeliveryMode = options.mode ?? 'auto';
+    const suppressedMentions = options.suppressedMentions
+      ? new Set(options.suppressedMentions)
+      : preserveDraft
+        ? new Set<string>()
+        : new Set(this.#suppressedMentionPaths);
+
+    const isTurnInFlight =
+      state.isStreaming ||
+      this.#inFlightPrompts.size > 0 ||
+      this.#promptSubmitting ||
+      this.#awaitingPromptSend;
+    const isBackgroundBusy =
+      state.hasActiveBackgroundTasks ||
+      state.isSwarmWorking ||
+      this.#pendingBackgroundDone ||
+      this.#awaitingSwarmCoordinatorReply;
+
+    if (
+      isTurnInFlight ||
+      (isBackgroundBusy &&
+        (requestedMode === 'queue' ||
+          (requestedMode === 'alternate' &&
+            (state.isSwarmWorking || this.#awaitingSwarmCoordinatorReply))))
+    ) {
+      const resolvedMode = this.#resolveRunningDeliveryMode(requestedMode, state);
+      if (
+        resolvedMode === 'queue' ||
+        (resolvedMode === 'steer' && (this.#promptSubmitting || this.#awaitingPromptSend))
+      ) {
+        this.#turnCancelRequested = false;
+        this.store.enqueueMessage({
+          text,
+          attachments,
+          suppressedMentions: [...suppressedMentions],
+          mode: resolvedMode === 'steer' ? 'steer' : 'follow-up',
+          front: resolvedMode === 'steer',
+        });
+        if (!preserveDraft) {
+          this.store.draft.reset();
+          this.store.clearAttachments();
+          this.#suppressedMentionPaths.clear();
+        }
+        if (text.length > 0) {
+          void this.store.history.push(text, state.cwd);
+        }
+        this.#refreshTray(false);
+        this.scheduler.renderNow();
+        return;
+      }
+
+      if (!preserveDraft) {
+        this.store.draft.reset();
+        this.store.clearAttachments();
+        this.#suppressedMentionPaths.clear();
+      }
+      if (text.length > 0) {
+        void this.store.history.push(text, state.cwd);
+      }
+      await this.#dispatchSteerPromptToAcp({
+        text,
+        attachments,
+        suppressedMentions,
+        sessionId: state.sessionId,
+        client,
+      });
       return;
     }
 
     // Claim the submission slot synchronously BEFORE the first `await` so concurrent
-    // submit triggers cannot race into two overlapping `session/prompt` RPCs.
+    // submit triggers queue or steer cleanly rather than launching duplicate RPCs.
     this.#promptSubmitting = true;
+    this.#awaitingPromptSend = true;
+    this.#turnCancelRequested = false;
+    let launched = false;
     const sessionId = state.sessionId;
     const promptEpoch = this.#lifecycle.epoch;
     const isCompactPrompt = /^\/compact(?:\s|$)/i.test(text.trim());
     const isLeadingSlashPrompt = /^\/[^\s]+/.test(text.trim());
-    const suppressedMentions = preserveDraft
-      ? new Set<string>()
-      : new Set(this.#suppressedMentionPaths);
 
     try {
       this.#clearDoneIdleTimer();
@@ -4323,9 +4518,17 @@ export class AppController {
       this.#awaitingPostToolWakeup = false;
       this.#awaitingSwarmCoordinatorReply = false;
       this.#swarmCoordinatorReplied = false;
+      this.#deferredPromptResult = null;
+      this.#activateSwarmIfNeeded(text);
       if (this.#deferredSettleTurnIndex !== null) {
         this.scheduler.settleTurn(this.#deferredSettleTurnIndex);
         this.#deferredSettleTurnIndex = null;
+      }
+      if (this.#unsettledSteerTurnIndices.length > 0) {
+        for (const idx of [...new Set(this.#unsettledSteerTurnIndices)].sort((a, b) => a - b)) {
+          this.scheduler.settleTurn(idx);
+        }
+        this.#unsettledSteerTurnIndices = [];
       }
       if (!preserveDraft) {
         this.store.draft.reset();
@@ -4351,9 +4554,11 @@ export class AppController {
 
       // Mark streaming & render user turn synchronously before detaching the long-lived
       // `client.prompt(...)` RPC so the main session input loop stays responsive for
-      // `y`/`a`/`n` approvals, `<questions>`, `Esc` cancel, and `Ctrl+C`.
+      // approvals, questions, queue/steer shortcuts, and Esc cancel.
       this.store.transcript.beginUserTurn(text, attachments);
-      this.#metricsTracker.beginStreamTurn();
+      if (!this.#metricsTracker.isStreaming) {
+        this.#metricsTracker.beginStreamTurn();
+      }
       this.#lastTpsStoreFlushAt = 0;
       this.store.setStreaming(true);
       if (this.#workingStartedAt === undefined) {
@@ -4362,6 +4567,15 @@ export class AppController {
       this.osc.setStatusWorking();
       this.#refreshTray(false);
       this.scheduler.renderNow();
+
+      const promptId = ++this.#promptSeq;
+      let awaitingCleared = false;
+      const clearAwaitingSend = (): void => {
+        if (!awaitingCleared) {
+          awaitingCleared = true;
+          this.#awaitingPromptSend = false;
+        }
+      };
 
       const runPrompt = async (): Promise<void> => {
         try {
@@ -4378,10 +4592,13 @@ export class AppController {
             !preSendState.isReady ||
             preSendState.sessionId !== sessionId
           ) {
+            clearAwaitingSend();
+            this.#inFlightPrompts.delete(promptId);
             if (
               !this.#shuttingDown &&
               promptEpoch === this.#lifecycle.epoch &&
-              preSendState.sessionId === sessionId
+              preSendState.sessionId === sessionId &&
+              this.#inFlightPrompts.size === 0
             ) {
               const reason =
                 this.#logoutInFlightClient === client
@@ -4400,11 +4617,14 @@ export class AppController {
               : [{ type: 'text' as const, text: `${reminderToSend}\n\n` }, ...promptBlocks]
             : promptBlocks;
 
-          const result = await client.prompt({
+          const promptPromise = client.prompt({
             sessionId,
             prompt: outboundPrompt,
           });
+          clearAwaitingSend();
+          void this.#flushPendingSteerMessages(sessionId, promptEpoch);
 
+          const result = await promptPromise;
           if (
             this.#shuttingDown ||
             promptEpoch !== this.#lifecycle.epoch ||
@@ -4418,111 +4638,17 @@ export class AppController {
               this.#pendingTodoSyncReminder = null;
             }
           }
-          if (result.stopReason === 'end_turn') {
-            await this.#syncSessionMetricsFromTranscript({ reconcileBackground: false });
-            if (
-              this.#shuttingDown ||
-              promptEpoch !== this.#lifecycle.epoch ||
-              this.store.getState().sessionId !== sessionId
-            ) {
-              return;
-            }
-          }
-          const finishedTurn = this.store.transcript.finishActiveTurn(
-            result.stopReason,
-            undefined,
-            undefined,
-            {
-              autoCollapseThought: this.store.autoCollapseThought,
-              expandAllTools: this.store.getState().expandAllTools,
-              preserveInFlightBackgroundTools: true,
-            }
-          );
-          if (
-            result.stopReason === 'end_turn' &&
-            isCompactPrompt &&
-            finishedTurn &&
-            !finishedTurn.notices.some(n => n.kind === 'compaction')
-          ) {
-            this.store.transcript.markCompactionCompleted(finishedTurn.index);
-          }
-          this.store.setStreaming(false);
-
-          const hasBgTools = this.store.hasActiveBackgroundTasks();
-          const swarmActive = this.store.isSwarmWorking;
-          const needSwarmReply =
-            this.#awaitingSwarmCoordinatorReply ||
-            (swarmActive && !this.#swarmCoordinatorReplied);
-          const stillBusy =
-            hasBgTools ||
-            swarmActive ||
-            needSwarmReply ||
-            (this.#pendingBackgroundDone && this.#isSwarmCoordinatorWorking());
-
-          const promptOutputTokens =
-            typeof result.usage?.outputTokens === 'number' &&
-            Number.isFinite(result.usage.outputTokens) &&
-            result.usage.outputTokens > 0
-              ? result.usage.outputTokens
-              : undefined;
-
-          if (!stillBusy) {
-            const endedSnap = this.#metricsTracker.endStreamTurn(
-              promptOutputTokens !== undefined
-                ? { authoritativeOutputTokens: promptOutputTokens }
-                : undefined
-            );
-            this.#applySessionMetricsSnapshot(endedSnap);
-            this.#pendingBackgroundDone = false;
-            this.#awaitingPostToolWakeup = false;
-            this.#backgroundResumeAnchorStepSeq = 0;
-            this.#backgroundWaitLastProgressAt = 0;
-            this.#awaitingSwarmCoordinatorReply = false;
-            this.#swarmCoordinatorReplied = false;
-            this.#deferredSettleTurnIndex = null;
-            this.#workingStartedAt = undefined;
-            this.#clearBackgroundDoneTimer();
-          } else {
-            // Keep OSC 7501 `working`, continuous elapsed timer & unsettled turn while
-            // detached/in-flight background tools or swarm workers remain active; defer
-            // `done` and turn settlement until the actual user-facing completion.
-            this.#metricsTracker.pauseForTools();
-            this.#awaitingSwarmCoordinatorReply = needSwarmReply;
-            this.#pendingBackgroundDone =
-              hasBgTools || (!needSwarmReply && this.#swarmCoordinatorReplied);
-            this.#awaitingPostToolWakeup = false;
-            if (this.#pendingBackgroundDone) {
-              this.#backgroundResumeAnchorStepSeq =
-                this.#metricsTracker.getLatestTurnActivity()?.latestStepSeq ?? 0;
-              this.#backgroundWaitLastProgressAt = this.#now();
-            }
-            if (finishedTurn) {
-              this.#deferredSettleTurnIndex = finishedTurn.index;
-            }
-            this.#clearDoneIdleTimer();
-            this.#clearBackgroundDoneTimer();
-          }
-
-          // Flush final non-streaming frame & settle turn BEFORE emitting OSC 7501 `state=done`
-          this.#refreshTray(false);
-          this.scheduler.renderNow();
-          if (!stillBusy && finishedTurn) {
-            this.scheduler.settleTurn(finishedTurn.index);
-            this.osc.reassertCursorHidden({ force: true });
-          }
-
-          if (stillBusy) {
-            this.osc.setStatusWorking();
-          } else {
-            this.osc.setStatusDone();
-            this.#scheduleDoneToIdle();
-          }
-
-          this.#syncToolWatchTimer();
-          void this.#syncSessionMetricsFromTranscript();
-          void this.#refreshGitStatus();
-          void this.#persistSessionAnchorAndOsc().catch(() => {});
+          this.#inFlightPrompts.delete(promptId);
+          await this.#finalizeCompletedPromptTurn({
+            result,
+            promptEpoch,
+            sessionId,
+            isCompactPrompt,
+            isSteer: false,
+          });
         } catch (err) {
+          clearAwaitingSend();
+          this.#inFlightPrompts.delete(promptId);
           if (
             this.#shuttingDown ||
             promptEpoch !== this.#lifecycle.epoch ||
@@ -4531,9 +4657,13 @@ export class AppController {
             return;
           }
           const msg = err instanceof Error ? err.message : String(err);
-          this.#abortStreamingTurn('error', msg);
+          if (this.#inFlightPrompts.size === 0) {
+            this.#abortStreamingTurn('error', msg);
+            this.osc.setStatusError();
+          } else {
+            this.#refreshTray(false);
+          }
           this.store.pushToast(`Prompt failed: ${msg}`, 'error');
-          this.osc.setStatusError();
           this.scheduler.renderNow();
           void this.#syncSessionMetricsFromTranscript();
           void this.#refreshGitStatus();
@@ -4541,14 +4671,467 @@ export class AppController {
       };
 
       const task = runPrompt().finally(() => {
-        if (this.#activePromptTask === task) {
-          this.#activePromptTask = null;
-        }
+        clearAwaitingSend();
+        this.#inFlightPrompts.delete(promptId);
       });
-      this.#activePromptTask = task;
+      this.#inFlightPrompts.set(promptId, task);
+      launched = true;
     } finally {
       this.#promptSubmitting = false;
+      if (!launched) {
+        this.#awaitingPromptSend = false;
+      }
     }
+  }
+
+  async #dispatchSteerPromptToAcp(options: {
+    readonly text: string;
+    readonly attachments: readonly AttachmentItem[];
+    readonly suppressedMentions: ReadonlySet<string>;
+    readonly sessionId: string;
+    readonly client: AcpClient;
+  }): Promise<void> {
+    const { text, attachments, suppressedMentions, sessionId, client } = options;
+    const promptEpoch = this.#lifecycle.epoch;
+    const isCompactPrompt = /^\/compact(?:\s|$)/i.test(text.trim());
+    const isLeadingSlashPrompt = /^\/[^\s]+/.test(text.trim());
+
+    this.#turnCancelRequested = false;
+    this.#clearDoneIdleTimer();
+    this.#clearBackgroundDoneTimer();
+    this.#activateSwarmIfNeeded(text);
+    if (this.store.isSwarmWorking || this.#awaitingSwarmCoordinatorReply) {
+      this.#awaitingSwarmCoordinatorReply = true;
+      this.#swarmCoordinatorReplied = false;
+    }
+
+    const prevActiveTurnIndex = this.store.transcript.activeTurn?.index;
+    const steerTurn = this.store.transcript.beginUserTurn(text, attachments, {
+      preserveRunningTools: true,
+    });
+    const pushedPrevIndex =
+      prevActiveTurnIndex !== undefined &&
+      prevActiveTurnIndex !== steerTurn.index &&
+      !this.#unsettledSteerTurnIndices.includes(prevActiveTurnIndex);
+    if (pushedPrevIndex) {
+      this.#unsettledSteerTurnIndices.push(prevActiveTurnIndex);
+    }
+
+    if (!this.#metricsTracker.isStreaming) {
+      this.#metricsTracker.beginStreamTurn();
+    }
+    this.#lastTpsStoreFlushAt = 0;
+    this.store.setStreaming(true);
+    if (this.#workingStartedAt === undefined) {
+      this.#workingStartedAt = this.#now();
+    }
+    this.osc.setStatusWorking();
+    this.#refreshTray(false);
+    this.scheduler.renderNow();
+
+    const promptId = ++this.#promptSeq;
+    const primaryAlreadyCarriesReminder = this.#inFlightPrompts.size > 0;
+
+    const runSteer = async (): Promise<void> => {
+      try {
+        const promptBlocks = await this.#buildPromptBlocks(
+          text,
+          attachments,
+          suppressedMentions
+        );
+        const preSendState = this.store.getState();
+        if (
+          this.#shuttingDown ||
+          promptEpoch !== this.#lifecycle.epoch ||
+          !this.#isAcpClientLive(client) ||
+          !preSendState.isReady ||
+          preSendState.sessionId !== sessionId
+        ) {
+          this.#inFlightPrompts.delete(promptId);
+          return;
+        }
+
+        const reminderToSend =
+          !isCompactPrompt && !primaryAlreadyCarriesReminder
+            ? this.#pendingTodoSyncReminder
+            : null;
+        const outboundPrompt = reminderToSend
+          ? isLeadingSlashPrompt
+            ? [...promptBlocks, { type: 'text' as const, text: `\n\n${reminderToSend}` }]
+            : [{ type: 'text' as const, text: `${reminderToSend}\n\n` }, ...promptBlocks]
+          : promptBlocks;
+
+        const result = await client.prompt({
+          sessionId,
+          prompt: outboundPrompt,
+        });
+        if (
+          this.#shuttingDown ||
+          promptEpoch !== this.#lifecycle.epoch ||
+          this.store.getState().sessionId !== sessionId
+        ) {
+          return;
+        }
+        if (!isCompactPrompt) {
+          this.#hasRestoredUserAnchor = false;
+          if (reminderToSend && this.#pendingTodoSyncReminder === reminderToSend) {
+            this.#pendingTodoSyncReminder = null;
+          }
+        }
+        this.#inFlightPrompts.delete(promptId);
+        await this.#finalizeCompletedPromptTurn({
+          result,
+          promptEpoch,
+          sessionId,
+          isCompactPrompt,
+          isSteer: true,
+        });
+      } catch (err) {
+        this.#inFlightPrompts.delete(promptId);
+        if (
+          this.#shuttingDown ||
+          promptEpoch !== this.#lifecycle.epoch ||
+          this.store.getState().sessionId !== sessionId
+        ) {
+          return;
+        }
+        if (isAcpTransientBusyError(err)) {
+          const rolledBack = this.store.transcript.rollbackEmptyTurn(steerTurn.index);
+          if (rolledBack && pushedPrevIndex) {
+            this.#unsettledSteerTurnIndices = this.#unsettledSteerTurnIndices.filter(
+              idx => idx !== prevActiveTurnIndex
+            );
+          }
+          this.store.enqueueMessage({
+            text,
+            attachments,
+            suppressedMentions: [...suppressedMentions],
+            mode: 'follow-up',
+            front: true,
+          });
+          this.store.pushToast('Backend busy — queued message to run next', 'info', {
+            ttl: 2400,
+          });
+          this.#refreshTray(false);
+          this.scheduler.renderNow();
+          if (
+            this.#inFlightPrompts.size === 0 &&
+            !this.#promptSubmitting &&
+            !this.#awaitingPromptSend
+          ) {
+            const fallbackResult = this.#deferredPromptResult ?? {
+              stopReason: 'end_turn' as const,
+            };
+            await this.#finalizeCompletedPromptTurn({
+              result: fallbackResult,
+              promptEpoch,
+              sessionId,
+              isCompactPrompt: false,
+              isSteer: true,
+            });
+          }
+          return;
+        }
+        const msg = err instanceof Error ? err.message : String(err);
+        if (this.#inFlightPrompts.size === 0) {
+          this.#abortStreamingTurn('error', msg);
+          this.osc.setStatusError();
+        } else {
+          this.#refreshTray(false);
+        }
+        this.store.pushToast(`Prompt failed: ${msg}`, 'error');
+        this.scheduler.renderNow();
+        void this.#syncSessionMetricsFromTranscript();
+        void this.#refreshGitStatus();
+      }
+    };
+
+    const task = runSteer().finally(() => {
+      this.#inFlightPrompts.delete(promptId);
+    });
+    this.#inFlightPrompts.set(promptId, task);
+  }
+
+  async #finalizeCompletedPromptTurn(options: {
+    readonly result: Awaited<ReturnType<AcpClient['prompt']>>;
+    readonly promptEpoch: number;
+    readonly sessionId: string;
+    readonly isCompactPrompt: boolean;
+    readonly isSteer: boolean;
+  }): Promise<void> {
+    const { result, promptEpoch, sessionId, isCompactPrompt, isSteer } = options;
+
+    if (this.#inFlightPrompts.size > 0) {
+      if (!isSteer || !this.#deferredPromptResult) {
+        this.#deferredPromptResult = result;
+      }
+      this.#refreshTray(false);
+      this.scheduler.renderNow();
+      return;
+    }
+
+    const deferredResult = this.#deferredPromptResult;
+    this.#deferredPromptResult = null;
+    const effectiveResult = deferredResult
+      ? {
+          ...result,
+          stopReason:
+            result.stopReason === 'cancelled' || this.#turnCancelRequested
+              ? ('cancelled' as const)
+              : result.stopReason,
+          usage: result.usage ?? deferredResult.usage,
+        }
+      : result;
+
+    if (effectiveResult.stopReason === 'end_turn') {
+      await this.#syncSessionMetricsFromTranscript({ reconcileBackground: false });
+      if (
+        this.#shuttingDown ||
+        promptEpoch !== this.#lifecycle.epoch ||
+        this.store.getState().sessionId !== sessionId ||
+        this.#inFlightPrompts.size > 0 ||
+        this.#promptSubmitting ||
+        this.#awaitingPromptSend
+      ) {
+        return;
+      }
+    }
+
+    const finishedTurn = this.store.transcript.finishActiveTurn(
+      effectiveResult.stopReason,
+      undefined,
+      undefined,
+      {
+        autoCollapseThought: this.store.autoCollapseThought,
+        expandAllTools: this.store.getState().expandAllTools,
+        preserveInFlightBackgroundTools: true,
+      }
+    );
+    if (
+      effectiveResult.stopReason === 'end_turn' &&
+      isCompactPrompt &&
+      finishedTurn &&
+      !finishedTurn.notices.some(n => n.kind === 'compaction')
+    ) {
+      this.store.transcript.markCompactionCompleted(finishedTurn.index);
+    }
+    this.store.setStreaming(false);
+
+    const wasCancelled = effectiveResult.stopReason === 'cancelled' || this.#turnCancelRequested;
+    this.#turnCancelRequested = false;
+    if (wasCancelled) {
+      const remainingQueued = this.store.clearQueuedMessages();
+      if (remainingQueued.length > 0) {
+        this.#restoreQueuedMessagesToEditor(remainingQueued);
+      }
+    }
+
+    const hasBgTools = this.store.hasActiveBackgroundTasks();
+    const swarmActive = this.store.isSwarmWorking;
+    const needSwarmReply =
+      this.#awaitingSwarmCoordinatorReply ||
+      (swarmActive && !this.#swarmCoordinatorReplied);
+    const stillBusy =
+      hasBgTools ||
+      swarmActive ||
+      needSwarmReply ||
+      (this.#pendingBackgroundDone && this.#isSwarmCoordinatorWorking());
+
+    const promptOutputTokens =
+      typeof effectiveResult.usage?.outputTokens === 'number' &&
+      Number.isFinite(effectiveResult.usage.outputTokens) &&
+      effectiveResult.usage.outputTokens > 0
+        ? effectiveResult.usage.outputTokens
+        : undefined;
+
+    if (!stillBusy) {
+      const endedSnap = this.#metricsTracker.endStreamTurn(
+        promptOutputTokens !== undefined
+          ? { authoritativeOutputTokens: promptOutputTokens }
+          : undefined
+      );
+      this.#applySessionMetricsSnapshot(endedSnap);
+      this.#pendingBackgroundDone = false;
+      this.#awaitingPostToolWakeup = false;
+      this.#backgroundResumeAnchorStepSeq = 0;
+      this.#backgroundWaitLastProgressAt = 0;
+      this.#awaitingSwarmCoordinatorReply = false;
+      this.#swarmCoordinatorReplied = false;
+      this.#deferredSettleTurnIndex = null;
+      this.#workingStartedAt = undefined;
+      this.#clearBackgroundDoneTimer();
+    } else {
+      this.#metricsTracker.pauseForTools();
+      this.#awaitingSwarmCoordinatorReply = needSwarmReply;
+      this.#pendingBackgroundDone =
+        hasBgTools || (!needSwarmReply && this.#swarmCoordinatorReplied);
+      this.#awaitingPostToolWakeup = false;
+      if (this.#pendingBackgroundDone) {
+        this.#backgroundResumeAnchorStepSeq =
+          this.#metricsTracker.getLatestTurnActivity()?.latestStepSeq ?? 0;
+        this.#backgroundWaitLastProgressAt = this.#now();
+      }
+      if (finishedTurn) {
+        this.#deferredSettleTurnIndex = finishedTurn.index;
+      }
+      this.#clearDoneIdleTimer();
+      this.#clearBackgroundDoneTimer();
+    }
+
+    const hasQueuedNext =
+      !wasCancelled && !stillBusy && this.store.getState().queuedMessages.length > 0;
+
+    // Flush final non-streaming frame & settle turns BEFORE emitting OSC 7501 `state=done`
+    this.#refreshTray(false);
+    this.scheduler.renderNow();
+    if (!stillBusy) {
+      const toSettle = [...this.#unsettledSteerTurnIndices];
+      if (finishedTurn) {
+        toSettle.push(finishedTurn.index);
+      }
+      this.#unsettledSteerTurnIndices = [];
+      for (const idx of [...new Set(toSettle)].sort((a, b) => a - b)) {
+        this.scheduler.settleTurn(idx);
+      }
+      if (toSettle.length > 0) {
+        this.osc.reassertCursorHidden({ force: true });
+      }
+    }
+
+    if (stillBusy || hasQueuedNext) {
+      this.osc.setStatusWorking();
+    } else {
+      this.osc.setStatusDone();
+      this.#scheduleDoneToIdle();
+    }
+
+    this.#syncToolWatchTimer();
+    void this.#syncSessionMetricsFromTranscript();
+    void this.#refreshGitStatus();
+    void this.#persistSessionAnchorAndOsc().catch(() => {});
+
+    if (hasQueuedNext) {
+      void this.#drainNextQueuedMessage(promptEpoch, sessionId);
+    }
+  }
+
+  async #flushPendingSteerMessages(sessionId: string, promptEpoch: number): Promise<void> {
+    while (this.store.getState().queuedMessages[0]?.mode === 'steer') {
+      const client = this.#acpClient;
+      const state = this.store.getState();
+      if (
+        this.#shuttingDown ||
+        promptEpoch !== this.#lifecycle.epoch ||
+        !client ||
+        !this.#isAcpClientLive(client) ||
+        !state.isReady ||
+        state.sessionId !== sessionId
+      ) {
+        return;
+      }
+      const next = this.store.shiftQueuedMessage();
+      if (!next) return;
+      await this.#dispatchSteerPromptToAcp({
+        text: next.text,
+        attachments: next.attachments,
+        suppressedMentions: new Set(next.suppressedMentions),
+        sessionId,
+        client,
+      });
+    }
+  }
+
+  async #drainNextQueuedMessage(
+    expectedEpoch: number,
+    expectedSessionId: string
+  ): Promise<void> {
+    if (this.#drainingQueue) return;
+    this.#drainingQueue = true;
+    try {
+      const state = this.store.getState();
+      if (
+        this.#shuttingDown ||
+        this.#turnCancelRequested ||
+        expectedEpoch !== this.#lifecycle.epoch ||
+        state.sessionId !== expectedSessionId ||
+        !state.isReady ||
+        !this.#acpClient ||
+        !this.#isAcpClientLive(this.#acpClient) ||
+        state.isStreaming ||
+        this.#inFlightPrompts.size > 0 ||
+        this.#promptSubmitting ||
+        this.#awaitingPromptSend
+      ) {
+        return;
+      }
+      const next = this.store.shiftQueuedMessage();
+      if (!next) return;
+      this.#refreshTray(false);
+      this.scheduler.renderNow();
+      await this.#sendPromptToAcp(next.text, next.attachments, {
+        preserveDraft: true,
+        mode: 'auto',
+        suppressedMentions: new Set(next.suppressedMentions),
+      });
+    } finally {
+      this.#drainingQueue = false;
+    }
+  }
+
+  async #promoteQueuedMessage(id: string): Promise<void> {
+    const item = this.store.removeQueuedMessage(id);
+    if (!item) return;
+    this.#refreshTray(false);
+    this.scheduler.renderNow();
+    const state = this.store.getState();
+    const isRunning =
+      state.isStreaming ||
+      this.#inFlightPrompts.size > 0 ||
+      this.#promptSubmitting ||
+      this.#awaitingPromptSend;
+    await this.#sendPromptToAcp(item.text, item.attachments, {
+      preserveDraft: true,
+      mode: isRunning ? 'steer' : 'auto',
+      suppressedMentions: new Set(item.suppressedMentions),
+    });
+  }
+
+  #dequeueQueuedMessageToEditor(id?: string): void {
+    const item =
+      id !== undefined ? this.store.removeQueuedMessage(id) : this.store.popLastQueuedMessage();
+    if (!item) return;
+    this.#restoreQueuedMessagesToEditor([item]);
+    this.#refreshTray(false);
+    this.scheduler.renderNow();
+    this.syncFocus();
+  }
+
+  #restoreQueuedMessagesToEditor(items: readonly QueuedMessageItem[]): void {
+    if (items.length === 0) return;
+    const restoredText = items
+      .map(item => item.text.trim())
+      .filter(part => part.length > 0)
+      .join('\n\n');
+    const existingText = this.store.draft.text;
+    if (restoredText.length > 0) {
+      const combined =
+        existingText.trim().length > 0 ? `${restoredText}\n\n${existingText}` : restoredText;
+      this.store.draft.setText(combined, combined.length, true);
+    }
+
+    const existingIds = new Set(this.store.getState().pendingAttachments.map(att => att.id));
+    for (const item of items) {
+      for (const att of item.attachments) {
+        if (!existingIds.has(att.id)) {
+          existingIds.add(att.id);
+          this.store.addAttachment(att);
+        }
+      }
+      for (const suppressed of item.suppressedMentions) {
+        this.#suppressedMentionPaths.add(suppressed);
+      }
+    }
+    this.#refreshCompletion();
   }
 
   async #buildPromptBlocks(
@@ -4692,7 +5275,14 @@ export class AppController {
     }
     const cancelledQ = this.store.cancelAllQuestions() > 0;
 
+    this.#turnCancelRequested = true;
+    const restoredQueued = this.store.clearQueuedMessages();
+    if (restoredQueued.length > 0) {
+      this.#restoreQueuedMessagesToEditor(restoredQueued);
+    }
+
     const state = this.store.getState();
+    const hadPromptInFlight = state.isStreaming || this.#inFlightPrompts.size > 0;
     const hadBackgroundBusy = state.hasActiveBackgroundTasks || state.isSwarmWorking;
 
     // Immediately freeze any live thinking timer and clear locally tracked detached background tasks
@@ -4702,9 +5292,9 @@ export class AppController {
     });
     const cancelledBg = this.store.transcript.cancelActiveBackgroundTasks('cancelled');
 
-    if ((state.isStreaming || hadBackgroundBusy) && state.sessionId && this.#acpClient) {
+    if ((hadPromptInFlight || hadBackgroundBusy) && state.sessionId && this.#acpClient) {
       await this.#acpClient.cancel(state.sessionId).catch(() => {});
-      if (state.isStreaming) {
+      if (hadPromptInFlight) {
         this.store.pushToast('Cancelling turn…', 'info', { ttl: 1500 });
       } else {
         this.#pendingBackgroundDone = false;
@@ -4713,6 +5303,8 @@ export class AppController {
         this.#backgroundWaitLastProgressAt = 0;
         this.#awaitingSwarmCoordinatorReply = false;
         this.#deferredSettleTurnIndex = null;
+        this.#unsettledSteerTurnIndices = [];
+        this.#turnCancelRequested = false;
         this.#workingStartedAt = undefined;
         this.#clearDoneIdleTimer();
         this.#clearBackgroundDoneTimer();
@@ -4738,6 +5330,8 @@ export class AppController {
       this.#backgroundWaitLastProgressAt = 0;
       this.#awaitingSwarmCoordinatorReply = false;
       this.#deferredSettleTurnIndex = null;
+      this.#unsettledSteerTurnIndices = [];
+      this.#turnCancelRequested = false;
       this.#workingStartedAt = undefined;
       this.#clearDoneIdleTimer();
       this.#clearBackgroundDoneTimer();
@@ -4754,8 +5348,17 @@ export class AppController {
       if (!this.store.isBusy) {
         this.osc.setStatusIdle();
       }
-    } else if (cancelledPerms.length > 0 || cancelledQ) {
-      this.#restoreOscAfterBlock();
+    } else {
+      this.#turnCancelRequested = false;
+      if (cancelledPerms.length > 0 || cancelledQ) {
+        this.#restoreOscAfterBlock();
+      } else if (restoredQueued.length > 0) {
+        this.store.pushToast(
+          `Cancelled — restored ${restoredQueued.length} queued message${restoredQueued.length === 1 ? '' : 's'} to editor`,
+          'info',
+          { ttl: 2000 }
+        );
+      }
     }
 
     this.#clearToolWatchTimer();
@@ -7321,6 +7924,14 @@ export class AppController {
         next === 'off'
           ? 'Saved todo_provider = off — todo HUD hidden; start a new session (/new) or reconnect to stop MCP todo'
           : `Saved todo_provider = ${next} — start a new session (/new) or reconnect to apply`;
+    } else if (rowId === 'ui.queued_messages') {
+      const next = normalizeQueuedMessageBehavior(value);
+      this.#config = {
+        ...this.#config,
+        ui: { ...this.#config.ui, queued_messages: next },
+      };
+      this.store.setQueuedMessagesBehavior(next);
+      omaUpdated = true;
     } else if (rowId === 'ui.osc_7501') {
       const next = Boolean(value);
       this.#config = {
@@ -7484,6 +8095,7 @@ export class AppController {
       this.store.setAutoCollapseThought(this.#config.ui.auto_collapse_thought);
       this.store.setCollapseCompacted(this.#config.ui.collapse_compacted);
       this.store.setToolDisplayMode(this.#config.ui.tool_display);
+      this.store.setQueuedMessagesBehavior(this.#config.ui.queued_messages);
       this.store.transcript.setPreferNativeSteps(
         this.#getActiveOrPendingTodoProvider() === 'native'
       );
@@ -8991,6 +9603,9 @@ export class AppController {
         const state = this.store.getState();
         if (
           state.isStreaming ||
+          this.#inFlightPrompts.size > 0 ||
+          this.#promptSubmitting ||
+          this.#awaitingPromptSend ||
           state.hasActiveBackgroundTasks ||
           state.isSwarmWorking ||
           this.#isSwarmCoordinatorWorking() ||
@@ -9031,19 +9646,35 @@ export class AppController {
         }
         const settleIdx = finalizedTurn?.index ?? this.#deferredSettleTurnIndex;
         this.#deferredSettleTurnIndex = null;
+        const toSettle = [...this.#unsettledSteerTurnIndices];
+        if (settleIdx !== null) {
+          toSettle.push(settleIdx);
+        }
+        this.#unsettledSteerTurnIndices = [];
         // Ensure any late chunks or tool updates are flushed to the screen before notifying done
         this.scheduler.renderNow();
-        if (settleIdx !== null) {
-          this.scheduler.settleTurn(settleIdx);
+        for (const idx of [...new Set(toSettle)].sort((a, b) => a - b)) {
+          this.scheduler.settleTurn(idx);
+        }
+        if (toSettle.length > 0) {
           this.osc.reassertCursorHidden({ force: true });
         }
-        if (!this.store.approvals.hasPending() && !state.activeQuestion) {
+        const hasQueuedNext =
+          !this.#turnCancelRequested &&
+          Boolean(state.sessionId) &&
+          this.store.getState().queuedMessages.length > 0;
+        if (hasQueuedNext) {
+          this.osc.setStatusWorking();
+        } else if (!this.store.approvals.hasPending() && !state.activeQuestion) {
           this.osc.setStatusDone();
           this.#scheduleDoneToIdle();
         }
         this.#syncToolWatchTimer();
         void this.#syncSessionMetricsFromTranscript();
         void this.#persistSessionAnchorAndOsc();
+        if (hasQueuedNext && state.sessionId) {
+          void this.#drainNextQueuedMessage(expectedEpoch, state.sessionId);
+        }
       })();
     }, waitMs);
   }
@@ -9799,10 +10430,16 @@ export class AppController {
           },
           onFocus: ev => this.#handleFocusEvent(ev),
           onSubmit: () => {
-            void this.submitInput(this.store.draft.text);
+            void this.submitInput(this.store.draft.text, { mode: 'auto' });
           },
           onStop: () => {
             void this.cancelPendingAndTurn();
+          },
+          onEditQueuedMessage: id => {
+            this.#dequeueQueuedMessageToEditor(id);
+          },
+          onSteerQueuedMessage: id => {
+            void this.#promoteQueuedMessage(id);
           },
           onRemoveAttachment: id => {
             const removed = this.store

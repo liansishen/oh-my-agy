@@ -6427,15 +6427,23 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     await new Promise(r => setTimeout(r, 30));
     expect(readFileSync(brokenConfigPath, 'utf8')).toBe(brokenToml);
 
-    // P1-1: Two concurrent `submitInput` calls before the first awaits completes must only send ONE `session/prompt`
+    // P1-1: Two concurrent `submitInput` calls while the first awaits launch queue the second cleanly instead of sending duplicate parallel primary RPCs
     const c1 = controller.submitInput('first concurrent');
     const c2 = controller.submitInput('second concurrent');
     await Promise.all([c1, c2]);
     await waitFor(() => promptCalls.length === 1);
     await new Promise(r => setTimeout(r, 30));
     expect(promptCalls).toHaveLength(1);
+    expect(controller.store.getState().queuedMessages.map(item => item.text)).toEqual([
+      'second concurrent',
+    ]);
     releaseFirstPrompt.resolve();
-    await waitFor(() => !controller.store.getState().isStreaming);
+    await waitFor(
+      () =>
+        promptCalls.length === 2 &&
+        controller.store.getState().queuedMessages.length === 0 &&
+        !controller.store.getState().isStreaming
+    );
 
     // P1-3: Switch to a new session while old session fails to close; stale updates from `sess-old` must be ignored
     await controller.submitInput('/new');
@@ -6482,9 +6490,9 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     expect(controller.store.draft.text).not.toContain('@secret.txt');
     // Even if `@secret.txt` is passed again, removing the attachment suppresses file inclusion
     await controller.submitInput('Inspect @secret.txt please');
-    await waitFor(() => promptCalls.length === 2);
+    await waitFor(() => promptCalls.length === 3);
     await waitFor(() => !controller.store.getState().isStreaming);
-    const secondBlocks = promptCalls[1]!.prompt as Array<Record<string, unknown>>;
+    const secondBlocks = promptCalls[2]!.prompt as Array<Record<string, unknown>>;
     expect(secondBlocks.some(b => b['type'] === 'resource' || b['type'] === 'resource_link')).toBe(false);
     expect(JSON.stringify(secondBlocks)).not.toContain('SECRET_ATTACHMENT_BODY');
 
@@ -14108,6 +14116,546 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     expect(switchToast).toContain('not found');
     expect(switchToast).toContain('another Antigravity app');
     expect(switchToast).toContain('restored previous session');
+
+    await ctx.shutdown();
+  });
+
+  test('running turn Enter queuing, omp.queue UI, Alt+Up/Edit, Now steer, FIFO drain, deferred OSC done, and Esc restore', async () => {
+    const mkKey = (
+      name: string,
+      mods: Partial<{ ctrl: boolean; alt: boolean; shift: boolean; meta: boolean }> = {}
+    ) =>
+      ({
+        name,
+        ctrl: mods.ctrl ?? false,
+        alt: mods.alt ?? false,
+        shift: mods.shift ?? false,
+        meta: mods.meta ?? false,
+        raw: '',
+      }) as never;
+
+    const deferredPrompts = new Map<
+      string,
+      Array<{ id: string | number; resolve: (stopReason?: string) => void }>
+    >();
+    let cancelCount = 0;
+
+    const ctx = await createTestController({
+      newSessionId: 'sess-queue-e2e',
+      onRpc: (msg, h) => {
+        if (msg.method === 'session/cancel') {
+          cancelCount += 1;
+          for (const entries of deferredPrompts.values()) {
+            const head = entries.shift();
+            if (head) head.resolve('cancelled');
+          }
+          h.reply(msg.id, {});
+          return true;
+        }
+      },
+      onPrompt: (rec, msg, h) => {
+        const list = deferredPrompts.get(rec.text) ?? [];
+        list.push({
+          id: msg.id!,
+          resolve: (stopReason = 'end_turn') => h.reply(msg.id, { stopReason }),
+        });
+        deferredPrompts.set(rec.text, list);
+        return true;
+      },
+    });
+    await ctx.boot();
+
+    const oscOffset = ctx.host.osc7501.length;
+
+    // 1. Start primary turn 1 -> streaming with empty draft shows Stop (`interrupt`)
+    await ctx.controller.submitInput('turn 1 primary');
+    await waitFor(
+      () =>
+        ctx.acp.sentPrompts.length === 1 && ctx.controller.store.getState().isStreaming
+    );
+    expect(
+      (ctx.replayWire().get('dock.composer.bar.stop')?.p?.['actions'] as
+        | Record<string, unknown>
+        | undefined)?.['click']
+    ).toBe('interrupt');
+    expect(ctx.replayWire().get('dock.composer.bar.send')).toBeUndefined();
+
+    // 2. Typing while streaming switches Composer button to Send (`submit`)
+    ctx.testHost!.input.emitTspEvent({
+      ev: 'edit',
+      sf: 'oma',
+      id: EDITOR_NODE_ID,
+      from: 0,
+      to: 0,
+      text: 'queued alpha',
+      cursor: 12,
+      len: 0,
+    });
+    await waitFor(
+      () =>
+        (ctx.replayWire().get('dock.composer.bar.send')?.p?.['actions'] as
+          | Record<string, unknown>
+          | undefined)?.['click'] === 'submit'
+    );
+
+    // 3. Plain Enter queues `'queued alpha'` in `omp.queue` without starting a second RPC
+    ctx.testHost!.input.emit('\r');
+    await waitFor(() => ctx.controller.store.getState().queuedMessages.length === 1);
+    expect(ctx.acp.sentPrompts).toHaveLength(1);
+    expect(ctx.controller.store.draft.text).toBe('');
+
+    const queueNodes1 = [...ctx.replayWire().values()];
+    expect(queueNodes1.some(n => n.p['role'] === 'omp.queue')).toBe(true);
+    expect(queueNodes1.some(n => n.p['role'] === 'omp.queue.item')).toBe(true);
+    expect(queueNodes1.some(n => n.p['role'] === 'omp.queue.icon.follow-up')).toBe(true);
+    expect(queueNodes1.some(n => n.p['role'] === 'omp.queue.edit')).toBe(true);
+
+    // 4. Queue second message -> badge shows `'2 queued'`
+    ctx.controller.store.draft.setText('queued beta');
+    await ctx.controller.handleKey(mkKey('enter'));
+    await waitFor(() => ctx.controller.store.getState().queuedMessages.length === 2);
+    const countBadge = [...ctx.replayWire().values()].find(
+      n => n.p['role'] === 'omp.queue.count'
+    );
+    expect(countBadge?.p['text']).toBe('2 queued');
+
+    // 5. Alt+Up pops last queued item into editor while preserving existing draft
+    ctx.controller.store.draft.setText('still typing');
+    await ctx.controller.handleKey(mkKey('up', { alt: true }));
+    expect(ctx.controller.store.draft.text).toBe('queued beta\n\nstill typing');
+    expect(ctx.controller.store.getState().queuedMessages.map(m => m.text)).toEqual([
+      'queued alpha',
+    ]);
+
+    // 6. Clicking `Now` (`queue.steer`) promotes queued item to concurrent steer while preserving draft
+    ctx.controller.store.draft.setText('keep my draft');
+    await ctx.controller.submitInput('queued gamma', { mode: 'queue', isolated: true });
+    await waitFor(() => ctx.controller.store.getState().queuedMessages.length === 2);
+    const steerBtn = [...ctx.replayWire().values()].find(
+      n =>
+        n.p['role'] === 'omp.queue.edit' &&
+        (n.p['actions'] as Record<string, unknown> | undefined)?.['click'] === 'queue.steer' &&
+        n.id.includes(ctx.controller.store.getState().queuedMessages[1]!.id)
+    );
+    expect(steerBtn).toBeDefined();
+    ctx.testHost!.input.emitTspEvent({
+      ev: 'action',
+      sf: 'oma',
+      id: steerBtn!.id,
+      act: 'queue.steer',
+    });
+    await waitFor(() => ctx.acp.sentPrompts.length === 2);
+    expect(ctx.acp.sentPrompts[1]?.text).toBe('queued gamma');
+    expect(ctx.controller.store.draft.text).toBe('keep my draft');
+    expect(cancelCount).toBe(0);
+
+    // 7. Resolve primary & steer -> queued alpha drains FIFO, OSC state=done only after final drain
+    deferredPrompts.get('turn 1 primary')?.shift()?.resolve();
+    await Bun.sleep(20);
+    expect(ctx.controller.store.getState().isStreaming).toBe(true);
+    expect(ctx.host.osc7501.slice(oscOffset).some(v => v.startsWith('state=done'))).toBe(false);
+
+    deferredPrompts.get('queued gamma')?.shift()?.resolve();
+    await waitFor(() => ctx.acp.sentPrompts.length === 3);
+    expect(ctx.acp.sentPrompts[2]?.text).toBe('queued alpha');
+    expect(ctx.host.osc7501.slice(oscOffset).some(v => v.startsWith('state=done'))).toBe(false);
+
+    deferredPrompts.get('queued alpha')?.shift()?.resolve();
+    await waitFor(
+      () =>
+        !ctx.controller.store.getState().isStreaming &&
+        ctx.host.osc7501.slice(oscOffset).some(v => v.startsWith('state=done'))
+    );
+
+    // 8. Esc (`cancelPendingAndTurn`) restores queued messages to editor and suppresses auto-drain
+    ctx.controller.store.draft.reset();
+    await ctx.controller.submitInput('turn 2 cancellable');
+    await waitFor(
+      () =>
+        ctx.acp.sentPrompts.length === 4 && ctx.controller.store.getState().isStreaming
+    );
+    await ctx.controller.submitInput('cancel restore me', { mode: 'queue' });
+    expect(ctx.controller.store.getState().queuedMessages).toHaveLength(1);
+
+    await ctx.controller.cancelPendingAndTurn();
+    await waitFor(() => !ctx.controller.store.getState().isStreaming);
+    expect(ctx.controller.store.getState().queuedMessages).toHaveLength(0);
+    expect(ctx.controller.store.draft.text).toBe('cancel restore me');
+    await Bun.sleep(30);
+    expect(ctx.acp.sentPrompts).toHaveLength(4);
+
+    await ctx.shutdown();
+  });
+
+  test('concurrent steer (Ctrl+Enter / Ctrl+G), early steer ack, and -32003 busy rollback-to-queue fallback', async () => {
+    const mkKey = (
+      name: string,
+      mods: Partial<{ ctrl: boolean; alt: boolean; shift: boolean; meta: boolean }> = {}
+    ) =>
+      ({
+        name,
+        ctrl: mods.ctrl ?? false,
+        alt: mods.alt ?? false,
+        shift: mods.shift ?? false,
+        meta: mods.meta ?? false,
+        raw: '',
+      }) as never;
+
+    const deferredPrompts = new Map<
+      string,
+      Array<{ resolve: () => void }>
+    >();
+    let rejectedBusyOnce = false;
+    let cancelCount = 0;
+
+    const ctx = await createTestController({
+      newSessionId: 'sess-steer-e2e',
+      onRpc: msg => {
+        if (msg.method === 'session/cancel') {
+          cancelCount += 1;
+        }
+      },
+      onPrompt: (rec, msg, h) => {
+        if (rec.text === 'steer busy fallback' && !rejectedBusyOnce) {
+          rejectedBusyOnce = true;
+          h.replyError(msg.id, -32003, 'session_busy');
+          return true;
+        }
+        const list = deferredPrompts.get(rec.text) ?? [];
+        list.push({
+          resolve: () => h.reply(msg.id, { stopReason: 'end_turn' }),
+        });
+        deferredPrompts.set(rec.text, list);
+        return true;
+      },
+    });
+    await ctx.boot();
+
+    // 1. Ctrl+Enter steers immediately; early steer completion keeps streaming open until primary finishes
+    await ctx.controller.submitInput('turn A primary');
+    await waitFor(
+      () =>
+        ctx.acp.sentPrompts.length === 1 && ctx.controller.store.getState().isStreaming
+    );
+
+    ctx.controller.store.draft.setText('steer via ctrl-enter');
+    await ctx.controller.handleKey(mkKey('enter', { ctrl: true }));
+    await waitFor(() => ctx.acp.sentPrompts.length === 2);
+    expect(ctx.acp.sentPrompts[1]?.text).toBe('steer via ctrl-enter');
+    expect(cancelCount).toBe(0);
+
+    deferredPrompts.get('steer via ctrl-enter')?.shift()?.resolve();
+    await Bun.sleep(25);
+    expect(ctx.controller.store.getState().isStreaming).toBe(true);
+
+    deferredPrompts.get('turn A primary')?.shift()?.resolve();
+    await waitFor(() => !ctx.controller.store.getState().isStreaming);
+    expect(ctx.controller.store.transcript.turns).toHaveLength(2);
+
+    // 2. Ctrl+G alternates from default queue -> steer; -32003 rolls back empty turn and queues at front
+    await ctx.controller.submitInput('turn B primary');
+    await waitFor(
+      () =>
+        ctx.acp.sentPrompts.length === 3 && ctx.controller.store.getState().isStreaming
+    );
+    const turnsBeforeBusySteer = ctx.controller.store.transcript.turns.length;
+
+    ctx.controller.store.draft.setText('steer busy fallback');
+    await ctx.controller.handleKey(mkKey('g', { ctrl: true }));
+
+    await waitFor(
+      () =>
+        rejectedBusyOnce &&
+        ctx.controller.store.getState().queuedMessages.length === 1 &&
+        ctx.controller.store.transcript.turns.length === turnsBeforeBusySteer
+    );
+    expect(ctx.controller.store.getState().queuedMessages[0]?.text).toBe(
+      'steer busy fallback'
+    );
+    expect(ctx.controller.store.getState().queuedMessages[0]?.mode).toBe('follow-up');
+    expect(
+      ctx.controller.store.transcript.turns[turnsBeforeBusySteer - 1]?.status
+    ).toBe('streaming');
+
+    deferredPrompts.get('turn B primary')?.shift()?.resolve();
+    await waitFor(() => ctx.acp.sentPrompts.length === 5);
+    expect(ctx.acp.sentPrompts[4]?.text).toBe('steer busy fallback');
+
+    deferredPrompts.get('steer busy fallback')?.shift()?.resolve();
+    await waitFor(() => !ctx.controller.store.getState().isStreaming);
+
+    await ctx.shutdown();
+  });
+
+  test('active Swarm with open swarm_wait sends plain Enter directly while Ctrl+Q and Ctrl+G queue behind Swarm', async () => {
+    const mkKey = (
+      name: string,
+      mods: Partial<{ ctrl: boolean; alt: boolean; shift: boolean; meta: boolean }> = {}
+    ) =>
+      ({
+        name,
+        ctrl: mods.ctrl ?? false,
+        alt: mods.alt ?? false,
+        shift: mods.shift ?? false,
+        meta: mods.meta ?? false,
+        raw: '',
+      }) as never;
+
+    const deferredPrompts = new Map<
+      string,
+      Array<{ resolve: () => void }>
+    >();
+    let cancelCount = 0;
+
+    const ctx = await createTestController({
+      newSessionId: 'sess-swarm-e2e',
+      controllerOptions: { backgroundDoneGraceMs: 25 },
+      onRpc: msg => {
+        if (msg.method === 'session/cancel') {
+          cancelCount += 1;
+        }
+      },
+      onPrompt: (rec, msg, h) => {
+        const list = deferredPrompts.get(rec.text) ?? [];
+        list.push({
+          resolve: () => h.reply(msg.id, { stopReason: 'end_turn' }),
+        });
+        deferredPrompts.set(rec.text, list);
+        return true;
+      },
+    });
+    await ctx.boot();
+
+    await ctx.controller.submitInput('/swarm coordinate work');
+    await waitFor(
+      () =>
+        ctx.acp.sentPrompts.length === 1 && ctx.controller.store.getState().isStreaming
+    );
+
+    ctx.acp.sendUpdate('sess-swarm-e2e', {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'tc-swarm-wait-e2e',
+      name: 'swarm_wait',
+      kind: 'other',
+      status: 'in_progress',
+      title: 'swarm_wait',
+      rawInput: { since: 0 },
+    });
+
+    const activeSwarmSnapshot = {
+      sessionId: 'sess-swarm-e2e',
+      swarmDir: ctx.tmp,
+      title: 'Live Swarm',
+      meta: { version: 1, backend: 'local' as const, swarmId: 'sess-swarm-e2e', createdAt: '' },
+      members: [
+        {
+          name: 'coordinator',
+          role: 'coordinator' as const,
+          status: 'waiting' as const,
+          killed: false,
+          messageCount: 1,
+          lastMessageSeq: 1,
+        },
+        {
+          name: 'alpha',
+          role: 'worker' as const,
+          status: 'working' as const,
+          killed: false,
+          messageCount: 0,
+        },
+      ],
+      memberByName: {
+        coordinator: {
+          name: 'coordinator',
+          role: 'coordinator' as const,
+          status: 'waiting' as const,
+          killed: false,
+          messageCount: 1,
+          lastMessageSeq: 1,
+        },
+        alpha: {
+          name: 'alpha',
+          role: 'worker' as const,
+          status: 'working' as const,
+          killed: false,
+          messageCount: 0,
+        },
+      },
+      messageCounts: { coordinator: 1 },
+      messages: [],
+      latestSeq: 1,
+      counts: {
+        totalMembers: 2,
+        activeMembers: 2,
+        workingMembers: 1,
+        waitingMembers: 1,
+        stoppedMembers: 0,
+        killedMembers: 0,
+        totalMessages: 1,
+        skippedCorruptLines: 0,
+      },
+      isSwarmActive: true,
+      workingMembers: ['alpha'],
+      loadedAt: Date.now(),
+    };
+    ctx.controller.store.setSwarmSnapshot(activeSwarmSnapshot);
+    await waitFor(() => ctx.controller.store.getState().isSwarmWorking);
+
+    // Typing while swarm_wait holds isStreaming=true switches Stop -> Send and plain Enter steers directly
+    ctx.testHost!.input.emitTspEvent({
+      ev: 'edit',
+      sf: 'oma',
+      id: EDITOR_NODE_ID,
+      from: 0,
+      to: 0,
+      text: 'direct swarm ping',
+      cursor: 17,
+      len: 0,
+    });
+    await waitFor(
+      () =>
+        (ctx.replayWire().get('dock.composer.bar.send')?.p?.['actions'] as
+          | Record<string, unknown>
+          | undefined)?.['click'] === 'submit'
+    );
+    await ctx.controller.handleKey(mkKey('enter'));
+    await waitFor(() => ctx.acp.sentPrompts.length === 2);
+    expect(ctx.acp.sentPrompts[1]?.text).toBe('direct swarm ping');
+    expect(cancelCount).toBe(0);
+
+    // Ctrl+Q and Ctrl+G both queue behind Swarm
+    ctx.controller.store.draft.setText('after swarm 1');
+    await ctx.controller.handleKey(mkKey('q', { ctrl: true }));
+    ctx.controller.store.draft.setText('after swarm 2');
+    await ctx.controller.handleKey(mkKey('g', { ctrl: true }));
+    expect(ctx.controller.store.getState().queuedMessages.map(m => m.text)).toEqual([
+      'after swarm 1',
+      'after swarm 2',
+    ]);
+    expect(ctx.acp.sentPrompts).toHaveLength(2);
+
+    // Complete swarm_wait, mark swarm idle, and emit coordinator summary chunk before resolving RPCs -> queued messages drain FIFO
+    ctx.acp.sendUpdate('sess-swarm-e2e', {
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'tc-swarm-wait-e2e',
+      status: 'completed',
+      rawOutput: { output: 'Swarm finished' },
+    });
+    ctx.acp.sendUpdate('sess-swarm-e2e', {
+      sessionUpdate: 'agent_message_chunk',
+      content: { type: 'text', text: 'Swarm coordination summary complete.' },
+    });
+    ctx.controller.store.setSwarmSnapshot({
+      ...activeSwarmSnapshot,
+      members: activeSwarmSnapshot.members.map(m => ({ ...m, status: 'waiting' as const })),
+      memberByName: {
+        coordinator: { ...activeSwarmSnapshot.memberByName.coordinator, status: 'waiting' as const },
+        alpha: { ...activeSwarmSnapshot.memberByName.alpha, status: 'waiting' as const },
+      },
+      counts: {
+        ...activeSwarmSnapshot.counts,
+        workingMembers: 0,
+        waitingMembers: 2,
+      },
+      isSwarmActive: false,
+      workingMembers: [],
+    });
+    await waitFor(() => !ctx.controller.store.getState().isSwarmWorking);
+
+    deferredPrompts.get('/swarm coordinate work')?.shift()?.resolve();
+    deferredPrompts.get('direct swarm ping')?.shift()?.resolve();
+
+    await waitFor(() => ctx.acp.sentPrompts.length === 3);
+    expect(ctx.acp.sentPrompts[2]?.text).toBe('after swarm 1');
+    deferredPrompts.get('after swarm 1')?.shift()?.resolve();
+
+    await waitFor(() => ctx.acp.sentPrompts.length === 4);
+    expect(ctx.acp.sentPrompts[3]?.text).toBe('after swarm 2');
+    deferredPrompts.get('after swarm 2')?.shift()?.resolve();
+
+    await waitFor(
+      () =>
+        !ctx.controller.store.getState().isStreaming &&
+        ctx.controller.store.getState().queuedMessages.length === 0
+    );
+
+    await ctx.shutdown();
+  });
+
+  test('/settings ui.queued_messages = steer persists to config and switches normal-turn Enter to steer', async () => {
+    const mkKey = (
+      name: string,
+      mods: Partial<{ ctrl: boolean; alt: boolean; shift: boolean; meta: boolean }> = {}
+    ) =>
+      ({
+        name,
+        ctrl: mods.ctrl ?? false,
+        alt: mods.alt ?? false,
+        shift: mods.shift ?? false,
+        meta: mods.meta ?? false,
+        raw: '',
+      }) as never;
+
+    const deferredPrompts = new Map<
+      string,
+      Array<{ resolve: () => void }>
+    >();
+
+    const ctx = await createTestController({
+      tag: 'queue-settings',
+      newSessionId: 'sess-settings-queue',
+      onPrompt: (rec, msg, h) => {
+        const list = deferredPrompts.get(rec.text) ?? [];
+        list.push({
+          resolve: () => h.reply(msg.id, { stopReason: 'end_turn' }),
+        });
+        deferredPrompts.set(rec.text, list);
+        return true;
+      },
+    });
+    await ctx.boot();
+
+    await ctx.controller.submitInput('/settings interface');
+    await waitFor(() => ctx.controller.store.getState().settings?.page === 'interface');
+
+    ctx.testHost!.input.emitTspEvent({
+      ev: 'change',
+      sf: 'oma',
+      id: 'layer.settings',
+      item: 'ui.queued_messages',
+      value: 'steer',
+    });
+    await waitFor(() => ctx.controller.store.getState().queuedMessagesBehavior === 'steer');
+    ctx.controller.store.closeSettings();
+
+    const savedToml = await Bun.file(join(ctx.tmp, 'config-queue-settings.toml')).text();
+    expect(savedToml).toContain('queued_messages = "steer"');
+
+    // During a normal streaming turn, Enter now steers while Ctrl+G queues
+    await ctx.controller.submitInput('turn settings primary');
+    await waitFor(
+      () =>
+        ctx.acp.sentPrompts.length === 1 && ctx.controller.store.getState().isStreaming
+    );
+
+    ctx.controller.store.draft.setText('enter steers now');
+    await ctx.controller.handleKey(mkKey('enter'));
+    await waitFor(() => ctx.acp.sentPrompts.length === 2);
+    expect(ctx.acp.sentPrompts[1]?.text).toBe('enter steers now');
+
+    ctx.controller.store.draft.setText('ctrl+g queues now');
+    await ctx.controller.handleKey(mkKey('g', { ctrl: true }));
+    expect(ctx.controller.store.getState().queuedMessages.map(m => m.text)).toEqual([
+      'ctrl+g queues now',
+    ]);
+    expect(ctx.acp.sentPrompts).toHaveLength(2);
+
+    deferredPrompts.get('turn settings primary')?.shift()?.resolve();
+    deferredPrompts.get('enter steers now')?.shift()?.resolve();
+    await waitFor(() => ctx.acp.sentPrompts.length === 3);
+    expect(ctx.acp.sentPrompts[2]?.text).toBe('ctrl+g queues now');
+    deferredPrompts.get('ctrl+g queues now')?.shift()?.resolve();
+    await waitFor(() => !ctx.controller.store.getState().isStreaming);
 
     await ctx.shutdown();
   });
