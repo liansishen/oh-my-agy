@@ -20,6 +20,10 @@ import {
   type AppState,
   type InfoOverlayState,
 } from '../state/store';
+import {
+  TRAY_GLYPHS,
+  trayTone,
+} from '../state/tray';
 import type {
   BackgroundJobItem,
   BackgroundJobsSnapshot,
@@ -209,6 +213,111 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
   const effectiveAgyPath =
     info.agySettingsPath ?? agySettingsPath ?? '~/.gemini/antigravity-cli/settings.json';
   const usageText = formatContextUsage(state.usage);
+
+  if (info.kind === 'subagent' && info.subagentDetail) {
+    const detail = info.subagentDetail;
+    const tone = trayTone(detail.status);
+    const glyph = TRAY_GLYPHS[detail.status];
+    const kvItems: KvItem[] = [
+      {
+        k: [{ t: 'Status', s: 'muted' }],
+        v: [{ t: `${glyph} ${detail.status}`, s: tone }],
+      },
+      ...(detail.agentType
+        ? [
+            {
+              k: [{ t: 'Type', s: 'muted' as const }],
+              v: [{ t: detail.agentType, s: 'mono' as const }],
+            },
+          ]
+        : []),
+      ...(detail.model
+        ? [
+            {
+              k: [{ t: 'Model', s: 'muted' as const }],
+              v: [{ t: detail.model, s: 'mono' as const }],
+            },
+          ]
+        : []),
+      ...(detail.durationMs !== undefined
+        ? [
+            {
+              k: [{ t: 'Duration', s: 'muted' as const }],
+              v: [{ t: formatJobDuration(detail.durationMs), s: 'mono' as const }],
+            },
+          ]
+        : []),
+      ...(detail.toolCount !== undefined
+        ? [
+            {
+              k: [{ t: 'Tools', s: 'muted' as const }],
+              v: [{ t: String(detail.toolCount), s: 'mono' as const }],
+            },
+          ]
+        : []),
+      ...(detail.stats
+        ? [
+            {
+              k: [{ t: 'Context', s: 'muted' as const }],
+              v: [{ t: detail.stats, s: 'mono' as const }],
+            },
+          ]
+        : []),
+    ];
+
+    return (
+      <overlay
+        key="info"
+        anchor="center"
+        size="lg"
+        modal
+        role="omp.overlay.subagent"
+        head={detail.name}
+        icon="agent"
+        meta={detail.model || detail.agentType}
+        foot={renderCloseFooter(callbacks.onClose)}
+      >
+        <col key="subagent-body" gap="md">
+          <kv key="kv" layout="grid" items={kvItems} />
+          {detail.task ? (
+            <section key="task" head="Task">
+              <text key="task-text" text={detail.task} wrap="word" />
+            </section>
+          ) : null}
+          {detail.tail.length > 0 ? (
+            <section key="tools" head="Recent tools">
+              <col key="tail" gap="xs">
+                {detail.tail.map((ev, idx) => (
+                  <row key={String(idx)} gap="xs" align="center">
+                    <text
+                      key="st"
+                      spans={[
+                        {
+                          t: ev.state === 'err' ? '▲' : ev.state === 'run' ? '●' : '✓',
+                          s: ev.state === 'err' ? 'error' : ev.state === 'run' ? 'accent' : 'success',
+                        },
+                      ]}
+                      wrap="none"
+                    />
+                    <text key="tool" spans={[{ t: ev.tool, s: 'strong' }]} wrap="none" />
+                    <text key="text" text={ev.text} wrap="none" truncate="end" grow={1} shrink={1} />
+                    {ev.age !== undefined ? (
+                      <elapsed key="age" age={Math.round(ev.age)} format="short" />
+                    ) : null}
+                  </row>
+                ))}
+              </col>
+            </section>
+          ) : null}
+          {detail.outputPreview ? (
+            <section key="out" head="Output">
+              <text key="out-text" text={detail.outputPreview} wrap="word" />
+            </section>
+          ) : null}
+        </col>
+      </overlay>
+    );
+  }
 
   if (info.kind === 'jobs') {
     const allJobs = jobs?.all ?? [];

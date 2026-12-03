@@ -363,6 +363,22 @@ function buildPageSections(
         },
       },
       {
+        id: 'ui.queued_messages',
+        label: 'Running-Turn Enter',
+        hint: 'Action on Enter while a turn is running (Ctrl+Enter steers, Ctrl+Q queues, Ctrl+G uses the opposite; Swarm sends directly)',
+        changed: config.ui.queued_messages !== DEFAULT_CONFIG.ui.queued_messages,
+        defaultLabel: 'Queue',
+        control: {
+          k: 'choice',
+          value: state.queuedMessagesBehavior,
+          options: [
+            { value: 'queue', label: 'Queue' },
+            { value: 'steer', label: 'Steer' },
+          ],
+          style: 'segmented',
+        },
+      },
+      {
         id: 'ui.show_thinking',
         label: 'Show Thinking Blocks',
         hint: 'Display reasoning blocks in transcript (/thinking or Ctrl+T)',

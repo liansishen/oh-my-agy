@@ -13,6 +13,7 @@
  */
 
 import {
+  AGY_MAX_CONTEXT_WINDOW_TOKENS,
   clampThoughtLevelForChoices,
   extractSessionControlState,
   filterOrchestratorRoleModels,
@@ -44,7 +45,7 @@ import {
   parseOrchestratorModelSpec,
   type AgyOrchestratorSettings,
 } from '../config/agy_settings';
-import type { ToolDisplayMode } from '../config/config';
+import type { QueuedMessageBehavior, ToolDisplayMode } from '../config/config';
 import { DraftEngine, type DraftEngineOptions } from '../editor/draft';
 import { InputHistory, type InputHistoryOptions } from '../editor/history';
 import {
@@ -79,6 +80,7 @@ import {
   type PreviewMessageSummary,
   type TranscriptUpdateOutcome,
 } from './transcript';
+import type { TapeView, TrayEvent, TrayViewSnapshot } from './tray';
 
 export type { SessionTitleSource, SettingsPageId };
 
@@ -102,6 +104,7 @@ export function normalizeSessionTitle(raw: string | null | undefined): string | 
 export type FocusMode =
   | 'editor'
   | 'picker'
+  | 'tape'
   | 'swarm'
   | 'git'
   | 'questions'
@@ -234,9 +237,23 @@ export interface SettingsPanelState {
   dirtyCount: number;
 }
 
-export type InfoOverlayKind = 'status' | 'context' | 'usage' | 'logout_confirm' | 'jobs';
+export type InfoOverlayKind = 'status' | 'context' | 'usage' | 'logout_confirm' | 'jobs' | 'subagent';
 
 export type { UsageQuotaBucket, UsageQuotaGroup, UsageQuotaSnapshot } from '../ecosystem/cli';
+
+export interface SubagentViewerDetail {
+  readonly ref: string;
+  readonly name: string;
+  readonly status: 'queued' | 'running' | 'done' | 'failed' | 'stopped';
+  readonly agentType?: string;
+  readonly model?: string;
+  readonly stats?: string;
+  readonly task?: string;
+  readonly durationMs?: number;
+  readonly toolCount?: number;
+  readonly tail: readonly TrayEvent[];
+  readonly outputPreview?: string;
+}
 
 export interface InfoOverlayState {
   readonly kind: InfoOverlayKind;
@@ -245,6 +262,7 @@ export interface InfoOverlayState {
   readonly contextBreakdown?: ContextBreakdown;
   readonly message?: string;
   readonly selectedJobId?: string;
+  readonly subagentDetail?: SubagentViewerDetail;
   readonly quotaLoading?: boolean;
   readonly quotaError?: string;
   readonly quota?: UsageQuotaSnapshot | null;
@@ -429,6 +447,17 @@ export interface ContextUsageState {
   readonly cost?: { readonly amount: number; readonly currency: string };
 }
 
+export type PendingMessageMode = 'follow-up' | 'steer';
+
+export interface QueuedMessageItem {
+  readonly id: string;
+  readonly text: string;
+  readonly attachments: readonly AttachmentItem[];
+  readonly suppressedMentions: readonly string[];
+  readonly mode: PendingMessageMode;
+  readonly createdAt: number;
+}
+
 export type ConnectionStatus =
   | 'initializing'
   | 'ready'
@@ -504,6 +533,10 @@ export interface AppState {
   readonly hour12: boolean;
   readonly supportsAside: boolean;
   readonly supportsPrefs: boolean;
+  readonly supportsTray: boolean;
+  readonly traySnapshot: TrayViewSnapshot | null;
+  readonly tapeOpen: boolean;
+  readonly tapeView: TapeView | null;
   readonly welcomeLogoBlobId?: string;
   /** Pixel bee SVG blob IDs for HUD pill, swarm animation, and member cards. */
   readonly beeHudBlobId?: string;
@@ -542,6 +575,8 @@ export interface AppState {
   readonly queuedQuestionCount: number;
   readonly completion: CompletionPopupState;
   readonly pendingAttachments: readonly AttachmentItem[];
+  readonly queuedMessages: readonly QueuedMessageItem[];
+  readonly queuedMessagesBehavior: QueuedMessageBehavior;
   readonly toasts: readonly ToastItem[];
   readonly activeToast: ToastItem | null;
   readonly crashError: CrashBannerState | null;
@@ -558,10 +593,12 @@ export interface AppStoreOptions {
   readonly hour12?: boolean;
   readonly supportsAside?: boolean;
   readonly supportsPrefs?: boolean;
+  readonly supportsTray?: boolean;
   readonly welcomeLogoBlobId?: string;
   readonly showThinking?: boolean;
   readonly expandAllTools?: boolean;
   readonly toolDisplayMode?: ToolDisplayMode;
+  readonly queuedMessagesBehavior?: QueuedMessageBehavior;
   readonly orchestratorSettings?: AgyOrchestratorSettings;
   readonly terminalRows?: number;
   readonly initialAgentVersion?: string;
@@ -606,7 +643,7 @@ export function formatCompactTokens(n: number): string {
 }
 
 /**
- * Format context window usage for the bottom `<status>` bar (e.g. `14k / 1M (1.4%)`).
+ * Format context window usage for the bottom `<status>` bar (e.g. `14k / 512k (2.7%)`).
  */
 export function formatContextUsage(usage: ContextUsageState | null): string | null {
   if (!usage || usage.size <= 0) return null;
@@ -670,6 +707,10 @@ export class AppStore {
   private _hour12: boolean;
   private _supportsAside: boolean;
   private _supportsPrefs: boolean;
+  private _supportsTray: boolean;
+  private _traySnapshot: TrayViewSnapshot | null = null;
+  private _tapeOpen = false;
+  private _tapeView: TapeView | null = null;
   private _welcomeLogoBlobId: string | undefined;
   private _beeHudBlobId: string | undefined;
   private _beeActiveBlobId: string | undefined;
@@ -706,6 +747,9 @@ export class AppStore {
   private _completion: CompletionPopupState = EMPTY_COMPLETION;
 
   private _pendingAttachments: AttachmentItem[] = [];
+  private _queuedMessages: QueuedMessageItem[] = [];
+  private _queuedMessageSeq = 0;
+  private _queuedMessagesBehavior: QueuedMessageBehavior;
   private _toasts: ToastItem[] = [];
   private _toastSeq = 0;
 
@@ -723,10 +767,12 @@ export class AppStore {
     this._hour12 = options.hour12 ?? false;
     this._supportsAside = options.supportsAside ?? false;
     this._supportsPrefs = options.supportsPrefs ?? true;
+    this._supportsTray = options.supportsTray ?? false;
     this._welcomeLogoBlobId = options.welcomeLogoBlobId;
     this._showThinking = options.showThinking ?? true;
     this._expandAllTools = options.expandAllTools ?? false;
     this._toolDisplayMode = options.toolDisplayMode ?? 'all';
+    this._queuedMessagesBehavior = options.queuedMessagesBehavior ?? 'queue';
     this._lastVisibleToolDisplayMode =
       this._toolDisplayMode === 'hidden' ? 'compact' : this._toolDisplayMode;
     this._orchestratorSettings = options.orchestratorSettings ?? {};
@@ -840,6 +886,56 @@ export class AppStore {
       this._settingsFocused = true;
     }
     this.emit();
+  }
+
+  setSupportsTray(supportsTray: boolean): void {
+    if (this._supportsTray === supportsTray) return;
+    this._supportsTray = supportsTray;
+    if (!supportsTray) {
+      this._traySnapshot = null;
+      this._tapeOpen = false;
+      this._tapeView = null;
+    }
+    this.emit();
+  }
+
+  setTraySnapshot(snapshot: TrayViewSnapshot | null): void {
+    if (this._traySnapshot === null && snapshot === null) return;
+    if (
+      this._traySnapshot !== null &&
+      snapshot !== null &&
+      this._traySnapshot.revisionKey === snapshot.revisionKey
+    ) {
+      return;
+    }
+    this._traySnapshot = snapshot;
+    this.emit();
+  }
+
+  openTape(view: TapeView): void {
+    this._picker = null;
+    this._swarmBoardOpen = false;
+    this._gitOverlay = null;
+    this._helpOpen = false;
+    this._infoOverlay = null;
+    this._completion = EMPTY_COMPLETION;
+    this._tapeOpen = true;
+    this._tapeView = view;
+    this.emit();
+  }
+
+  updateTapeView(view: TapeView): void {
+    if (!this._tapeOpen) return;
+    this._tapeView = view;
+    this.emit();
+  }
+
+  closeTape(): boolean {
+    if (!this._tapeOpen) return false;
+    this._tapeOpen = false;
+    this._tapeView = null;
+    this.emit();
+    return true;
   }
 
   setWelcomeLogoBlobId(blobId: string | undefined): void {
@@ -1026,6 +1122,7 @@ export class AppStore {
    */
   getFocusMode(): FocusMode {
     if (this._picker !== null) return 'picker';
+    if (this._tapeOpen) return 'tape';
     if (this._swarmBoardOpen) return 'swarm';
     if (this._gitOverlay !== null) return 'git';
     if (this._infoOverlay !== null) return 'info';
@@ -1054,6 +1151,7 @@ export class AppStore {
     }
     if (
       mode === 'picker' ||
+      mode === 'tape' ||
       mode === 'swarm' ||
       mode === 'help' ||
       mode === 'info' ||
@@ -1086,7 +1184,7 @@ export class AppStore {
       }
       return null;
     }
-    if (mode === 'picker' || mode === 'swarm' || mode === 'help' || mode === 'info') {
+    if (mode === 'picker' || mode === 'tape' || mode === 'swarm' || mode === 'help' || mode === 'info') {
       return null;
     }
 
@@ -1178,6 +1276,10 @@ export class AppStore {
       hour12: this._hour12,
       supportsAside: this._supportsAside,
       supportsPrefs: this._supportsPrefs,
+      supportsTray: this._supportsTray,
+      traySnapshot: this._traySnapshot,
+      tapeOpen: this._tapeOpen,
+      tapeView: this._tapeView,
       ...(this._welcomeLogoBlobId ? { welcomeLogoBlobId: this._welcomeLogoBlobId } : {}),
       ...(this._beeHudBlobId ? { beeHudBlobId: this._beeHudBlobId } : {}),
       ...(this._beeActiveBlobId ? { beeActiveBlobId: this._beeActiveBlobId } : {}),
@@ -1213,6 +1315,8 @@ export class AppStore {
       queuedQuestionCount: this._questionQueue.length,
       completion: this._completion,
       pendingAttachments: this._pendingAttachments,
+      queuedMessages: [...this._queuedMessages],
+      queuedMessagesBehavior: this._queuedMessagesBehavior,
       toasts: this._toasts,
       activeToast,
       crashError: this._crashError,
@@ -1420,7 +1524,7 @@ export class AppStore {
 
   updateUsage(used: number, size: number, cost?: { amount: number; currency: string }): void {
     const safeUsed = Math.max(0, used);
-    const safeSize = Math.max(0, size);
+    const safeSize = Math.min(Math.max(0, size), AGY_MAX_CONTEXT_WINDOW_TOKENS);
     const percent = safeSize > 0 ? Math.min(100, (safeUsed / safeSize) * 100) : 0;
     this._usage = {
       used: safeUsed,
@@ -1541,6 +1645,7 @@ export class AppStore {
     this._sessionTitleSource = null;
     this._isStreaming = false;
     this._pendingAttachments = [];
+    this._queuedMessages = [];
     this._completion = EMPTY_COMPLETION;
     this._swarmSnapshot = null;
     this._hasSwarmHint = false;
@@ -1551,6 +1656,9 @@ export class AppStore {
     this._swarmBoardQuery = '';
     this._swarmBoardSelectedSeq = null;
     this._swarmBoardFollow = true;
+    this._traySnapshot = null;
+    this._tapeOpen = false;
+    this._tapeView = null;
     if (!options.keepCommands) {
       this.commands.setAcpCommands([]);
     }
@@ -1583,6 +1691,8 @@ export class AppStore {
     dirtyCount?: number;
   } = {}): SettingsPanelState {
     this._picker = null;
+    this._tapeOpen = false;
+    this._tapeView = null;
     this._swarmBoardOpen = false;
     this._gitOverlay = null;
     this._helpOpen = false;
@@ -1667,12 +1777,15 @@ export class AppStore {
       contextBreakdown?: ContextBreakdown;
       message?: string;
       selectedJobId?: string;
+      subagentDetail?: SubagentViewerDetail;
       quotaLoading?: boolean;
       quotaError?: string;
       quota?: UsageQuotaSnapshot | null;
     } = {},
   ): InfoOverlayState {
     this._picker = null;
+    this._tapeOpen = false;
+    this._tapeView = null;
     this._swarmBoardOpen = false;
     this._gitOverlay = null;
     this._helpOpen = false;
@@ -1694,6 +1807,7 @@ export class AppStore {
           : {}),
       ...(data.message !== undefined ? { message: data.message } : {}),
       ...(defaultJobId !== undefined ? { selectedJobId: defaultJobId } : {}),
+      ...(data.subagentDetail !== undefined ? { subagentDetail: data.subagentDetail } : {}),
       ...(kind === 'usage'
         ? {
             quotaLoading: data.quotaLoading ?? false,
@@ -1823,6 +1937,8 @@ export class AppStore {
         )
       : undefined;
 
+    this._tapeOpen = false;
+    this._tapeView = null;
     this._swarmBoardOpen = false;
     this._gitOverlay = null;
     this._helpOpen = false;
@@ -2163,6 +2279,8 @@ export class AppStore {
     snapshot?: SwarmBoardSnapshot | null;
   } = {}): void {
     this._picker = null;
+    this._tapeOpen = false;
+    this._tapeView = null;
     this._gitOverlay = null;
     this._helpOpen = false;
     this._infoOverlay = null;
@@ -2173,6 +2291,7 @@ export class AppStore {
     }
     if (options.filterAgent !== undefined) {
       this._swarmBoardFilterAgent = options.filterAgent;
+      this._swarmBoardSelectedSeq = null;
     }
     if (options.follow !== undefined) {
       this._swarmBoardFollow = options.follow;
@@ -2444,6 +2563,8 @@ export class AppStore {
 
   openHelp(): void {
     this._picker = null;
+    this._tapeOpen = false;
+    this._tapeView = null;
     this._swarmBoardOpen = false;
     this._gitOverlay = null;
     this._infoOverlay = null;
@@ -2458,6 +2579,8 @@ export class AppStore {
 
   openGitOverlay(): void {
     this._picker = null;
+    this._tapeOpen = false;
+    this._tapeView = null;
     this._swarmBoardOpen = false;
     this._infoOverlay = null;
     this._helpOpen = false;
@@ -3285,6 +3408,70 @@ export class AppStore {
     const prev = this._pendingAttachments;
     if (prev.length === 0) return [];
     this._pendingAttachments = [];
+    this.emit();
+    return prev;
+  }
+
+  setQueuedMessagesBehavior(behavior: QueuedMessageBehavior): void {
+    if (this._queuedMessagesBehavior === behavior) return;
+    this._queuedMessagesBehavior = behavior;
+    this.emit();
+  }
+
+  enqueueMessage(input: {
+    readonly text: string;
+    readonly attachments?: readonly AttachmentItem[];
+    readonly suppressedMentions?: readonly string[];
+    readonly mode?: PendingMessageMode;
+    readonly front?: boolean;
+  }): QueuedMessageItem {
+    const item: QueuedMessageItem = {
+      id: `q-${++this._queuedMessageSeq}`,
+      text: input.text,
+      attachments: [...(input.attachments ?? [])],
+      suppressedMentions: [...(input.suppressedMentions ?? [])],
+      mode: input.mode ?? 'follow-up',
+      createdAt: this._now(),
+    };
+    this._queuedMessages = input.front
+      ? [item, ...this._queuedMessages]
+      : [...this._queuedMessages, item];
+    this.emit();
+    return item;
+  }
+
+  shiftQueuedMessage(): QueuedMessageItem | undefined {
+    if (this._queuedMessages.length === 0) return undefined;
+    const [head, ...rest] = this._queuedMessages;
+    this._queuedMessages = rest;
+    this.emit();
+    return head;
+  }
+
+  popLastQueuedMessage(): QueuedMessageItem | undefined {
+    if (this._queuedMessages.length === 0) return undefined;
+    const last = this._queuedMessages[this._queuedMessages.length - 1];
+    this._queuedMessages = this._queuedMessages.slice(0, -1);
+    this.emit();
+    return last;
+  }
+
+  removeQueuedMessage(id: string): QueuedMessageItem | undefined {
+    const idx = this._queuedMessages.findIndex((item) => item.id === id);
+    if (idx < 0) return undefined;
+    const target = this._queuedMessages[idx]!;
+    this._queuedMessages = [
+      ...this._queuedMessages.slice(0, idx),
+      ...this._queuedMessages.slice(idx + 1),
+    ];
+    this.emit();
+    return target;
+  }
+
+  clearQueuedMessages(): QueuedMessageItem[] {
+    if (this._queuedMessages.length === 0) return [];
+    const prev = [...this._queuedMessages];
+    this._queuedMessages = [];
     this.emit();
     return prev;
   }

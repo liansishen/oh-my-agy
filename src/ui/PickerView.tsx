@@ -2217,6 +2217,18 @@ export function HelpOverlayView(props: HelpOverlayViewProps): JSX.Element {
       cells: { keys: keycapSpans(['shift+enter', 'alt+enter']), action: 'Insert newline' },
     },
     {
+      id: 'steer',
+      cells: { keys: keycapSpans(['ctrl+enter', 'ctrl+g']), action: 'Steer / toggle queue vs immediate' },
+    },
+    {
+      id: 'queue',
+      cells: { keys: keycapSpans(['ctrl+q']), action: 'Queue message after current turn' },
+    },
+    {
+      id: 'dequeue',
+      cells: { keys: keycapSpans(['alt+up', 'shift+up']), action: 'Edit last queued message' },
+    },
+    {
       id: 'model',
       cells: { keys: keycapSpans(['alt+p']), action: 'Switch model & thinking' },
     },

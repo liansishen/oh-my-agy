@@ -42,9 +42,10 @@ import {
 } from '../acp/protocol';
 import type { ApprovalDecision, MappedPermissionOptions } from './approval';
 import type { TodoServerUpdateEvent } from '../mcp/todo_server';
-import type {
-  TranscriptBackgroundTaskRecord,
-  TranscriptCompactionCheckpoint,
+import {
+  stripQuotedArgString,
+  type TranscriptBackgroundTaskRecord,
+  type TranscriptCompactionCheckpoint,
 } from './session_metrics';
 import {
   applyTodoOperation,
@@ -406,6 +407,7 @@ export type BackgroundJobStatus = 'running' | 'completed' | 'failed' | 'cancelle
 export interface BackgroundJobItem {
   readonly id: string;
   readonly toolCallId: string;
+  readonly taskId?: string;
   readonly type: BackgroundJobType;
   readonly status: BackgroundJobStatus;
   readonly label: string;
@@ -414,6 +416,10 @@ export interface BackgroundJobItem {
   readonly outputText: string;
   readonly exitCode?: number;
   readonly isDaemon?: boolean;
+  /** True for real detached/async background tasks (`_detachedBgTasks`, background/schedule/workflow, or promoted long-running tools). */
+  readonly isDetached?: boolean;
+  /** True when the originating turn or tool was reconstructed during `session/load` replay. */
+  readonly replayed?: boolean;
   readonly startedAt: number;
   readonly endedAt?: number;
   readonly tookMs?: number;
@@ -467,7 +473,7 @@ export interface DetachedBackgroundTask {
   readonly scheduleKind?: 'timer' | 'cron';
   readonly label: string;
   readonly command?: string;
-  readonly title?: string;
+  title?: string;
   readonly agentKind?: 'subagent';
   readonly agentType?: string;
   readonly model?: string;
@@ -1265,10 +1271,37 @@ function extractConversationIdFromTool(tool: ToolCallItem): string | undefined {
 
   const text = tool.outputText || '';
   const match =
-    /\b(?:conversation[_\s-]?id|conversationId)\b\s*(?:is|=|:)\s*["'`]?([A-Za-z0-9._:-]+)["'`]?/i.exec(
+    /(?:["'`])?\b(?:conversation[_\s-]?id|conversationId|subagent[_\s-]?conversation[_\s-]?id)\b["'`]?\s*(?:is|=|:)\s*["'`]?([A-Za-z0-9._:-]+)["'`]?/i.exec(
       text,
     );
   if (match?.[1]) return match[1].replace(/[.,;)]+$/, '');
+  if (tool.rawOutput !== undefined && !text) {
+    try {
+      const serialized = JSON.stringify(tool.rawOutput);
+      const rawMatch =
+        /(?:["'`])?\b(?:conversation[_\s-]?id|conversationId|subagent[_\s-]?conversation[_\s-]?id)\b["'`]?\s*(?:is|=|:)\s*["'`]?([A-Za-z0-9._:-]+)["'`]?/i.exec(
+          serialized,
+        );
+      if (rawMatch?.[1]) return rawMatch[1].replace(/[.,;)]+$/, '');
+    } catch {}
+  }
+  if (tool.backgroundTaskId && isInvokeSubagentTool(tool)) {
+    return tool.backgroundTaskId;
+  }
+  return undefined;
+}
+
+function firstUnquotedStringField(
+  obj: Record<string, unknown> | null,
+  keys: readonly string[],
+): string | undefined {
+  if (!obj) return undefined;
+  for (const k of keys) {
+    const decoded = stripQuotedArgString(obj[k]);
+    if (decoded !== undefined) {
+      return decoded;
+    }
+  }
   return undefined;
 }
 
@@ -1281,9 +1314,9 @@ function extractInvokeSubagentDetails(tool: ToolCallItem): {
   readonly conversationId?: string;
 } {
   const inputRec = getToolInputRecord(tool);
-  const explicitName = firstStringField(inputRec, ['Name', 'name']);
-  const role = firstStringField(inputRec, ['Role', 'role']);
-  const typeName = firstStringField(inputRec, [
+  const explicitName = firstUnquotedStringField(inputRec, ['Name', 'name']);
+  const role = firstUnquotedStringField(inputRec, ['Role', 'role']);
+  const typeName = firstUnquotedStringField(inputRec, [
     'TypeName',
     'typeName',
     'type_name',
@@ -1301,7 +1334,7 @@ function extractInvokeSubagentDetails(tool: ToolCallItem): {
       ? strippedTitle
       : undefined;
   const name = explicitName ?? role ?? typeName ?? titleFallback ?? 'subagent';
-  const task = firstStringField(inputRec, [
+  const task = firstUnquotedStringField(inputRec, [
     'Prompt',
     'prompt',
     'Task',
@@ -1313,8 +1346,8 @@ function extractInvokeSubagentDetails(tool: ToolCallItem): {
     'Goal',
     'goal',
   ]);
-  const model = firstStringField(inputRec, ['Model', 'model']);
-  const workspace = firstStringField(inputRec, ['Workspace', 'workspace']);
+  const model = firstUnquotedStringField(inputRec, ['Model', 'model']);
+  const workspace = firstUnquotedStringField(inputRec, ['Workspace', 'workspace']);
   const conversationId = extractConversationIdFromTool(tool);
   return {
     name,
@@ -1371,13 +1404,20 @@ function detectDetachedBackgroundTask(
       /^(?:\s*(?:Created|Completed)\s+At:[^\r\n]*(?:\r?\n|$))+/i,
       '',
     );
+    const hasSubagentLaunchCue =
+      /\bCreated\s+the\s+following\s+subagent\b/i.test(subagentBodyText) ||
+      /\bsubagent\s+will\s+send\s+you\s+a\s+message\s+when\s+it\s+has\s+completed\b/i.test(
+        subagentBodyText,
+      );
     const subagentTerminal =
       !explicitlyBgInObj &&
       !hasAuthoritativeBgHeader &&
+      !hasSubagentLaunchCue &&
       (HEADER_EXITED_LINE_RE.test(subagentBodyText) || TERMINAL_BG_OUTPUT_RE.test(subagentBodyText));
     const details = extractInvokeSubagentDetails(tool);
     const hasBgCue =
       explicitlyBgInObj ||
+      hasSubagentLaunchCue ||
       Boolean(details.conversationId) ||
       /running\s+(?:as\s+a\s+|in\s+the\s+)?background/i.test(subagentBodyText) ||
       /\bsubagent\b.*\b(?:launched|started|running)\b/i.test(subagentBodyText);
@@ -1540,7 +1580,13 @@ function detectDetachedBackgroundTask(
       tool.target ||
       firstStringField(inputRec, ['CommandLine', 'command', 'cmd', 'script']) ||
       (tool.title.toLowerCase() !== 'bash' ? tool.title : undefined);
-    const desc = tool.title && tool.title !== command ? tool.title : undefined;
+    const rawTitle =
+      tool.title &&
+      tool.title !== command &&
+      !/^(?:run_command|bash|shell|exec)$/i.test(tool.title.trim())
+        ? tool.title
+        : undefined;
+    const desc = tool.intent || rawTitle;
     return {
       id: tool.toolCallId,
       toolCallId: tool.toolCallId,
@@ -2481,14 +2527,14 @@ export class TranscriptStore {
   beginUserTurn(
     text: string,
     attachments: readonly AttachmentItem[] = [],
-    options: { readonly isReplaying?: boolean } = {},
+    options: { readonly isReplaying?: boolean; readonly preserveRunningTools?: boolean } = {},
   ): TranscriptTurn {
     const now = this._now();
     // Defensively close any lingering running thoughts / deferred background turn
     if (this.activeTurn) {
       const prevTurn = this.activeTurn;
       this.finalizeRunningThoughts(prevTurn, { now });
-      if (!options.isReplaying) {
+      if (!options.isReplaying && !options.preserveRunningTools) {
         for (const task of this._detachedBgTasks.values()) {
           if (
             task.status === 'running' &&
@@ -2548,6 +2594,38 @@ export class TranscriptStore {
     this._turns.push(turn);
     this._activeTurnIndex = index;
     return turn;
+  }
+
+  /**
+   * Roll back an unsettled empty tail turn created right before a transient busy
+   * rejection on a concurrent steer `session/prompt`, restoring the prior turn as active.
+   */
+  rollbackEmptyTurn(turnIndex: number): boolean {
+    if (turnIndex < 0 || turnIndex !== this._turns.length - 1) return false;
+    const tail = this._turns[turnIndex];
+    if (
+      !tail ||
+      tail.settled ||
+      tail.timeline.length > 0 ||
+      tail.toolCalls.length > 0 ||
+      tail.notices.length > 0 ||
+      tail.agents.length > 0 ||
+      tail.thoughts.length > 0 ||
+      tail.assistantSegments.length > 0
+    ) {
+      return false;
+    }
+    this._turns.pop();
+    if (this._turns.length === 0) {
+      this._activeTurnIndex = -1;
+      return true;
+    }
+    const prev = this._turns[this._turns.length - 1]!;
+    prev.status = 'streaming';
+    prev.endedAt = undefined;
+    this._activeTurnIndex = prev.index;
+    this.bumpTurn(prev);
+    return true;
   }
 
   /**
@@ -3704,6 +3782,9 @@ export class TranscriptStore {
           changed = true;
           continue;
         }
+        if (rec.exactIdOnly === true) {
+          continue;
+        }
         const matchedUnlabeled = this.findMatchingUnlabeledRunningTask(rec, true);
         if (matchedUnlabeled) {
           this._detachedBgTasks.set(matchedUnlabeled.id, {
@@ -3730,7 +3811,7 @@ export class TranscriptStore {
 
       let existingTracked: DetachedBackgroundTask | undefined;
       for (const task of this._detachedBgTasks.values()) {
-        if (task.taskId === rec.taskId) {
+        if (task.taskId === rec.taskId || task.conversationId === rec.taskId) {
           existingTracked = task;
           break;
         }
@@ -3740,6 +3821,99 @@ export class TranscriptStore {
           existingTracked.isDaemon = true;
           changed = true;
         }
+        if (rec.title && !existingTracked.title) {
+          existingTracked.title = rec.title;
+          changed = true;
+        }
+        continue;
+      }
+
+      if (rec.agentKind === 'subagent') {
+        const recentTurns: TranscriptTurn[] = [];
+        for (let ti = this._turns.length - 1; ti >= 0 && recentTurns.length < 2; ti--) {
+          const turn = this._turns[ti];
+          if (turn && !turn.replayed) {
+            recentTurns.push(turn);
+          }
+        }
+        const candidates: Array<{ readonly turnIndex: number; readonly tool: ToolCallItem }> = [];
+        for (const turn of recentTurns) {
+          for (const tool of turn.toolCalls) {
+            if (!isInvokeSubagentTool(tool)) continue;
+            if (this._detachedBgTasks.has(tool.toolCallId)) continue;
+            if (tool.backgroundTaskId) continue;
+            candidates.push({ turnIndex: turn.index, tool });
+          }
+        }
+        let matchedSub = rec.title
+          ? candidates.find(
+              c => extractInvokeSubagentDetails(c.tool).name.toLowerCase() === rec.title!.toLowerCase(),
+            )
+          : undefined;
+        if (!matchedSub && rec.description) {
+          const normDesc = rec.description.replace(/\s+/g, ' ').trim().toLowerCase();
+          matchedSub = candidates.find(c => {
+            const task = extractInvokeSubagentDetails(c.tool).task;
+            if (!task) return false;
+            const nt = task.replace(/\s+/g, ' ').trim().toLowerCase();
+            return nt === normDesc || nt.includes(normDesc) || normDesc.includes(nt);
+          });
+        }
+        if (!matchedSub) {
+          matchedSub = candidates[0];
+        }
+
+        if (matchedSub) {
+          const details = extractInvokeSubagentDetails(matchedSub.tool);
+          const name = details.name !== 'subagent' ? details.name : (rec.title || details.name);
+          const taskDesc = details.task ?? rec.description;
+          const label = taskDesc ? `${name}: ${collapseSingleLine(taskDesc, 72)}` : name;
+          this._detachedBgTasks.set(matchedSub.tool.toolCallId, {
+            id: `${matchedSub.tool.toolCallId}:${name}`,
+            toolCallId: matchedSub.tool.toolCallId,
+            taskId: rec.taskId,
+            conversationId: rec.taskId,
+            type: 'task',
+            agentKind: 'subagent',
+            label,
+            ...(taskDesc ? { title: taskDesc } : {}),
+            ...(details.agentType || rec.agentType
+              ? { agentType: details.agentType ?? rec.agentType }
+              : {}),
+            ...(details.model || rec.model ? { model: details.model ?? rec.model } : {}),
+            ...(details.workspace ? { workspace: details.workspace } : {}),
+            startedAt: rec.startedAt ?? matchedSub.tool.startedAt,
+            turnIndex: matchedSub.turnIndex,
+            status: 'running',
+            outputText: matchedSub.tool.outputText,
+          });
+          this.syncToolBackgroundState(matchedSub.tool.toolCallId, true, rec.taskId);
+          changed = true;
+          continue;
+        }
+
+        const syntheticId = `transcript:${rec.taskId}`;
+        if (this._detachedBgTasks.has(syntheticId)) continue;
+        const name = rec.title || 'subagent';
+        const taskDesc = rec.description;
+        const label = taskDesc ? `${name}: ${collapseSingleLine(taskDesc, 72)}` : name;
+        this._detachedBgTasks.set(syntheticId, {
+          id: syntheticId,
+          toolCallId: syntheticId,
+          taskId: rec.taskId,
+          conversationId: rec.taskId,
+          type: 'task',
+          agentKind: 'subagent',
+          label,
+          ...(rec.title ? { title: rec.title } : taskDesc ? { title: taskDesc } : {}),
+          ...(rec.agentType ? { agentType: rec.agentType } : {}),
+          ...(rec.model ? { model: rec.model } : {}),
+          startedAt: rec.startedAt ?? this._now(),
+          turnIndex: Math.max(0, this._turns.length - 1),
+          status: 'running',
+          outputText: '',
+        });
+        changed = true;
         continue;
       }
 
@@ -3760,6 +3934,14 @@ export class TranscriptStore {
           (matched.tool.title.toLowerCase() !== 'bash' ? matched.tool.title : undefined);
         const label = collapseSingleLine(command ?? matched.tool.title ?? rec.taskId, 88);
         const isDaemon = Boolean(rec.isDaemon || isToolDaemon(matched.tool) || existing?.isDaemon);
+        const resolvedTitle =
+          rec.title ||
+          matched.tool.intent ||
+          (matched.tool.title &&
+          matched.tool.title !== command &&
+          !/^(?:run_command|bash|shell|exec)$/i.test(matched.tool.title.trim())
+            ? matched.tool.title
+            : undefined);
         this._detachedBgTasks.set(matched.tool.toolCallId, {
           id: matched.tool.toolCallId,
           toolCallId: matched.tool.toolCallId,
@@ -3769,7 +3951,7 @@ export class TranscriptStore {
           ...(isDaemon ? { isDaemon: true } : {}),
           label,
           ...(command ? { command } : {}),
-          ...(matched.tool.title && matched.tool.title !== command ? { title: matched.tool.title } : {}),
+          ...(resolvedTitle ? { title: resolvedTitle } : {}),
           startedAt: existing?.startedAt ?? rec.startedAt ?? matched.tool.startedAt,
           turnIndex: matched.turnIndex,
           status: 'running',
@@ -3788,6 +3970,7 @@ export class TranscriptStore {
             taskId: rec.taskId,
             ...(rec.scheduleKind ? { scheduleKind: rec.scheduleKind } : {}),
             ...(isDaemon ? { isDaemon: true } : {}),
+            ...(rec.title && !targetTask.title ? { title: rec.title } : {}),
           });
           this.syncToolBackgroundState(targetTask.toolCallId, true, rec.taskId);
           changed = true;
@@ -3835,6 +4018,7 @@ export class TranscriptStore {
           ...(rec.isDaemon ? { isDaemon: true } : {}),
           label,
           ...(rec.description ? { command: rec.description } : {}),
+          ...(rec.title ? { title: rec.title } : {}),
           startedAt: rec.startedAt ?? this._now(),
           turnIndex: Math.max(0, this._turns.length - 1),
           status: 'running',
@@ -3895,9 +4079,12 @@ export class TranscriptStore {
         !isRunning && task.endedAt !== undefined
           ? Math.max(0, task.endedAt - task.startedAt)
           : undefined;
+      const taskTurn = this._turns.find(t => t.index === task.turnIndex);
+      const isReplayedTask = Boolean(taskTurn?.replayed);
       const item: BackgroundJobItem = {
         id: task.id,
         toolCallId: task.toolCallId,
+        ...(task.taskId ? { taskId: task.taskId } : {}),
         type: task.type,
         status: task.status,
         label: task.label,
@@ -3905,6 +4092,8 @@ export class TranscriptStore {
         ...(task.title ? { title: task.title } : {}),
         outputText: task.outputText,
         ...(task.isDaemon ? { isDaemon: true } : {}),
+        isDetached: true,
+        ...(isReplayedTask ? { replayed: true } : {}),
         startedAt: task.startedAt,
         ...(task.endedAt !== undefined ? { endedAt: task.endedAt } : {}),
         ...(tookMs !== undefined ? { tookMs } : {}),
@@ -3974,6 +4163,7 @@ export class TranscriptStore {
               label,
               ...(ag.task ? { title: ag.task } : {}),
               outputText,
+              ...(turn.replayed || tool.replayed ? { replayed: true } : {}),
               startedAt: ag.startedAt,
               ...(endedAt !== undefined ? { endedAt } : {}),
               ...(tookMs !== undefined ? { tookMs } : {}),
@@ -4019,9 +4209,14 @@ export class TranscriptStore {
 
         const rawDesc =
           jobType === 'bash'
-            ? (tool.title && tool.title !== command ? tool.title : undefined)
+            ? (tool.intent ||
+                (tool.title &&
+                tool.title !== command &&
+                !/^(?:run_command|bash|shell|exec)$/i.test(tool.title.trim())
+                  ? tool.title
+                  : undefined))
             : (firstStringField(inputRec, ['Description', 'Prompt', 'Action', 'TaskId']) ??
-                tool.title);
+                (tool.intent || tool.title));
 
         const labelSource =
           jobType === 'bash'
@@ -4032,10 +4227,19 @@ export class TranscriptStore {
         const tookMs = !isActive
           ? (tool.tookMs ?? (endedAt !== undefined ? Math.max(0, endedAt - tool.startedAt) : 0))
           : undefined;
+        const isDetached = Boolean(
+          tool.backgroundRunning ||
+            tool.backgroundTaskId ||
+            jobType === 'schedule' ||
+            jobType === 'workflow' ||
+            (isActive && Math.max(0, this._now() - tool.startedAt) >= LONG_RUNNING_TOOL_THRESHOLD_MS),
+        );
+        const isReplayedTool = Boolean(turn.replayed || tool.replayed);
 
         const item: BackgroundJobItem = {
           id: tool.toolCallId,
           toolCallId: tool.toolCallId,
+          ...(tool.backgroundTaskId ? { taskId: tool.backgroundTaskId } : {}),
           type: jobType,
           status: mapToolStatusToJobStatus(tool.status, isActive),
           label: collapseSingleLine(labelSource, 88),
@@ -4043,6 +4247,8 @@ export class TranscriptStore {
           ...(rawDesc ? { title: rawDesc } : {}),
           outputText: tool.outputText,
           ...(tool.exitCode !== undefined ? { exitCode: tool.exitCode } : {}),
+          ...(isDetached ? { isDetached: true } : {}),
+          ...(isReplayedTool ? { replayed: true } : {}),
           startedAt: tool.startedAt,
           ...(endedAt !== undefined ? { endedAt } : {}),
           ...(tookMs !== undefined ? { tookMs } : {}),
@@ -5312,6 +5518,13 @@ export class TranscriptStore {
       changed = true;
     }
 
+    if (running && tool.status === 'done') {
+      tool.status = 'running';
+      tool.endedAt = undefined;
+      tool.tookMs = undefined;
+      changed = true;
+    }
+
     const turn = this._turns[turnIndex];
     if (running && turn) {
       if (this.syncSubagentsForTool(turn, tool)) {
@@ -5424,9 +5637,13 @@ export class TranscriptStore {
       ...(command ? { command } : {}),
       ...(subDetails?.task
         ? { title: subDetails.task }
-        : tool.title && tool.title !== command
-          ? { title: tool.title }
-          : {}),
+        : tool.intent
+          ? { title: tool.intent }
+          : tool.title &&
+              tool.title !== command &&
+              !/^(?:run_command|bash|shell|exec)$/i.test(tool.title.trim())
+            ? { title: tool.title }
+            : {}),
       ...(isSubagent ? { agentKind: 'subagent' as const } : {}),
       ...(subDetails?.agentType ? { agentType: subDetails.agentType } : {}),
       ...(subDetails?.model ? { model: subDetails.model } : {}),
@@ -5546,11 +5763,12 @@ export class TranscriptStore {
           task.agentKind === 'subagent' &&
           (task.conversationId === senderId || task.taskId === senderId)
         ) {
-          const subTerminal = inferTerminalBgStatusFromText(body);
-          if (subTerminal) {
-            this.completeBackgroundTask(senderId, subTerminal);
-            break;
-          }
+          const firstLine = body.split(/\r?\n/).find(l => l.trim().length > 0) ?? '';
+          const subTerminal = /^\s*(?:subagent\b|status\s*:)/i.test(firstLine)
+            ? (inferTerminalBgStatusFromText(firstLine) ?? 'completed')
+            : 'completed';
+          this.completeBackgroundTask(senderId, subTerminal);
+          break;
         }
       }
     }

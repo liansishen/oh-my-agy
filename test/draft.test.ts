@@ -986,7 +986,22 @@ describe('TranscriptStore & AppStore', () => {
       used: 14_000,
       size: 1_000_000,
     });
-    expect(formatContextUsage(app.getState().usage)).toBe('14k / 1M (1.4%)');
+    expect(app.getState().usage?.size).toBe(512_000);
+    expect(formatContextUsage(app.getState().usage)).toBe('14k / 512k (2.7%)');
+
+    // Binary 1MiB reported size also clamps to 512k; smaller model windows stay intact; overflow percentage clamps to 100%
+    app.updateUsage(256_000, 1_048_576);
+    expect(app.getState().usage?.size).toBe(512_000);
+    expect(formatContextUsage(app.getState().usage)).toBe('256k / 512k (50%)');
+
+    app.updateUsage(50_000, 200_000);
+    expect(app.getState().usage?.size).toBe(200_000);
+    expect(formatContextUsage(app.getState().usage)).toBe('50k / 200k (25%)');
+
+    app.updateUsage(600_000, 1_000_000);
+    expect(app.getState().usage?.size).toBe(512_000);
+    expect(app.getState().usage?.percent).toBe(100);
+    expect(formatContextUsage(app.getState().usage)).toBe('600k / 512k (100%)');
 
     // Slash completion popup produces full TSP node ID `${COMPLETION_LIST_PREFIX}<key>`
     app.draft.setText('/res');
@@ -1450,7 +1465,7 @@ describe('P0/P1 commands, semantic icons, completion popup & state machine', () 
     app.draft.setText('/mode');
     expect(app.refreshCompletion().items[0]?.statusValue).toBe('Auto');
     app.draft.setText('/context');
-    expect(app.refreshCompletion().items[0]?.statusValue).toBe('25k / 1M (2.5%)');
+    expect(app.refreshCompletion().items[0]?.statusValue).toBe('25k / 512k (4.9%)');
     app.draft.setText('/settings');
     expect(app.refreshCompletion().items[0]?.statusValue).toBe('config.toml');
     app.draft.setText('/board');
@@ -3520,5 +3535,211 @@ describe('P0/P1 commands, semantic icons, completion popup & state machine', () 
     const replayTool = transcript.getToolById('tc-replay-read')!;
     expect(replayTool.outputText).toBe('Showing lines 1-1 of 1\n1: export const ok = true;');
     expect(replayTool.tookMs).toBe(3500);
+  });
+
+  test('keeps 3 parallel agy invoke_subagent calls with JSON conversationId running and settles them via markdown Message / exactIdOnly sync without affecting unlabeled jobs', () => {
+    let clock = 800_000;
+    const app = new AppStore({ now: () => (clock += 50) });
+    const { transcript } = app;
+
+    transcript.beginUserTurn('Audit tray via 3 parallel subagents');
+    app.setStreaming(true);
+
+    // Unrelated unlabeled running run_command that must remain untouched by exactIdOnly subagent completion
+    transcript.applySessionUpdate({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'tc-unlabeled-cmd',
+      name: 'run_command',
+      kind: 'execute',
+      status: 'completed',
+      rawInput: { CommandLine: 'sleep 20' },
+      rawOutput: { output: 'Command is running in the background' },
+    });
+
+    const roles = ['UI Layout Reviewer', 'State Wave Reviewer', 'Controller Route Reviewer'];
+    const convIds = [
+      '9d9ccfb9-84be-4b15-8d08-71c1b446bb22',
+      'c01ac7f2-83b6-4b40-a35e-74dff295306e',
+      'fe569c40-0a1c-4f2a-a2e5-4bfdb3157591',
+    ];
+
+    for (let i = 0; i < 3; i++) {
+      const id = `tc-par-sub-${i + 1}`;
+      transcript.applySessionUpdate({
+        sessionUpdate: 'tool_call',
+        toolCallId: id,
+        name: 'invoke_subagent',
+        kind: 'other',
+        status: 'in_progress',
+        title: 'invoke_subagent',
+        rawInput: {
+          Role: JSON.stringify(roles[i]),
+          TypeName: JSON.stringify('research'),
+          Model: JSON.stringify('inherit'),
+          Prompt: JSON.stringify(`Audit part ${i + 1}`),
+        },
+      });
+      transcript.applySessionUpdate({
+        sessionUpdate: 'tool_call_update',
+        toolCallId: id,
+        status: 'completed',
+        rawOutput: {
+          output: [
+            'Created At: 2026-12-03T14:48:55+08:00',
+            'Completed At: 2026-12-03T14:49:00+08:00',
+            'Created the following subagent:',
+            JSON.stringify({ conversationId: convIds[i], workspaceUris: ['file:///repo'] }, null, 2),
+            'The subagent will send you a message when it has completed its task or requires guidance. There is no need to poll for its response.',
+          ].join('\n'),
+        },
+      });
+    }
+
+    transcript.finishActiveTurn('end_turn');
+    app.setStreaming(false);
+
+    const runningSnap = transcript.getBackgroundJobsSnapshot();
+    expect(runningSnap.runningSubagentCount).toBe(3);
+    expect(runningSnap.runningJobCount).toBe(1);
+    expect(transcript.turns[0]!.agents.map(a => a.name)).toEqual(roles);
+    expect(transcript.turns[0]!.agents.map(a => a.conversationId)).toEqual(convIds);
+    expect(transcript.turns[0]!.agents.every(a => a.status === 'running')).toBe(true);
+
+    // 1. Settle first subagent via real markdown `[Message]` notice mentioning `'cancelled'`/`'failed'` in prose (must still settle as `done`)
+    transcript.applySessionUpdate({
+      sessionUpdate: 'notice',
+      level: 'info',
+      message: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-03T06:49:32Z sender=${convIds[0]} priority=MESSAGE_PRIORITY_HIGH content=- **Tray Card & Peek structure**: Verified subagent paths for 'done', 'failed', and 'cancelled'.\n</SYSTEM_MESSAGE>`,
+    });
+    expect(transcript.getBackgroundJobsSnapshot().runningSubagentCount).toBe(2);
+    expect(transcript.turns[0]!.agents[0]?.status).toBe('done');
+
+    // 2. Settle second & third via exactIdOnly transcript records + verify an unmatched exactIdOnly does NOT touch `tc-unlabeled-cmd`
+    transcript.syncTranscriptBackgroundTasks([
+      { taskId: 'unknown-conv-id', stepIndex: 90, status: 'completed', exactIdOnly: true, endedAt: 805_000 },
+      { taskId: convIds[1]!, stepIndex: 91, status: 'completed', exactIdOnly: true, endedAt: 806_000 },
+      { taskId: convIds[2]!, stepIndex: 92, status: 'completed', exactIdOnly: true, endedAt: 807_000 },
+    ]);
+    const finalSnap = transcript.getBackgroundJobsSnapshot();
+    expect(finalSnap.runningSubagentCount).toBe(0);
+    expect(finalSnap.runningJobCount).toBe(1);
+    expect(transcript.turns[0]!.agents.every(a => a.status === 'done')).toBe(true);
+  });
+});
+
+describe('QueuedMessages & Transcript steer primitives', () => {
+  test('AppStore queuedMessages supports FIFO enqueue, front steer, popLast, remove, clear, and resetSessionState', () => {
+    let tick = 1000;
+    const app = new AppStore({
+      cwd: '/tmp/queue-unit',
+      now: () => ++tick,
+      queuedMessagesBehavior: 'queue',
+    });
+
+    expect(app.getState().queuedMessagesBehavior).toBe('queue');
+    app.setQueuedMessagesBehavior('steer');
+    expect(app.getState().queuedMessagesBehavior).toBe('steer');
+
+    const imgAtt = {
+      id: 'att-img-1',
+      kind: 'image' as const,
+      name: 'img.png',
+      mime: 'image/png',
+      base64Data: 'AAAA',
+    };
+    const q1 = app.enqueueMessage({
+      text: 'first follow-up',
+      attachments: [imgAtt],
+      suppressedMentions: ['/tmp/queue-unit/secret.txt'],
+      mode: 'follow-up',
+    });
+    const q2 = app.enqueueMessage({
+      text: 'second follow-up',
+      mode: 'follow-up',
+    });
+    const qSteer = app.enqueueMessage({
+      text: 'urgent steer',
+      mode: 'steer',
+      front: true,
+    });
+
+    expect(app.getState().queuedMessages.map(item => item.id)).toEqual([
+      qSteer.id,
+      q1.id,
+      q2.id,
+    ]);
+    expect(app.getState().queuedMessages[0]?.mode).toBe('steer');
+    expect(app.getState().queuedMessages[1]?.attachments).toHaveLength(1);
+    expect(app.getState().queuedMessages[1]?.suppressedMentions).toEqual([
+      '/tmp/queue-unit/secret.txt',
+    ]);
+
+    expect(app.shiftQueuedMessage()?.id).toBe(qSteer.id);
+    expect(app.popLastQueuedMessage()?.id).toBe(q2.id);
+    expect(app.getState().queuedMessages.map(item => item.id)).toEqual([q1.id]);
+
+    const q3 = app.enqueueMessage({ text: 'third follow-up' });
+    expect(app.removeQueuedMessage(q1.id)?.text).toBe('first follow-up');
+    expect(app.getState().queuedMessages.map(item => item.id)).toEqual([q3.id]);
+
+    const cleared = app.clearQueuedMessages();
+    expect(cleared.map(item => item.text)).toEqual(['third follow-up']);
+    expect(app.getState().queuedMessages).toHaveLength(0);
+
+    app.enqueueMessage({ text: 'across reset' });
+    expect(app.getState().queuedMessages).toHaveLength(1);
+    app.resetSessionState({ keepCommands: true });
+    expect(app.getState().queuedMessages).toHaveLength(0);
+  });
+
+  test('TranscriptStore preserves running background tools across steer beginUserTurn and rolls back empty tail turns cleanly', () => {
+    let now = 50_000;
+    const transcript = new TranscriptStore({ now: () => (now += 100) });
+
+    const turn0 = transcript.beginUserTurn('primary turn');
+    transcript.applySessionUpdate({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'tc-swarm-wait-keep',
+      name: 'swarm_wait',
+      kind: 'other',
+      status: 'in_progress',
+      title: 'swarm_wait',
+      rawInput: { since: 0 },
+    });
+
+    // Steer turn must close turn0 without cancelling in-progress tools
+    const turn1 = transcript.beginUserTurn('steer direction', [], {
+      preserveRunningTools: true,
+    });
+    expect(turn1.index).toBe(1);
+    expect(turn0.toolCalls[0]?.status).toBe('running');
+    expect(transcript.activeTurn?.index).toBe(1);
+
+    // Rollback empty tail turn (e.g. after transient -32003 busy) restores turn0 as active & streaming
+    expect(transcript.rollbackEmptyTurn(turn1.index)).toBe(true);
+    expect(transcript.turns).toHaveLength(1);
+    expect(transcript.activeTurn?.index).toBe(0);
+    expect(turn0.status).toBe('streaming');
+
+    // Steer turn with content must refuse rollback
+    const turn1Again = transcript.beginUserTurn('steer accepted', [], {
+      preserveRunningTools: true,
+    });
+    transcript.applySessionUpdate({
+      sessionUpdate: 'agent_message_chunk',
+      content: { type: 'text', text: 'Working on steer' },
+    });
+    expect(transcript.rollbackEmptyTurn(turn1Again.index)).toBe(false);
+    expect(transcript.turns).toHaveLength(2);
+    expect(turn0.toolCalls[0]?.status).toBe('running');
+
+    // Original running tool on turn0 can still finish normally
+    transcript.applySessionUpdate({
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'tc-swarm-wait-keep',
+      status: 'completed',
+      rawOutput: { output: 'Woken by board post' },
+    });
+    expect(turn0.toolCalls[0]?.status).toBe('done');
   });
 });

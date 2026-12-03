@@ -286,6 +286,7 @@ auto_allow_tools = ["read_file", "list_dir", "read_file", "  "]
         tool_display: 'all',
         tool_preview_lines: 16,
         todo_provider: 'mcp',
+        queued_messages: 'queue',
         osc_7501: false,
         reopen_anchor: true,
       },
@@ -306,6 +307,16 @@ auto_allow_tools = ["read_file", "list_dir", "read_file", "  "]
     expect(badTodoProvider.config.ui.todo_provider).toBe('mcp');
     expect(badTodoProvider.warnings).toContain(
       'ui.todo_provider: unrecognized value "other" (expected off|mcp|native), using "mcp"',
+    );
+
+    const steerBehavior = parseConfigToml('[ui]\nqueued_messages = "steer"\n');
+    expect(steerBehavior.warnings).toEqual([]);
+    expect(steerBehavior.config.ui.queued_messages).toBe('steer');
+
+    const badQueuedBehavior = parseConfigToml('[ui]\nqueued_messages = "other"\n');
+    expect(badQueuedBehavior.config.ui.queued_messages).toBe('queue');
+    expect(badQueuedBehavior.warnings).toContain(
+      'ui.queued_messages: unrecognized value "other" (expected queue|steer), using "queue"',
     );
   });
 

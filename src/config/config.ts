@@ -5,6 +5,7 @@ import { dirname, join, posix, win32 } from 'node:path';
 
 export type ToolDisplayMode = 'all' | 'compact' | 'hidden';
 export type TodoProvider = 'off' | 'mcp' | 'native';
+export type QueuedMessageBehavior = 'queue' | 'steer';
 
 export interface OmaUiConfig {
   readonly auto_collapse_thought: boolean;
@@ -12,6 +13,7 @@ export interface OmaUiConfig {
   readonly tool_display: ToolDisplayMode;
   readonly tool_preview_lines: number;
   readonly todo_provider: TodoProvider;
+  readonly queued_messages: QueuedMessageBehavior;
   readonly osc_7501: boolean;
   readonly reopen_anchor: boolean;
 }
@@ -44,6 +46,7 @@ export const DEFAULT_CONFIG: OmaConfig = Object.freeze({
     tool_display: 'all' as ToolDisplayMode,
     tool_preview_lines: 8,
     todo_provider: 'mcp' as TodoProvider,
+    queued_messages: 'queue' as QueuedMessageBehavior,
     osc_7501: true,
     reopen_anchor: true,
   }),
@@ -91,12 +94,14 @@ const KNOWN_UI_KEYS = new Set([
   'tool_display',
   'tool_preview_lines',
   'todo_provider',
+  'queued_messages',
   'osc_7501',
   'reopen_anchor',
 ]);
 
 const KNOWN_TOOL_DISPLAY_MODES = new Set<ToolDisplayMode>(['all', 'compact', 'hidden']);
 const KNOWN_TODO_PROVIDERS = new Set<TodoProvider>(['off', 'mcp', 'native']);
+const KNOWN_QUEUED_MESSAGE_BEHAVIORS = new Set<QueuedMessageBehavior>(['queue', 'steer']);
 
 export function normalizeToolDisplayMode(value: unknown): ToolDisplayMode {
   if (typeof value === 'string') {
@@ -112,6 +117,14 @@ export function normalizeTodoProvider(value: unknown): TodoProvider {
     if (KNOWN_TODO_PROVIDERS.has(lower)) return lower;
   }
   return DEFAULT_CONFIG.ui.todo_provider;
+}
+
+export function normalizeQueuedMessageBehavior(value: unknown): QueuedMessageBehavior {
+  if (typeof value === 'string') {
+    const lower = value.trim().toLowerCase() as QueuedMessageBehavior;
+    if (KNOWN_QUEUED_MESSAGE_BEHAVIORS.has(lower)) return lower;
+  }
+  return DEFAULT_CONFIG.ui.queued_messages;
 }
 
 export function isSemverAtLeast(
@@ -443,6 +456,26 @@ export function parseConfigToml(tomlText: string): ParseConfigResult {
         return DEFAULT_CONFIG.ui.todo_provider;
       })();
 
+  const rawQueuedMessages = readStringField(
+    uiTable,
+    'queued_messages',
+    DEFAULT_CONFIG.ui.queued_messages,
+    warnings,
+    'ui.',
+  )
+    .trim()
+    .toLowerCase();
+  const queued_messages = KNOWN_QUEUED_MESSAGE_BEHAVIORS.has(
+    rawQueuedMessages as QueuedMessageBehavior,
+  )
+    ? (rawQueuedMessages as QueuedMessageBehavior)
+    : (() => {
+        warnings.push(
+          `ui.queued_messages: unrecognized value "${rawQueuedMessages}" (expected queue|steer), using "${DEFAULT_CONFIG.ui.queued_messages}"`,
+        );
+        return DEFAULT_CONFIG.ui.queued_messages;
+      })();
+
   const config: OmaConfig = {
     agy_bin,
     default_model,
@@ -472,6 +505,7 @@ export function parseConfigToml(tomlText: string): ParseConfigResult {
         warnings,
       ),
       todo_provider,
+      queued_messages,
       osc_7501: readBooleanField(
         uiTable,
         'osc_7501',
@@ -616,6 +650,7 @@ function normalizeConfigForSave(config: OmaConfig): OmaConfig {
       tool_display: normalizeToolDisplayMode(config.ui.tool_display),
       tool_preview_lines: clampedLines,
       todo_provider: normalizeTodoProvider(config.ui?.todo_provider),
+      queued_messages: normalizeQueuedMessageBehavior(config.ui?.queued_messages),
       osc_7501: Boolean(config.ui.osc_7501),
       reopen_anchor: Boolean(config.ui.reopen_anchor),
     },
@@ -646,6 +681,7 @@ export function formatConfigToml(config: OmaConfig): string {
     `tool_display = ${formatTomlString(norm.ui.tool_display)}`,
     `tool_preview_lines = ${norm.ui.tool_preview_lines}`,
     `todo_provider = ${formatTomlString(norm.ui.todo_provider)}`,
+    `queued_messages = ${formatTomlString(norm.ui.queued_messages)}`,
     `osc_7501 = ${String(norm.ui.osc_7501)}`,
     `reopen_anchor = ${String(norm.ui.reopen_anchor)}`,
     '',

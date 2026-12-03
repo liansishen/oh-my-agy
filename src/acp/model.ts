@@ -57,6 +57,9 @@ export const DEFAULT_FULL_THOUGHT_LEVELS: readonly ConfigOptionChoice[] = [
 /** `/model` 选择框中用于代表全部 Orchestrator 变体的统一合并条目 ID */
 export const ORCHESTRATOR_PICKER_ID = "orchestrator";
 
+/** 反重力（`agy`）实际生效的上下文窗口上限（512k），用于在 ACP `usage_update` 上报 1M 标称窗口时对齐展示与百分比计算 */
+export const AGY_MAX_CONTEXT_WINDOW_TOKENS = 512_000;
+
 /** Orchestrator Planner 严格受限的可选模型白名单（固定展示顺序，对齐 `agy`） */
 export const ORCHESTRATOR_PLANNER_MODEL_IDS = [
   "gemini-4-neon",

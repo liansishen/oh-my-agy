@@ -13,6 +13,7 @@ import { PopupView, type PopupCallbacks } from './PopupView';
 import { SettingsView, type SettingsCallbacks } from './SettingsView';
 import { SwarmBoardView, type SwarmBoardCallbacks } from './SwarmBoardView';
 import { TranscriptView, type TranscriptCallbacks } from './TranscriptView';
+import { TapeOverlayView } from './TrayView';
 
 export interface AppViewCallbacks {
   readonly transcript: TranscriptCallbacks;
@@ -165,6 +166,7 @@ export function buildAppView(props: AppViewProps): ViewInput {
       todoExpanded={todoExpanded}
       todoHudDismissed={todoHudDismissed}
       jobs={jobs}
+      tray={state.traySnapshot}
       activeTurn={turns[turns.length - 1]}
       hasTurns={turns.length > 0}
       commands={commands}
@@ -177,7 +179,12 @@ export function buildAppView(props: AppViewProps): ViewInput {
 
   const layerChildren: Array<JSX.Element | null> = [];
   const hasBlockingModal = Boolean(
-    state.picker || state.swarmBoardOpen || state.gitOverlay || state.infoOverlay || state.helpOpen
+    state.picker ||
+      state.tapeOpen ||
+      state.swarmBoardOpen ||
+      state.gitOverlay ||
+      state.infoOverlay ||
+      state.helpOpen
   );
 
   if (state.picker) {
@@ -188,6 +195,13 @@ export function buildAppView(props: AppViewProps): ViewInput {
         trafficEntries={trafficEntries}
         callbacks={callbacks.picker}
         nowMs={now}
+      />
+    );
+  } else if (state.tapeOpen && state.tapeView) {
+    layerChildren.push(
+      <TapeOverlayView
+        view={state.tapeView}
+        onAction={(act, ref) => callbacks.composer.onTrayAction?.(act, ref)}
       />
     );
   } else if (state.swarmBoardOpen) {

@@ -33,7 +33,7 @@ curl -fsSL https://raw.githubusercontent.com/liansishen/oh-my-agy/main/scripts/i
 默认安装到 `~/.local/bin/oma`（以 `root` 运行且存在 `/usr/local/bin` 时自动创建 `/usr/local/bin/oma` 软链接）；若检测到 `tern`，自动安装 `oma-reopen` 插件。
 
 > **安装脚本可选环境变量**：
-> - `OMA_VERSION`：指定版本（如 `v0.3.5`，默认 `latest`）
+> - `OMA_VERSION`：指定版本（如 `v0.4.0`，默认 `latest`）
 > - `OMA_INSTALL_DIR`：自定义安装目录
 > - `OMA_SKIP_PLUGIN=1`：跳过自动安装 `oma-reopen` Tern 插件
 > - `OMA_REPO`：自定义 GitHub 仓库（默认 `liansishen/oh-my-agy`）
@@ -49,7 +49,7 @@ oma update --check
 
 # 强制重装或切换到指定版本
 oma update --force
-oma update --version v0.3.5
+oma update --version v0.4.0
 ```
 
 ## 核心特性
@@ -62,13 +62,15 @@ oma update --version v0.3.5
   - **一体化 Composer 与底部状态栏遥测**：常驻上下文进度条、语义着色权限模式（点击切换）、可点击 Git 分支与脏态（点击打开全屏 Git UI）、实时滑窗 + `transcript.jsonl` 校准的输出速率（`tok/s`）与累计 Token / 缓存命中率（点击查看 `/context`，并在 `/context` 与 `/model` 中展示 `AGY_CLI_AUTO_COMPACT_OVERRIDE` 自动压缩阈值）；
   - **全屏 Git Diff & Commit 界面（点击底部 Git 状态或 `/git`）**：基于 `omp.app.git` 原生组件实现，支持 `Split / Inline / File` 视图、行折行（`Wrap`）、`Path / Tree` 目录树、Unstaged / Staged 折叠分组、双端点重命名预览、单文件或批量 Stage / Unstage、Amend 与提交，以及干净工作区下按第一父提交基准的 HEAD Commit 浏览；
   - **原生交互式问答卡片（`ask_question` / `elicitation/create`）**：在 `initialize` 握手中完整声明 `elicitation` 能力，自动合并 `agy acp` 的单选/多选 + `Other` 自由输入字段，支持鼠标点选与全键盘导航（`↑/↓`、`1–9`、`Tab`/`Shift+Tab`、`Enter`、`Esc`）；
+  - **Fleet Tray 实时任务托盘与 Work Tape 工作磁带（`omp.tray` / `omp.overlay.tape`）**：在 Composer 上方实时展示并行子代理、蜂群成员与后台命令卡片及折叠 `[✓ N]` 汇总，支持点击卡片或状态栏入口查看内联 Peek 与只读子代理详情面板，并在空闲收敛时按波次隔离历史子代理和蜂群记录；
+  - **运行中消息排队与并发插队（Queue & Steer）及蜂群直发**：支持在回合执行期间输入后续指令并展示 `omp.queue` 队列条，默认按 `ui.queued_messages`（`queue` / `steer`，可在 `/settings` Interface 页切换）处理 `Enter`，提供 `Ctrl+Enter` 立即插队、`Ctrl+Q` 入队、`Ctrl+G` 反向提交、`Alt+Up` / `Shift+Up` 或 `Edit` 取回编辑以及队列项 `Now` 立即发出；蜂群运行期间支持直接按 `Enter` 并发向协调者发送消息并保持后台成员继续执行；
   - **原版 `agy` 风格 Swarm Board 蜂群实时看板（含 Overview 概览）与像素小蜜蜂动效**：常驻轻量监听 `swarm.json` / `members.json` / `board.jsonl` / `plan.json`，在高度 ≥ 28 行的终端中于看板顶部实时展示集群目标、完成/阻塞进度与最多 6 个并行工作流状态，蜂群模式下按实际成员数动态环绕飞舞像素小蜜蜂；按 `Alt+S`、点击 `jobs` 左侧小蜜蜂或输入 `/swarm board` 打开；
+  - **512k 上下文进度条校准**：将 Antigravity 模型上下文窗口进度条上限精准校准为 `512k`（匹配实际模型上下文容量），保证 `/context` 与底部 Meter 占比读数准确；
   - **光标下方 `/` 与 `@` 智能补全 & 全量命令**：支持带空格、逗号与前导 `@` 路径的统一 `@"..."` 文件引用解析，覆盖 `/todo`、`/resume`、`/git`、`/jobs`（`/tasks`）、`/settings`（`/config`）、`/permissions`、`/status`、`/context`、`/usage`、`/mcp`、`/plugins`、`/skills`、`/agents`、`/model`、`/thought`、`/thinking`、`/mode`、`/new`、`/export`、`/copy`、`/login`、`/logout`、`/log`、`/compact`、`/help`、`/quit`；
   - **可靠的后台任务收敛、完成门控与终端光标抑制**：精准收敛 Timer、Cron、后台任务与 `manage_task` 状态，将 HUD `jobs` 计数与独立子代理严格解耦；后台执行结束后等待 `transcript.jsonl` 权威 `planner_final` 才发出 `OSC 7501 state=done`；双锁 + 节流重申 `DECTCEM` 消除 Windows ConPTY 下孤立光标。
 - **跨平台单文件分发**：通过 `bun build --compile` 打包为 Windows / Linux / macOS 独立单可执行文件，零外部运行时依赖。
 - **可选 Tern 重启自动恢复**：配套轻量 Host 插件 [plugins/oma-reopen](plugins/oma-reopen/README.md)，在 Tern 守护进程重建或分屏时自动拉起 `oma --resume` 续接会话。
 - **合规与后端能力边界**：严格调用官方未修改的 `agy acp` 二进制并走其原生本地认证，不提取/转发 OAuth Token，不触碰任何凭证文件。受限于当前 `agy acp` 协议接口：
-  - 不支持当轮实时 `steer` 队列注入（运行中需等待当前回合结束或按 `Esc` 取消后发送新指令）；
   - `/usage` 展示当前会话的 Token、缓存命中率与输出速率统计（非提供商账户配额周期面板）；
   - `--fork` 不支持独立分叉会话，将安全回退为加载原会话；
   - `/resume` 搜索基于 ACP `session/list` 与本地预览缓存正文，不做全量磁盘对话全文索引。

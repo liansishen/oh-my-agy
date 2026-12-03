@@ -1456,6 +1456,31 @@ describe('SessionMetricsTracker background task tracking & resume baseline', () 
             content:
               '<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-26T17:02:00Z sender=conv-sub-beta priority=MESSAGE_PRIORITY_HIGH content=Subagent completed analysis.\n</SYSTEM_MESSAGE>',
           }),
+          JSON.stringify({
+            type: 'SYSTEM_MESSAGE',
+            source: 'SYSTEM',
+            step_index: 3,
+            created_at: '2026-11-26T17:03:00Z',
+            content:
+              '<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-26T17:03:00Z sender=9d9ccfb9-84be-4b15-8d08-71c1b446bb22 priority=MESSAGE_PRIORITY_HIGH content=- **Audit**: running tools checked cleanly.\n</SYSTEM_MESSAGE>',
+          }),
+          JSON.stringify({
+            type: 'GENERIC',
+            source: 'MODEL',
+            status: 'RUNNING',
+            step_index: 4,
+            created_at: '2026-11-26T17:03:10Z',
+            content:
+              'Tool is running as a background task with task id: sess-cron/task-146\nTask Description: Cron: */2 * * * *, Prompt: Watch panel\n',
+          }),
+          JSON.stringify({
+            type: 'SYSTEM_MESSAGE',
+            source: 'SYSTEM',
+            step_index: 5,
+            created_at: '2026-11-26T17:04:00Z',
+            content:
+              '<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-26T17:04:00Z sender=sess-cron/task-146 priority=MESSAGE_PRIORITY_HIGH content=Watch panel\n</SYSTEM_MESSAGE>',
+          }),
         ].join('\n') + '\n',
         'utf8',
       );
@@ -1463,6 +1488,111 @@ describe('SessionMetricsTracker background task tracking & resume baseline', () 
       const tasks = tracker.getTranscriptBackgroundTasks();
       expect(tasks.find(t => t.taskId === 'conv-sub-alpha')?.status).toBe('completed');
       expect(tasks.find(t => t.taskId === 'conv-sub-beta')?.status).toBe('completed');
+      expect(tasks.find(t => t.taskId === '9d9ccfb9-84be-4b15-8d08-71c1b446bb22')).toMatchObject({
+        taskId: '9d9ccfb9-84be-4b15-8d08-71c1b446bb22',
+        status: 'completed',
+        exactIdOnly: true,
+      });
+      expect(tasks.find(t => t.taskId === 'sess-cron/task-146')?.status).toBe('running');
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test('backfills parallel invoke_subagent starts from PLANNER_RESPONSE + GENERIC JSON, ignores manage_task list sweep, and settles on Message envelopes', async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'oma-subagent-backfill-'));
+    const transcriptFile = path.join(tmpDir, 'transcript.jsonl');
+    try {
+      const roles = ['Tray Card Inspector', 'Transcript Sync Inspector', 'Wave Isolation Inspector'];
+      const convIds = ['conv-sub-101', 'conv-sub-102', 'conv-sub-103'];
+      const lines = [
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          source: 'MODEL',
+          status: 'DONE',
+          step_index: 10,
+          created_at: '2026-12-03T15:01:47Z',
+          tool_calls: roles.map((role, idx) => ({
+            name: 'invoke_subagent',
+            args: {
+              Role: JSON.stringify(role),
+              TypeName: JSON.stringify('research'),
+              Model: JSON.stringify('inherit'),
+              Prompt: JSON.stringify(`Inspect module ${idx + 1}`),
+            },
+          })),
+        }),
+        ...convIds.map((cid, idx) =>
+          JSON.stringify({
+            type: 'GENERIC',
+            source: 'MODEL',
+            status: 'DONE',
+            step_index: 11 + idx,
+            created_at: `2026-12-03T15:02:0${idx}Z`,
+            content: [
+              'Created At: 2026-12-03T15:02:00+08:00',
+              'Completed At: 2026-12-03T15:02:01+08:00',
+              'Created the following subagent:',
+              JSON.stringify({ conversationId: cid, workspaceUris: ['file:///repo'] }, null, 2),
+              'The subagent will send you a message when it has completed its task or requires guidance.',
+            ].join('\n'),
+          }),
+        ),
+        JSON.stringify({
+          type: 'GENERIC',
+          source: 'MODEL',
+          status: 'DONE',
+          step_index: 14,
+          created_at: '2026-12-03T15:02:08Z',
+          content: 'No background tasks are currently running.',
+        }),
+      ];
+      await writeFile(transcriptFile, `${lines.join('\n')}\n`, 'utf8');
+
+      const tracker = new SessionMetricsTracker({ transcriptPath: transcriptFile });
+      await tracker.syncFromTranscript();
+      const tasks = tracker.getTranscriptBackgroundTasks();
+      expect(tasks).toHaveLength(3);
+      for (let i = 0; i < 3; i++) {
+        expect(tasks[i]).toMatchObject({
+          taskId: convIds[i],
+          agentKind: 'subagent',
+          exactIdOnly: true,
+          title: roles[i],
+          description: `Inspect module ${i + 1}`,
+          agentType: 'research',
+          model: 'inherit',
+          status: 'running',
+        });
+      }
+
+      // Real markdown [Message] envelopes settle subagents one by one (prose mentioning `subagent` + `'cancelled'`/`'failed'` stays `completed`, while explicit leading `Subagent was cancelled.` maps to `cancelled`)
+      await writeFile(
+        transcriptFile,
+        [
+          ...lines,
+          JSON.stringify({
+            type: 'SYSTEM_MESSAGE',
+            source: 'SYSTEM',
+            step_index: 15,
+            created_at: '2026-12-03T15:02:35Z',
+            content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-03T07:02:35Z sender=${convIds[0]} priority=MESSAGE_PRIORITY_HIGH content=- **Summary**: Reviewed subagent start backfill.\n- **Transition**: tools transition to 'done'/'error'/'cancelled' and failed states.\n</SYSTEM_MESSAGE>`,
+          }),
+          JSON.stringify({
+            type: 'SYSTEM_MESSAGE',
+            source: 'SYSTEM',
+            step_index: 16,
+            created_at: '2026-12-03T15:02:45Z',
+            content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-03T07:02:45Z sender=${convIds[1]} priority=MESSAGE_PRIORITY_HIGH content=Subagent was cancelled.\n</SYSTEM_MESSAGE>`,
+          }),
+        ].join('\n') + '\n',
+        'utf8',
+      );
+      await tracker.syncFromTranscript();
+      const afterFirst = tracker.getTranscriptBackgroundTasks();
+      expect(afterFirst.find(t => t.taskId === convIds[0])?.status).toBe('completed');
+      expect(afterFirst.find(t => t.taskId === convIds[1])?.status).toBe('cancelled');
+      expect(afterFirst.find(t => t.taskId === convIds[2])?.status).toBe('running');
     } finally {
       await rm(tmpDir, { recursive: true, force: true });
     }
