@@ -13,6 +13,7 @@
  */
 
 import {
+  AGY_MAX_CONTEXT_WINDOW_TOKENS,
   clampThoughtLevelForChoices,
   extractSessionControlState,
   filterOrchestratorRoleModels,
@@ -628,7 +629,7 @@ export function formatCompactTokens(n: number): string {
 }
 
 /**
- * Format context window usage for the bottom `<status>` bar (e.g. `14k / 1M (1.4%)`).
+ * Format context window usage for the bottom `<status>` bar (e.g. `14k / 512k (2.7%)`).
  */
 export function formatContextUsage(usage: ContextUsageState | null): string | null {
   if (!usage || usage.size <= 0) return null;
@@ -1503,7 +1504,7 @@ export class AppStore {
 
   updateUsage(used: number, size: number, cost?: { amount: number; currency: string }): void {
     const safeUsed = Math.max(0, used);
-    const safeSize = Math.max(0, size);
+    const safeSize = Math.min(Math.max(0, size), AGY_MAX_CONTEXT_WINDOW_TOKENS);
     const percent = safeSize > 0 ? Math.min(100, (safeUsed / safeSize) * 100) : 0;
     this._usage = {
       used: safeUsed,

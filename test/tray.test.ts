@@ -12,6 +12,7 @@ import {
   buildTapeView,
   buildTraySnapshot,
   extractJobLogPath,
+  formatTrayAgentStats,
   formatTrayCaption,
   formatTrayModelLabel,
   TrayMemory,
@@ -2074,5 +2075,41 @@ describe('ComposerView working phase intent & AppController Fleet Tray integrati
       'subagent:conv-empty-2',
       'subagent:conv-empty-3',
     ]);
+  });
+
+  test('formatTrayAgentStats uses 512k window for Gemini models and preserves 200k for Claude', () => {
+    const geminiStats = formatTrayAgentStats(
+      {
+        conversationId: 'conv-gemini',
+        model: 'gemini-4-neon',
+        contextTokens: 256_000,
+        totalTokens: 256_000,
+        toolCount: 0,
+        recentTools: [],
+        spans: [],
+        isWaitingOnOwnWork: false,
+        revision: 1,
+      },
+      undefined,
+      undefined,
+    );
+    expect(geminiStats).toBe('50%');
+
+    const claudeStats = formatTrayAgentStats(
+      {
+        conversationId: 'conv-claude',
+        model: 'claude-sonnet-4-6',
+        contextTokens: 100_000,
+        totalTokens: 100_000,
+        toolCount: 0,
+        recentTools: [],
+        spans: [],
+        isWaitingOnOwnWork: false,
+        revision: 1,
+      },
+      undefined,
+      undefined,
+    );
+    expect(claudeStats).toBe('50%');
   });
 });

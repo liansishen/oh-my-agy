@@ -963,13 +963,16 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     expect(host.findWireNodes(n => n.k === 'section' && n.p?.['role'] === 'omp.compaction').length).toBeGreaterThan(0);
     expect(host.findWireNodes(n => n.k === 'row' && n.p?.['role'] === 'omp.notice.warning').length).toBeGreaterThan(0);
 
-    // Verify persistent context meter in Composer bar & title tooltip with formatted usage
+    // Verify persistent context meter in Composer bar & title tooltip with formatted usage (clamped to 512k)
     const contextMeter = host.findWireNodes(n => n.id === 'dock.composer.context' && n.k === 'meter')[0];
     expect(contextMeter?.p?.['role']).toBe('omp.composer.context');
     const contextSetOps = host.allOps.filter(
-      op => op[0] === 'set' && op[1] === 'dock.composer.context' && op[2]['title'] === '14k / 1M (1.4%)'
+      (op): op is Extract<Op, readonly ['set', ...unknown[]]> =>
+        op[0] === 'set' && op[1] === 'dock.composer.context' && op[2]['title'] === '14k / 512k (2.7%)'
     );
     expect(contextSetOps.length).toBeGreaterThan(0);
+    expect(contextSetOps[0]![2]['total']).toBe('512k');
+    expect(contextSetOps[0]![2]['label']).toBe('3%');
 
     // Verify flat omp-aligned main children (`main.t0-user`, `main.t0-assistant-*`, `main.t0-<tool>`) with NO wrapper turn-0 col
     expect(host.findWireNodes(n => n.id === 'main.turn-0').length).toBe(0);
@@ -12715,7 +12718,7 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     const tps = controller.store.getState().sessionMetrics?.currentTps ?? 0;
     expect(tps).toBeGreaterThan(50);
 
-    // 2. `/context` and `/model` display AGY_CLI_AUTO_COMPACT_OVERRIDE (800k (80%))
+    // 2. `/context` and `/model` display AGY_CLI_AUTO_COMPACT_OVERRIDE clamped to effective 512k cap (512k (100%), clamped)
     const replayCurrentWireNodes = (): Map<string, { k: string; p: Record<string, unknown> }> => {
       const nodes = new Map<string, { k: string; p: Record<string, unknown> }>();
       const addSubtree = (n: WireNode): void => {
@@ -12752,12 +12755,14 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     await controller.submitInput('/context');
     await waitFor(() => controller.store.getState().infoOverlay?.kind === 'context');
     const ctxNodes = replayCurrentWireNodes();
+    expect(ctxNodes.get('layer.info.context-body.meter')?.p['total']).toBe('512k');
+    expect(ctxNodes.get('layer.info.context-body.meter')?.p['label']).toBe('200k (39%)');
     expect(ctxNodes.get('layer.info.context-body.compaction')?.p['items']).toEqual([
       {
         k: [{ t: 'Auto-compact', s: 'muted' }],
         v: [
           {
-            t: '800k (80%) · override (AGY_CLI_AUTO_COMPACT_OVERRIDE=800K)',
+            t: '512k (100%) · override (AGY_CLI_AUTO_COMPACT_OVERRIDE=800K, clamped)',
             s: 'accent mono',
           },
         ],
@@ -12768,7 +12773,7 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     await controller.submitInput('/model');
     await waitFor(() => controller.store.getState().picker?.kind === 'model');
     const modelNodes = replayCurrentWireNodes();
-    expect(modelNodes.get('layer.modal')?.p['subtitle']).toBe('Auto-compact: 800k (80%) (override)');
+    expect(modelNodes.get('layer.modal')?.p['subtitle']).toBe('Auto-compact: 512k (100%) (override)');
     controller.store.closePicker();
 
     // 3. Switching to deleted session (-32002) cleans stale local anchor, restores previous session, and warns cleanly

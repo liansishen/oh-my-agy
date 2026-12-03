@@ -986,7 +986,22 @@ describe('TranscriptStore & AppStore', () => {
       used: 14_000,
       size: 1_000_000,
     });
-    expect(formatContextUsage(app.getState().usage)).toBe('14k / 1M (1.4%)');
+    expect(app.getState().usage?.size).toBe(512_000);
+    expect(formatContextUsage(app.getState().usage)).toBe('14k / 512k (2.7%)');
+
+    // Binary 1MiB reported size also clamps to 512k; smaller model windows stay intact; overflow percentage clamps to 100%
+    app.updateUsage(256_000, 1_048_576);
+    expect(app.getState().usage?.size).toBe(512_000);
+    expect(formatContextUsage(app.getState().usage)).toBe('256k / 512k (50%)');
+
+    app.updateUsage(50_000, 200_000);
+    expect(app.getState().usage?.size).toBe(200_000);
+    expect(formatContextUsage(app.getState().usage)).toBe('50k / 200k (25%)');
+
+    app.updateUsage(600_000, 1_000_000);
+    expect(app.getState().usage?.size).toBe(512_000);
+    expect(app.getState().usage?.percent).toBe(100);
+    expect(formatContextUsage(app.getState().usage)).toBe('600k / 512k (100%)');
 
     // Slash completion popup produces full TSP node ID `${COMPLETION_LIST_PREFIX}<key>`
     app.draft.setText('/res');
@@ -1450,7 +1465,7 @@ describe('P0/P1 commands, semantic icons, completion popup & state machine', () 
     app.draft.setText('/mode');
     expect(app.refreshCompletion().items[0]?.statusValue).toBe('Auto');
     app.draft.setText('/context');
-    expect(app.refreshCompletion().items[0]?.statusValue).toBe('25k / 1M (2.5%)');
+    expect(app.refreshCompletion().items[0]?.statusValue).toBe('25k / 512k (4.9%)');
     app.draft.setText('/settings');
     expect(app.refreshCompletion().items[0]?.statusValue).toBe('config.toml');
     app.draft.setText('/board');

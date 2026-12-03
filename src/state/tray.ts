@@ -11,7 +11,7 @@
  *   cards so Tern collapses the tray into `[✓ N]` inside `omp.hud.activity`.
  */
 
-import { splitModelThoughtSuffix } from '../acp/model';
+import { AGY_MAX_CONTEXT_WINDOW_TOKENS, splitModelThoughtSuffix } from '../acp/model';
 import type { SwarmBoardMessage, SwarmBoardSnapshot } from '../swarm/board';
 import { formatCompactCount, normalizeCommandLookupKey } from './session_metrics';
 import {
@@ -381,7 +381,7 @@ function inferKnownContextWindow(modelId: string | undefined): number | undefine
   if (!trimmed) return undefined;
   const base = splitModelThoughtSuffix(trimmed)?.baseModelId ?? trimmed;
   if (/^gemini-(?:2\.5|4|[0-9]+)|^gemini-pro/i.test(base)) {
-    return 1_000_000;
+    return AGY_MAX_CONTEXT_WINDOW_TOKENS;
   }
   if (/^claude-/i.test(base)) {
     return 200_000;
