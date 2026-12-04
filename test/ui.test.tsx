@@ -14753,4 +14753,70 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
 
     await ctxLegacy.shutdown();
   });
+
+  test('agy 1.5.23: active-session -32002 on prompt and config updates cleans stale anchor and shows recovery toast', async () => {
+    const tmp = makeTempDir();
+    const previewStore = new PreviewStore({ sessionsDir: join(tmp, 'sessions') });
+
+    const ctx = await createTestController({
+      tmp,
+      tag: 'active-32002',
+      previewStore,
+      newSessionId: 'sess-1523-active',
+      onPrompt: (_rec, msg, h) => {
+        h.replyError(msg.id, -32002, 'Session not found');
+        return true;
+      },
+      onRpc: (msg, h) => {
+        if (msg.method === 'session/set_config_option') {
+          h.replyError(msg.id, -32002, 'Session not found');
+          return true;
+        }
+      },
+    });
+    await ctx.boot();
+
+    const anchorPath = previewStore.getFilePath('sess-1523-active');
+    await waitFor(() => existsSync(anchorPath));
+
+    await ctx.controller.submitInput('/model gemini-4-carbon');
+    await waitFor(() => !existsSync(anchorPath));
+    expect(ctx.controller.store.getState().activeToast?.text).toContain(
+      'expired or not found on backend while switching model',
+    );
+    expect(ctx.controller.store.getState().activeToast?.text).toContain(
+      'Use /new or /resume to continue.',
+    );
+
+    await ctx.controller.submitInput('/thought low');
+    expect(ctx.controller.store.getState().activeToast?.text).toContain(
+      'expired or not found on backend while updating thought level',
+    );
+
+    await ctx.controller.submitInput('/mode plan');
+    expect(ctx.controller.store.getState().activeToast?.text).toContain(
+      'expired or not found on backend while switching mode',
+    );
+
+    await previewStore.save({
+      sessionId: 'sess-1523-active',
+      cwd: tmp,
+      title: 'Stale Active Anchor',
+      preview: [],
+    });
+    expect(existsSync(anchorPath)).toBe(true);
+
+    await ctx.controller.submitInput('hello after expiry');
+    await waitFor(
+      () => !ctx.controller.store.getState().isStreaming && !existsSync(anchorPath),
+    );
+    expect(ctx.controller.store.getState().activeToast?.text).toContain(
+      'expired or not found on backend while sending prompt',
+    );
+    expect(ctx.controller.store.getState().activeToast?.text).toContain(
+      'Use /new or /resume to continue.',
+    );
+
+    await ctx.shutdown();
+  });
 });

@@ -4754,14 +4754,21 @@ export class AppController {
           ) {
             return;
           }
-          const msg = err instanceof Error ? err.message : String(err);
+          const isNotFound = err instanceof AcpRpcError && err.isSessionNotFound();
+          const msg = isNotFound
+            ? this.#handleActiveSessionNotFound(sessionId, 'sending prompt')
+            : err instanceof Error
+              ? err.message
+              : String(err);
           if (this.#inFlightPrompts.size === 0) {
             this.#abortStreamingTurn('error', msg);
             this.osc.setStatusError();
           } else {
             this.#refreshTray(false);
           }
-          this.store.pushToast(`Prompt failed: ${msg}`, 'error');
+          if (!isNotFound) {
+            this.store.pushToast(`Prompt failed: ${msg}`, 'error');
+          }
           this.scheduler.renderNow();
           void this.#syncSessionMetricsFromTranscript();
           void this.#refreshGitStatus();
@@ -4930,14 +4937,21 @@ export class AppController {
           }
           return;
         }
-        const msg = err instanceof Error ? err.message : String(err);
+        const isNotFound = err instanceof AcpRpcError && err.isSessionNotFound();
+        const msg = isNotFound
+          ? this.#handleActiveSessionNotFound(sessionId, 'sending prompt')
+          : err instanceof Error
+            ? err.message
+            : String(err);
         if (this.#inFlightPrompts.size === 0) {
           this.#abortStreamingTurn('error', msg);
           this.osc.setStatusError();
         } else {
           this.#refreshTray(false);
         }
-        this.store.pushToast(`Prompt failed: ${msg}`, 'error');
+        if (!isNotFound) {
+          this.store.pushToast(`Prompt failed: ${msg}`, 'error');
+        }
         this.scheduler.renderNow();
         void this.#syncSessionMetricsFromTranscript();
         void this.#refreshGitStatus();
@@ -7302,6 +7316,13 @@ export class AppController {
     return ok;
   }
 
+  #handleActiveSessionNotFound(sessionId: string, actionLabel: string): string {
+    void this.#deleteSessionAnchor(sessionId).catch(() => {});
+    const message = `Session ${sessionId.slice(0, 8)} expired or not found on backend while ${actionLabel}. Use /new or /resume to continue.`;
+    this.store.pushToast(message, 'error');
+    return message;
+  }
+
   async #applyModelQuery(query: string, overrideThoughtLevel?: string): Promise<void> {
     const client = this.#acpClient;
     const state = this.store.getState();
@@ -7349,10 +7370,14 @@ export class AppController {
       await this.#persistSessionAnchorAndOsc();
       this.scheduler.renderNow();
     } catch (err) {
-      this.store.pushToast(
-        `Failed to switch model: ${err instanceof Error ? err.message : String(err)}`,
-        'error'
-      );
+      if (err instanceof AcpRpcError && err.isSessionNotFound()) {
+        this.#handleActiveSessionNotFound(state.sessionId, 'switching model');
+      } else {
+        this.store.pushToast(
+          `Failed to switch model: ${err instanceof Error ? err.message : String(err)}`,
+          'error'
+        );
+      }
       this.scheduler.renderNow();
     }
   }
@@ -7719,10 +7744,14 @@ export class AppController {
       this.scheduler.renderNow();
     } catch (err) {
       if (!silent) {
-        this.store.pushToast(
-          `Failed to set thought level: ${err instanceof Error ? err.message : String(err)}`,
-          'error'
-        );
+        if (err instanceof AcpRpcError && err.isSessionNotFound()) {
+          this.#handleActiveSessionNotFound(state.sessionId, 'updating thought level');
+        } else {
+          this.store.pushToast(
+            `Failed to set thought level: ${err instanceof Error ? err.message : String(err)}`,
+            'error'
+          );
+        }
         this.scheduler.renderNow();
       }
     }
@@ -7784,10 +7813,14 @@ export class AppController {
       this.scheduler.renderNow();
     } catch (err) {
       if (!silent) {
-        this.store.pushToast(
-          `Failed to switch mode: ${err instanceof Error ? err.message : String(err)}`,
-          'error'
-        );
+        if (err instanceof AcpRpcError && err.isSessionNotFound()) {
+          this.#handleActiveSessionNotFound(state.sessionId, 'switching mode');
+        } else {
+          this.store.pushToast(
+            `Failed to switch mode: ${err instanceof Error ? err.message : String(err)}`,
+            'error'
+          );
+        }
         this.scheduler.renderNow();
       }
     }

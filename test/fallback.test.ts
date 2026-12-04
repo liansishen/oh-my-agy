@@ -1260,5 +1260,84 @@ describe('runPlainRepl (--plain)', () => {
     expect(loadCalls).toEqual([{ sessionId: 'sess-src-fork' }]);
     expect(err3).toContain('--fork is not supported by agy acp; loading original session.');
   });
+
+  test('agy 1.5.23: runPlainRepl handles active-session -32002 on prompt/control updates and hides [a] always when allow_always is omitted', async () => {
+    let promptCalls = 0;
+    let permHandler: ((req: PlainPermissionRequest) => Promise<{ outcome: 'selected'; optionId: string } | { outcome: 'cancelled' }>) | undefined;
+    let permDecision: { outcome: 'selected'; optionId: string } | { outcome: 'cancelled' } | undefined;
+
+    const adapter: PlainAcpAdapter = {
+      async start() {},
+      async initialize() {
+        return { agentInfo: { name: 'Antigravity ACP Server', version: '1.5.23' }, supportsFork: true };
+      },
+      async newSession() {
+        return { sessionId: promptCalls === 0 ? 'sess-expired' : 'sess-fresh' };
+      },
+      async loadSession(id) {
+        return { sessionId: id };
+      },
+      async listSessions() {
+        return [];
+      },
+      async prompt(sid, text) {
+        promptCalls += 1;
+        if (sid === 'sess-expired') {
+          if (permHandler) {
+            permDecision = await permHandler({
+              toolCallId: 'tc-ask',
+              title: 'Run protected command',
+              options: [
+                { optionId: 'allow-1', name: 'Allow once', kind: 'allow_once' },
+                { optionId: 'deny-1', name: 'Deny', kind: 'reject_once' },
+              ],
+            });
+          }
+          throw new AcpRpcError(-32002, 'Session not found');
+        }
+        return { stopReason: `ok:${text}` };
+      },
+      async cancel() {},
+      async setConfigOption(sid) {
+        if (sid === 'sess-expired') {
+          throw new AcpRpcError(-32002, 'Session not found');
+        }
+      },
+      async closeSession() {},
+      async shutdown() {},
+      onUpdate() {},
+      onPermission(cb) {
+        permHandler = cb;
+      },
+    };
+
+    let out = '';
+    let err = '';
+    const stdin = new PassThrough();
+    stdin.write('hello\n');
+    stdin.write('y\n');
+    stdin.write('/model gemini-4-carbon\n');
+    stdin.write('/new\n');
+    stdin.write('after new\n');
+    stdin.write('/quit\n');
+    stdin.end();
+
+    const code = await runPlainRepl({
+      cli: parseCliArgs(['--plain']),
+      cwd: '/work/oma',
+      adapter,
+      stdin,
+      stdout: { write: c => { out += String(c); return true; } },
+      stderr: { write: c => { err += String(c); return true; } },
+    });
+
+    expect(code).toBe(0);
+    expect(permDecision).toEqual({ outcome: 'selected', optionId: 'allow-1' });
+    expect(out).toContain('Allow? [y] allow / [n] deny: ');
+    expect(out).not.toContain('[a] always');
+    expect(err).toContain('session "sess-expired" was not found on backend. Use /new');
+    expect(out).toContain('[new session sess-fresh]');
+    expect(promptCalls).toBe(2);
+  });
 });
 

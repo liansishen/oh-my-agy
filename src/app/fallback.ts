@@ -614,8 +614,18 @@ export async function runPlainRepl(opts: RunPlainReplOptions): Promise<number> {
     });
 
     opts.adapter.onPermission(async req => {
+      const allowOnce = req.options.find(o => o.kind === 'allow_once') ?? req.options[0];
+      const allowAlways = req.options.find(o => o.kind === 'allow_always');
+      const rejectOnce =
+        req.options.find(o => o.kind === 'reject_once') ??
+        req.options.find(o => o.kind === 'reject_always');
+
       stdout.write(`\n[permission] ${req.title ?? req.toolCallId}\n`);
-      stdout.write('Allow? [y] allow / [a] always / [n] deny: ');
+      stdout.write(
+        allowAlways
+          ? 'Allow? [y] allow / [a] always / [n] deny: '
+          : 'Allow? [y] allow / [n] deny: '
+      );
       const decision = await new Promise<string | null>(resolve => {
         pendingPermCancel = () => resolve(null);
         void readLine().then(ans => {
@@ -625,11 +635,6 @@ export async function runPlainRepl(opts: RunPlainReplOptions): Promise<number> {
       });
       if (decision === null) return { outcome: 'cancelled' };
       const key = decision.trim().toLowerCase();
-      const allowOnce = req.options.find(o => o.kind === 'allow_once') ?? req.options[0];
-      const allowAlways = req.options.find(o => o.kind === 'allow_always') ?? allowOnce;
-      const rejectOnce =
-        req.options.find(o => o.kind === 'reject_once') ??
-        req.options.find(o => o.kind === 'reject_always');
 
       if (key === 'a' && allowAlways) {
         return { outcome: 'selected', optionId: allowAlways.optionId };
@@ -851,13 +856,44 @@ export async function runPlainRepl(opts: RunPlainReplOptions): Promise<number> {
     stdout.write(`oma ${OMA_VERSION} (--plain) connected to ${agentLabel} [session ${sessionId}]\n`);
     stdout.write('Type a prompt, or /new, /help, /quit.\n');
 
+    const reportSessionNotFound = (): void => {
+      stderr.write(
+        `[oma] session "${sessionId}" was not found on backend. Use /new to start a fresh session.\n`
+      );
+    };
+
     const runTurn = async (text: string): Promise<void> => {
       inPrompt = true;
       try {
         await opts.adapter.prompt(sessionId, text);
         stdout.write('\n');
+      } catch (err) {
+        if (err instanceof AcpRpcError && err.isSessionNotFound()) {
+          reportSessionNotFound();
+          return;
+        }
+        throw err;
       } finally {
         inPrompt = false;
+      }
+    };
+
+    const applyInteractiveControl = async (
+      configId: 'model' | 'thought_level' | 'mode',
+      value: string,
+      onApplied: () => void
+    ): Promise<void> => {
+      if (!opts.adapter.setConfigOption) return;
+      try {
+        await opts.adapter.setConfigOption(sessionId, configId, value);
+        onApplied();
+        stdout.write(`[${configId} updated]\n`);
+      } catch (err) {
+        if (err instanceof AcpRpcError && err.isSessionNotFound()) {
+          reportSessionNotFound();
+          return;
+        }
+        throw err;
       }
     };
 
@@ -905,30 +941,30 @@ export async function runPlainRepl(opts: RunPlainReplOptions): Promise<number> {
       if (trimmed.startsWith('/model ') && opts.adapter.setConfigOption) {
         const value = trimmed.slice(7).trim();
         if (value) {
-          await opts.adapter.setConfigOption(sessionId, 'model', value);
-          selectedModel = value;
-          if (splitModelThoughtSuffix(value)) {
-            selectedThought = undefined;
-          }
-          stdout.write('[model updated]\n');
+          await applyInteractiveControl('model', value, () => {
+            selectedModel = value;
+            if (splitModelThoughtSuffix(value)) {
+              selectedThought = undefined;
+            }
+          });
         }
         continue;
       }
       if (trimmed.startsWith('/thought ') && opts.adapter.setConfigOption) {
         const value = trimmed.slice(9).trim();
         if (value) {
-          await opts.adapter.setConfigOption(sessionId, 'thought_level', value);
-          selectedThought = value;
-          stdout.write('[thought_level updated]\n');
+          await applyInteractiveControl('thought_level', value, () => {
+            selectedThought = value;
+          });
         }
         continue;
       }
       if (trimmed.startsWith('/mode ') && opts.adapter.setConfigOption) {
         const value = trimmed.slice(6).trim();
         if (value) {
-          await opts.adapter.setConfigOption(sessionId, 'mode', value);
-          selectedMode = value;
-          stdout.write('[mode updated]\n');
+          await applyInteractiveControl('mode', value, () => {
+            selectedMode = value;
+          });
         }
         continue;
       }
