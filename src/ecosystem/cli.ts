@@ -1354,6 +1354,103 @@ function extractFirstSummaryLine(body: string): string {
   return '';
 }
 
+interface ParsedSkillSemver {
+  readonly major: number;
+  readonly minor: number;
+  readonly patch: number;
+  readonly prerelease: readonly string[];
+}
+
+function parseSkillSemver(raw: string): ParsedSkillSemver | null {
+  const match =
+    /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(raw.trim());
+  if (!match) return null;
+  const prerelease = match[4] ? match[4].split('.').filter(Boolean) : [];
+  return {
+    major: Number.parseInt(match[1]!, 10),
+    minor: Number.parseInt(match[2]!, 10),
+    patch: Number.parseInt(match[3]!, 10),
+    prerelease,
+  };
+}
+
+function compareSkillSemver(a: ParsedSkillSemver, b: ParsedSkillSemver): number {
+  if (a.major !== b.major) return a.major - b.major;
+  if (a.minor !== b.minor) return a.minor - b.minor;
+  if (a.patch !== b.patch) return a.patch - b.patch;
+  if (a.prerelease.length === 0 && b.prerelease.length === 0) return 0;
+  if (a.prerelease.length === 0) return 1;
+  if (b.prerelease.length === 0) return -1;
+  const len = Math.min(a.prerelease.length, b.prerelease.length);
+  for (let i = 0; i < len; i++) {
+    const idA = a.prerelease[i]!;
+    const idB = b.prerelease[i]!;
+    if (idA === idB) continue;
+    const numA = /^\d+$/.test(idA);
+    const numB = /^\d+$/.test(idB);
+    if (numA && numB) return Number.parseInt(idA, 10) - Number.parseInt(idB, 10);
+    if (numA) return -1;
+    if (numB) return 1;
+    return idA < idB ? -1 : 1;
+  }
+  return a.prerelease.length - b.prerelease.length;
+}
+
+/**
+ * Resolves `SKILL.md` for either a direct skill folder (`<skill>/SKILL.md`) or a
+ * versioned skill package (`<package>/stable/SKILL.md`, or highest SemVer subfolder).
+ */
+async function resolveSkillMarkdown(
+  skillDir: string,
+): Promise<{ readonly filePath: string; readonly content: string } | null> {
+  const directFile = join(skillDir, 'SKILL.md');
+  try {
+    const content = await readFile(directFile, 'utf8');
+    return { filePath: directFile, content };
+  } catch {
+    // Fall through to versioned `<package>/<version>/SKILL.md` discovery (agy 1.5.21+)
+  }
+
+  let subEntries;
+  try {
+    subEntries = await readdir(skillDir, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+
+  const dirs = subEntries.filter((sub) => sub.isDirectory() || sub.isSymbolicLink());
+  const stableEntry = dirs.find((sub) => sub.name === 'stable');
+  if (stableEntry) {
+    const stableFile = join(skillDir, stableEntry.name, 'SKILL.md');
+    try {
+      const content = await readFile(stableFile, 'utf8');
+      return { filePath: stableFile, content };
+    } catch {
+      // Fall back to highest SemVer subfolder if `stable/SKILL.md` is missing
+    }
+  }
+
+  const versioned = dirs
+    .map((sub) => ({ entry: sub, semver: parseSkillSemver(sub.name) }))
+    .filter(
+      (item): item is { entry: (typeof dirs)[number]; semver: ParsedSkillSemver } =>
+        item.semver !== null,
+    )
+    .sort((a, b) => compareSkillSemver(b.semver, a.semver));
+
+  for (const item of versioned) {
+    const candidateFile = join(skillDir, item.entry.name, 'SKILL.md');
+    try {
+      const content = await readFile(candidateFile, 'utf8');
+      return { filePath: candidateFile, content };
+    } catch {
+      continue;
+    }
+  }
+
+  return null;
+}
+
 async function scanSkillsDirectory(
   rootDir: string,
   source: 'workspace' | 'global',
@@ -1369,14 +1466,10 @@ async function scanSkillsDirectory(
   const results: SkillItem[] = [];
   for (const entry of entries) {
     if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
-    const skillFile = join(rootDir, entry.name, 'SKILL.md');
-    let content: string;
-    try {
-      content = await readFile(skillFile, 'utf8');
-    } catch {
-      continue;
-    }
+    const resolved = await resolveSkillMarkdown(join(rootDir, entry.name));
+    if (!resolved) continue;
 
+    const { filePath: skillFile, content } = resolved;
     const parsed = parseSkillMarkdown(content);
     const name = parsed.name || entry.name;
     const description = parsed.description || extractFirstSummaryLine(parsed.body) || `${source} skill`;
