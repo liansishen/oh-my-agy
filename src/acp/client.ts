@@ -27,6 +27,7 @@ import {
   type McpServerConfig,
   type SessionCancelParams,
   type SessionCloseResult,
+  type SessionForkResult,
   type SessionListParams,
   type SessionListResult,
   type SessionLoadResult,
@@ -312,6 +313,16 @@ export class AcpClient {
   get supportsLogout(): boolean {
     const logoutCap = this.lastInitializeResult?.agentCapabilities?.auth?.logout;
     return logoutCap !== undefined && logoutCap !== false;
+  }
+
+  /** 服务端 initialize 响应中是否声明支持标准 ACP `session/fork` RPC（agy 1.5.23+） */
+  get supportsFork(): boolean {
+    const caps = this.lastInitializeResult?.agentCapabilities;
+    const sessionCaps =
+      caps?.sessionCapabilities ??
+      (caps?.["session_capabilities"] as Record<string, unknown> | undefined);
+    const forkCap = sessionCaps?.["fork"];
+    return forkCap !== undefined && forkCap !== false;
   }
 
   /** 最近一次 initialize 完整结果 */
@@ -634,6 +645,28 @@ export class AcpClient {
       this.activeTier = tier;
     }
     return { ...res, sessionId };
+  }
+
+  async forkSession(params: {
+    sessionId: string;
+    cwd: string;
+    mcpServers?: McpServerConfig[];
+    _meta?: Record<string, unknown>;
+  }): Promise<SessionForkResult> {
+    const res = await this.request<SessionForkResult>("session/fork", {
+      sessionId: params.sessionId,
+      cwd: params.cwd,
+      mcpServers: params.mcpServers ?? [],
+      ...(params._meta ? { _meta: params._meta } : {}),
+    });
+    if (res?.sessionId) {
+      this.activeSessionId = res.sessionId;
+    }
+    const tier = extractSessionTier(res?._meta);
+    if (tier) {
+      this.activeTier = tier;
+    }
+    return res;
   }
 
   async prompt(params: SessionPromptParams): Promise<SessionPromptResult> {

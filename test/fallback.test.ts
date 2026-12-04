@@ -1045,5 +1045,220 @@ describe('runPlainRepl (--plain)', () => {
     expect(errText).toContain('conversation "desktop-only-123" not found');
     expect(errText).toContain('another Antigravity app');
   });
+
+  test('agy 1.5.23: --fork uses session/fork via createAcpPlainAdapter, carries over source controls, and falls back when unsupported', async () => {
+    const tmp = makeTempDir();
+    const sessionsDir = join(tmp, 'sessions');
+    await saveSessionPreview(
+      {
+        sessionId: 'sess-src-fork',
+        cwd: 'D:/work',
+        title: 'Fork Source',
+        model: 'gemini-4-carbon',
+        thoughtLevel: 'low',
+        mode: 'plan',
+        preview: [],
+      },
+      { sessionsDir },
+    );
+
+    const encoder = new TextEncoder();
+    const decoder = new TextDecoder();
+    const buildConfigOptions = (model: string, thought: string, mode: string) => [
+      {
+        id: 'model',
+        name: 'Model',
+        category: 'model',
+        type: 'select',
+        currentValue: model,
+        options: [
+          { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+          { value: 'gemini-4-carbon', name: 'Gemini 4 Carbon' },
+        ],
+      },
+      {
+        id: 'thought_level',
+        name: 'Thought Level',
+        category: 'thought_level',
+        type: 'select',
+        currentValue: thought,
+        options: [
+          { value: 'low', name: 'Low' },
+          { value: 'medium', name: 'Medium' },
+          { value: 'high', name: 'High' },
+        ],
+      },
+      {
+        id: 'mode',
+        name: 'Mode',
+        category: 'mode',
+        type: 'select',
+        currentValue: mode,
+        options: [
+          { value: 'default', name: 'Default' },
+          { value: 'plan', name: 'Plan' },
+        ],
+      },
+    ];
+
+    // 1. Supported `session/fork`: forks without calling `session/load` and carries over source controls
+    const forkCalls: Array<{ sessionId: string }> = [];
+    const loadCalls: Array<{ sessionId: string }> = [];
+    const setConfigCalls: Array<{ sessionId: string; configId: string; value: string }> = [];
+    const makeSpawn = (supportsForkCap: boolean): AcpSpawnFn => {
+      return (): AcpChildProcess => {
+        let stdoutController: ReadableStreamDefaultController<Uint8Array> | null = null;
+        const exited = Promise.withResolvers<number>();
+        const sessionValues = new Map<string, { model: string; thought: string; mode: string }>();
+        let buf = '';
+        const send = (payload: Record<string, unknown>) => {
+          stdoutController?.enqueue(encoder.encode(`${JSON.stringify(payload)}\n`));
+        };
+        return {
+          stdout: new ReadableStream<Uint8Array>({ start(c) { stdoutController = c; } }),
+          stderr: new ReadableStream<Uint8Array>({ start() {} }),
+          exited: exited.promise,
+          pid: 4545,
+          stdin: {
+            write(chunk) {
+              buf += typeof chunk === 'string' ? chunk : decoder.decode(chunk);
+              for (;;) {
+                const nl = buf.indexOf('\n');
+                if (nl < 0) break;
+                const line = buf.slice(0, nl).trim();
+                buf = buf.slice(nl + 1);
+                if (!line) continue;
+                const msg = JSON.parse(line) as { id?: number | string; method?: string; params?: Record<string, unknown> };
+                if (msg.method === 'initialize') {
+                  send({
+                    jsonrpc: '2.0',
+                    id: msg.id,
+                    result: {
+                      protocolVersion: 1,
+                      agentInfo: { name: 'Antigravity ACP Server', version: supportsForkCap ? '1.5.23' : '1.5.20' },
+                      agentCapabilities: supportsForkCap ? { sessionCapabilities: { fork: {} } } : { sessionCapabilities: { load: {} } },
+                    },
+                  });
+                } else if (msg.method === 'session/fork') {
+                  const p = msg.params as { sessionId: string };
+                  forkCalls.push({ sessionId: p.sessionId });
+                  if (p.sessionId === 'missing-fork-src') {
+                    send({ jsonrpc: '2.0', id: msg.id, error: { code: -32002, message: 'Session not found' } });
+                    continue;
+                  }
+                  const forkedId = 'sess-forked-plain-1';
+                  const initVals = { model: 'gemini-4-neon', thought: 'high', mode: 'default' };
+                  sessionValues.set(forkedId, initVals);
+                  send({
+                    jsonrpc: '2.0',
+                    id: msg.id,
+                    result: {
+                      sessionId: forkedId,
+                      configOptions: buildConfigOptions(initVals.model, initVals.thought, initVals.mode),
+                    },
+                  });
+                } else if (msg.method === 'session/load') {
+                  const p = msg.params as { sessionId: string };
+                  loadCalls.push({ sessionId: p.sessionId });
+                  const initVals = { model: 'gemini-4-neon', thought: 'high', mode: 'default' };
+                  sessionValues.set(p.sessionId, initVals);
+                  send({
+                    jsonrpc: '2.0',
+                    id: msg.id,
+                    result: {
+                      sessionId: p.sessionId,
+                      configOptions: buildConfigOptions(initVals.model, initVals.thought, initVals.mode),
+                    },
+                  });
+                } else if (msg.method === 'session/set_config_option') {
+                  const p = msg.params as { sessionId: string; configId: string; value: string };
+                  setConfigCalls.push({ sessionId: p.sessionId, configId: p.configId, value: p.value });
+                  const cur = sessionValues.get(p.sessionId) ?? { model: 'gemini-4-neon', thought: 'high', mode: 'default' };
+                  if (p.configId === 'model') cur.model = p.value;
+                  else if (p.configId === 'thought_level') cur.thought = p.value;
+                  else if (p.configId === 'mode') cur.mode = p.value;
+                  sessionValues.set(p.sessionId, cur);
+                  send({
+                    jsonrpc: '2.0',
+                    id: msg.id,
+                    result: { configOptions: buildConfigOptions(cur.model, cur.thought, cur.mode) },
+                  });
+                } else if (msg.id !== undefined) {
+                  send({ jsonrpc: '2.0', id: msg.id, result: {} });
+                }
+              }
+            },
+            flush() {},
+            end() {
+              try { stdoutController?.close(); } catch {}
+              exited.resolve(0);
+            },
+          },
+          kill() {
+            try { stdoutController?.close(); } catch {}
+            exited.resolve(0);
+          },
+        };
+      };
+    };
+
+    let err1 = '';
+    const stdin1 = new PassThrough();
+    stdin1.write('/quit\n');
+    stdin1.end();
+    const code1 = await runPlainRepl({
+      cli: parseCliArgs(['--plain', '--fork', 'sess-src-fork']),
+      cwd: 'D:/work',
+      adapter: createAcpPlainAdapter({ spawn: makeSpawn(true), cwd: 'D:/work' }),
+      stdin: stdin1,
+      stdout: { write: () => true },
+      stderr: { write: c => { err1 += String(c); return true; } },
+      sessionsDir,
+    });
+    expect(code1).toBe(0);
+    expect(forkCalls).toEqual([{ sessionId: 'sess-src-fork' }]);
+    expect(loadCalls).toEqual([]);
+    expect(setConfigCalls).toEqual([
+      { sessionId: 'sess-forked-plain-1', configId: 'model', value: 'gemini-4-carbon' },
+      { sessionId: 'sess-forked-plain-1', configId: 'thought_level', value: 'low' },
+      { sessionId: 'sess-forked-plain-1', configId: 'mode', value: 'plan' },
+    ]);
+    expect(err1).toContain('forked from session sess-src-fork');
+
+    // 2. `--fork` with `-32002` exits with code 1 without creating a new session
+    let err2 = '';
+    const stdin2 = new PassThrough();
+    stdin2.end();
+    const code2 = await runPlainRepl({
+      cli: parseCliArgs(['--plain', '--fork', 'missing-fork-src']),
+      cwd: 'D:/work',
+      adapter: createAcpPlainAdapter({ spawn: makeSpawn(true), cwd: 'D:/work' }),
+      stdin: stdin2,
+      stdout: { write: () => true },
+      stderr: { write: c => { err2 += String(c); return true; } },
+      sessionsDir,
+    });
+    expect(code2).toBe(1);
+    expect(err2).toContain('conversation "missing-fork-src" not found');
+
+    // 3. Legacy `supportsFork: false` falls back to `loadSession` with notice
+    setConfigCalls.length = 0;
+    let err3 = '';
+    const stdin3 = new PassThrough();
+    stdin3.write('/quit\n');
+    stdin3.end();
+    const code3 = await runPlainRepl({
+      cli: parseCliArgs(['--plain', '--fork', 'sess-src-fork']),
+      cwd: 'D:/work',
+      adapter: createAcpPlainAdapter({ spawn: makeSpawn(false), cwd: 'D:/work' }),
+      stdin: stdin3,
+      stdout: { write: () => true },
+      stderr: { write: c => { err3 += String(c); return true; } },
+      sessionsDir,
+    });
+    expect(code3).toBe(0);
+    expect(loadCalls).toEqual([{ sessionId: 'sess-src-fork' }]);
+    expect(err3).toContain('--fork is not supported by agy acp; loading original session.');
+  });
 });
 

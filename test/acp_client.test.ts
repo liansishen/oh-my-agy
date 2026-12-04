@@ -1695,4 +1695,90 @@ describe("src/acp/client.ts Mock ACP 端到端协议测试", () => {
     expect(exits[0]!.expected).toBe(true);
     expect(exits[0]!.code).toBe(0);
   });
+
+  test("agy 1.5.23: AcpClient 检测 sessionCapabilities.fork 并通过 session/fork 更新活跃会话与 -32002 错误识别", async () => {
+    const harness = createMockAcpHarness();
+    let forkEnabled = true;
+
+    harness.onClientMessage((msg) => {
+      if (!("id" in msg) || !("method" in msg)) return;
+      if (msg.method === "initialize") {
+        harness.sendFromServer({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            protocolVersion: 1,
+            agentInfo: { name: "Antigravity ACP Server", version: "1.5.23" },
+            agentCapabilities: forkEnabled
+              ? { loadSession: true, sessionCapabilities: { fork: {} } }
+              : { loadSession: true, sessionCapabilities: { load: {} } },
+          },
+        });
+      } else if (msg.method === "session/fork") {
+        const params = msg.params as { sessionId?: string };
+        if (params.sessionId === "missing-session") {
+          harness.sendFromServer({
+            jsonrpc: "2.0",
+            id: msg.id,
+            error: { code: JSON_RPC_ERROR.RESOURCE_NOT_FOUND, message: "Session not found" },
+          });
+          return;
+        }
+        harness.sendFromServer({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            sessionId: "sess-forked-1523",
+            _meta: {
+              antigravity: {
+                tier: { name: "Google AI Ultra", id: "ultra" },
+              },
+            },
+          },
+        });
+      }
+    });
+
+    const client = new AcpClient({ spawn: harness.spawn });
+    client.start();
+    expect(client.supportsFork).toBe(false);
+
+    await client.initialize();
+    expect(client.supportsFork).toBe(true);
+
+    const forked = await client.forkSession({
+      sessionId: "sess-orig",
+      cwd: "/work/repo",
+      mcpServers: [{ name: "oma_todo", type: "http", url: "http://127.0.0.1:9999/mcp" }],
+    });
+    expect(forked.sessionId).toBe("sess-forked-1523");
+    expect(client.currentSessionId).toBe("sess-forked-1523");
+    expect(client.currentTier).toEqual({ name: "Google AI Ultra", id: "ultra" });
+
+    const forkReq = harness.sentToServer.find(
+      (m): m is Extract<JsonRpcMessage, { method: string }> =>
+        "method" in m && m.method === "session/fork",
+    );
+    expect(forkReq?.params).toEqual({
+      sessionId: "sess-orig",
+      cwd: "/work/repo",
+      mcpServers: [{ name: "oma_todo", type: "http", url: "http://127.0.0.1:9999/mcp" }],
+    });
+
+    let caughtErr: unknown;
+    try {
+      await client.forkSession({ sessionId: "missing-session", cwd: "/work/repo" });
+    } catch (err) {
+      caughtErr = err;
+    }
+    expect(caughtErr).toBeInstanceOf(AcpRpcError);
+    expect((caughtErr as AcpRpcError).code).toBe(JSON_RPC_ERROR.RESOURCE_NOT_FOUND);
+    expect((caughtErr as AcpRpcError).isSessionNotFound()).toBe(true);
+
+    forkEnabled = false;
+    await client.initialize();
+    expect(client.supportsFork).toBe(false);
+
+    await client.close({ timeoutMs: 50 });
+  });
 });

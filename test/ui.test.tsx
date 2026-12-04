@@ -1,5 +1,10 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { callTodoMcp, createTestController, replayWire } from './helpers/controller_harness';
+import {
+  callTodoMcp,
+  createTestController,
+  DEFAULT_TEST_CONFIG_OPTIONS,
+  replayWire,
+} from './helpers/controller_harness';
 import {
   appendFileSync,
   existsSync,
@@ -14069,6 +14074,7 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     const ctx = await createTestController({
       tmp,
       previewStore,
+      agentVersion: '1.5.20',
       newSessionId: 'sess-fresh-1520',
       cliArgs: ['--resume', 'sess-desktop-startup'],
       sessions: [
@@ -14661,5 +14667,90 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     await waitFor(() => !ctx.controller.store.getState().isStreaming);
 
     await ctx.shutdown();
+  });
+
+  test('agy 1.5.23: --fork uses session/fork when supported, carries over anchor controls, and keeps legacy fallback when unsupported', async () => {
+    const tmp = makeTempDir();
+    const previewStore = new PreviewStore({ sessionsDir: join(tmp, 'sessions') });
+    await previewStore.save({
+      sessionId: 'sess-fork-source',
+      cwd: tmp,
+      title: 'Fork Anchor Title',
+      titleSource: 'user',
+      model: 'gemini-4-carbon',
+      thoughtLevel: 'low',
+      mode: 'plan',
+      preview: [],
+    });
+    const anchorPath = previewStore.getFilePath('sess-fork-source');
+
+    let forkConfigOptions = DEFAULT_TEST_CONFIG_OPTIONS.map(o => ({ ...o }));
+    const setConfigCalls: Array<{ sessionId: string; configId: string; value: string }> = [];
+
+    const ctxFork = await createTestController({
+      tmp,
+      tag: 'fork-supported',
+      previewStore,
+      cliArgs: ['--fork', anchorPath],
+      forkSessionId: 'sess-forked-1523',
+      onRpc: (msg, h) => {
+        if (msg.method === 'session/set_config_option') {
+          const p = (msg.params ?? {}) as {
+            sessionId?: string;
+            configId?: string;
+            value?: string;
+          };
+          setConfigCalls.push({
+            sessionId: String(p.sessionId ?? ''),
+            configId: String(p.configId ?? ''),
+            value: String(p.value ?? ''),
+          });
+          forkConfigOptions = forkConfigOptions.map(o =>
+            o.id === p.configId ? { ...o, currentValue: p.value ?? o.currentValue } : o,
+          );
+          h.reply(msg.id, { configOptions: forkConfigOptions });
+          return true;
+        }
+      },
+    });
+    await ctxFork.boot();
+
+    expect(ctxFork.controller.store.getState().agentInfo?.version).toBe('1.5.23');
+    expect(ctxFork.acp.forkCount).toBe(1);
+    expect(ctxFork.acp.loadCount).toBe(0);
+    expect(ctxFork.acp.newCount).toBe(0);
+    expect(ctxFork.acp.forkParams[0]?.['sessionId']).toBe('sess-fork-source');
+    expect(setConfigCalls).toEqual([
+      { sessionId: 'sess-forked-1523', configId: 'model', value: 'gemini-4-carbon' },
+      { sessionId: 'sess-forked-1523', configId: 'thought_level', value: 'low' },
+      { sessionId: 'sess-forked-1523', configId: 'mode', value: 'plan' },
+    ]);
+    expect(ctxFork.controller.store.getState().sessionId).toBe('sess-forked-1523');
+    expect(ctxFork.controller.store.getState().sessionTitle).toBe('Fork Anchor Title');
+    expect(ctxFork.controller.store.getState().controls.currentModelId).toBe('gemini-4-carbon');
+    expect(ctxFork.controller.store.getState().controls.currentThoughtLevel).toBe('low');
+    expect(ctxFork.controller.store.getState().controls.currentModeId).toBe('plan');
+    expect(ctxFork.controller.store.getState().activeToast?.text).toContain('Forked session');
+
+    await ctxFork.shutdown();
+
+    const ctxLegacy = await createTestController({
+      tmp,
+      tag: 'fork-legacy',
+      previewStore,
+      agentVersion: '1.5.20',
+      supportsFork: false,
+      cliArgs: ['--fork', 'sess-fork-source'],
+    });
+    await ctxLegacy.boot();
+
+    expect(ctxLegacy.acp.forkCount).toBe(0);
+    expect(ctxLegacy.acp.loadCount).toBe(1);
+    expect(ctxLegacy.controller.store.getState().sessionId).toBe('sess-fork-source');
+    expect(ctxLegacy.controller.store.getState().activeToast?.text).toContain(
+      'agy acp does not support independent fork; safely loading original session.',
+    );
+
+    await ctxLegacy.shutdown();
   });
 });

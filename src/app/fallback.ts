@@ -15,6 +15,7 @@ import {
 import { normalizeDisplayPath, sameDir } from '../acp/path';
 import {
   AcpRpcError,
+  JSON_RPC_ERROR,
   extractContentText,
   extractNoticeText,
   isRequestPermissionRequest,
@@ -393,7 +394,7 @@ export function formatHelpText(): string {
     '  -c, --continue              Continue the most recent session in current directory',
     '  -r, --resume <id|file>      Resume a session by ID or oma anchor JSON file (alias: --conversation)',
     '      --restore <id|file>     Alias for --resume (Tern reopen plugin compatibility)',
-    '      --fork <id|file>        Tern pane fork compatibility (loads original session safely)',
+    '      --fork <id|file>        Fork a session via ACP session/fork (falls back to loading original on older agy)',
     '      --sessions              Open /resume session picker immediately on startup',
     '      --model <model>         Initial model (base name or full ID with thought suffix)',
     '      --thought <level>       Initial thought level (low|medium|high|xhigh|max; alias: --effort)',
@@ -475,9 +476,10 @@ export interface PlainSessionControlState {
 
 export interface PlainAcpAdapter {
   start(): Promise<void>;
-  initialize(): Promise<{ agentInfo?: { name?: string; version?: string } }>;
+  initialize(): Promise<{ agentInfo?: { name?: string; version?: string }; supportsFork?: boolean }>;
   newSession(cwd: string): Promise<{ sessionId: string }>;
   loadSession(sessionId: string, cwd: string): Promise<{ sessionId: string }>;
+  forkSession?(sessionId: string, cwd: string): Promise<{ sessionId: string }>;
   listSessions(): Promise<Array<{ sessionId: string; cwd?: string; title?: string; updatedAt?: string }>>;
   prompt(sessionId: string, text: string): Promise<{ stopReason?: string }>;
   cancel(sessionId: string): Promise<void>;
@@ -642,31 +644,62 @@ export async function runPlainRepl(opts: RunPlainReplOptions): Promise<number> {
     });
 
     let resumedFromSession = false;
+    let controlLookupSessionId = '';
     let resumeAnchorHint: { model?: string; thoughtLevel?: string; mode?: string } | undefined;
 
     if (opts.cli.resume) {
       const target = resolveResumeTarget(opts.cli.resume);
-      if (opts.cli.resumeKind === 'fork') {
-        stderr.write('[oma] notice: --fork is not supported by agy acp; loading original session.\n');
-      }
       if (target.sessionId) {
-        replayMuted = true;
-        let loaded: { sessionId: string };
-        try {
-          loaded = await opts.adapter.loadSession(target.sessionId, target.cwd ?? opts.cwd);
-        } catch (err) {
-          if (err instanceof AcpRpcError && err.isSessionNotFound()) {
-            stderr.write(
-              `[oma] conversation "${target.sessionId}" not found (deleted or belongs to another Antigravity app).\n`
-            );
-            return 1;
+        let shouldLoadOriginal = opts.cli.resumeKind !== 'fork';
+        if (opts.cli.resumeKind === 'fork') {
+          if (init.supportsFork && opts.adapter.forkSession) {
+            try {
+              const forked = await opts.adapter.forkSession(target.sessionId, target.cwd ?? opts.cwd);
+              sessionId = forked.sessionId;
+              controlLookupSessionId = target.sessionId;
+              resumedFromSession = true;
+              stderr.write(`[oma] forked from session ${target.sessionId}\n`);
+            } catch (err) {
+              if (err instanceof AcpRpcError && err.isSessionNotFound()) {
+                stderr.write(
+                  `[oma] conversation "${target.sessionId}" not found (deleted or belongs to another Antigravity app).\n`
+                );
+                return 1;
+              }
+              if (err instanceof AcpRpcError && err.code === JSON_RPC_ERROR.METHOD_NOT_FOUND) {
+                shouldLoadOriginal = true;
+              } else {
+                throw err;
+              }
+            }
+          } else {
+            shouldLoadOriginal = true;
           }
-          throw err;
-        } finally {
-          replayMuted = false;
+          if (shouldLoadOriginal) {
+            stderr.write('[oma] notice: --fork is not supported by agy acp; loading original session.\n');
+          }
         }
-        sessionId = loaded.sessionId;
-        resumedFromSession = true;
+
+        if (shouldLoadOriginal) {
+          replayMuted = true;
+          let loaded: { sessionId: string };
+          try {
+            loaded = await opts.adapter.loadSession(target.sessionId, target.cwd ?? opts.cwd);
+          } catch (err) {
+            if (err instanceof AcpRpcError && err.isSessionNotFound()) {
+              stderr.write(
+                `[oma] conversation "${target.sessionId}" not found (deleted or belongs to another Antigravity app).\n`
+              );
+              return 1;
+            }
+            throw err;
+          } finally {
+            replayMuted = false;
+          }
+          sessionId = loaded.sessionId;
+          controlLookupSessionId = sessionId;
+          resumedFromSession = true;
+        }
         resumeAnchorHint = {
           ...(target.model ? { model: target.model } : {}),
           ...(target.thoughtLevel ? { thoughtLevel: target.thoughtLevel } : {}),
@@ -688,6 +721,7 @@ export async function runPlainRepl(opts: RunPlainReplOptions): Promise<number> {
         const loaded = await opts.adapter.loadSession(latest.sessionId, opts.cwd);
         replayMuted = false;
         sessionId = loaded.sessionId;
+        controlLookupSessionId = sessionId;
         resumedFromSession = true;
       } else {
         const created = await opts.adapter.newSession(opts.cwd);
@@ -770,8 +804,9 @@ export async function runPlainRepl(opts: RunPlainReplOptions): Promise<number> {
       let initialMode = opts.cli.mode?.trim() || undefined;
 
       if (resumedFromSession) {
+        const lookupSessionId = controlLookupSessionId || sessionId;
         const stored = await loadSessionPreview(
-          sessionId,
+          lookupSessionId,
           opts.sessionsDir ? { sessionsDir: opts.sessionsDir } : {}
         ).catch(() => null);
         let savedModel = resumeAnchorHint?.model?.trim() || stored?.model?.trim() || undefined;
@@ -782,7 +817,7 @@ export async function runPlainRepl(opts: RunPlainReplOptions): Promise<number> {
 
         if (!savedModel) {
           const candidates = await readTranscriptModelCandidates(
-            sessionId,
+            lookupSessionId,
             opts.baseBrainDir ? { baseBrainDir: opts.baseBrainDir } : {}
           );
           if (opts.adapter.resolveSelectableModel) {
@@ -1010,7 +1045,7 @@ export function createAcpPlainAdapter(options: {
         clientInfo: { name: 'oma', version: OMA_VERSION },
         clientCapabilities: {},
       });
-      return { agentInfo: res.agentInfo };
+      return { agentInfo: res.agentInfo, supportsFork: client.supportsFork };
     },
     async newSession(cwd) {
       const res = await client.newSession({ cwd, mcpServers: [] });
@@ -1023,6 +1058,15 @@ export function createAcpPlainAdapter(options: {
     },
     async loadSession(sessionId, cwd) {
       const res = await client.loadSession({ sessionId, cwd, mcpServers: [] });
+      controlContext = {
+        configOptions: res.configOptions,
+        models: res.models,
+        modes: res.modes,
+      };
+      return { sessionId: res.sessionId };
+    },
+    async forkSession(sessionId, cwd) {
+      const res = await client.forkSession({ sessionId, cwd, mcpServers: [] });
       controlContext = {
         configOptions: res.configOptions,
         models: res.models,

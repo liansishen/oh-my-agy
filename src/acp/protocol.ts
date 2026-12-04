@@ -251,7 +251,7 @@ export interface SessionMeta {
   [key: string]: unknown;
 }
 
-/** 从 `session/new` / `session/load` / `session/resume` 响应的 `_meta` 中安全提取订阅层级信息 */
+/** 从 `session/new` / `session/load` / `session/resume` / `session/fork` 响应的 `_meta` 中安全提取订阅层级信息 */
 export function extractSessionTier(
   meta?: SessionMeta | Record<string, unknown> | null,
 ): AntigravityTierInfo | null {
@@ -474,6 +474,15 @@ export interface SessionResumeParams {
 }
 
 export type SessionResumeResult = SessionLoadResult;
+
+export interface SessionForkParams {
+  sessionId: string;
+  cwd: string;
+  mcpServers?: McpServerConfig[];
+  _meta?: Record<string, unknown>;
+}
+
+export type SessionForkResult = SessionStateResult;
 
 export type StopReason =
   | "end_turn"
