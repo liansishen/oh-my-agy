@@ -1297,7 +1297,7 @@ describe('Usage quota parsing & fetching (agy -p /usage)', () => {
     expect(formatQuotaPercent(1.5)).toBe('100.00%');
   });
 
-  test('fetchUsageQuota invokes --output-format json, falls back when flag unsupported, and reports errors', async () => {
+  test('agy 1.5.22: fetchUsageQuota invokes agy usage --json, falls back when unsupported, and reports errors', async () => {
     const calls: string[][] = [];
     const okRes = await fetchUsageQuota('/custom/agy', {
       execCommand: async (cmd, opts) => {
@@ -1326,12 +1326,15 @@ describe('Usage quota parsing & fetching (agy -p /usage)', () => {
     });
     expect(okRes.ok).toBe(true);
     expect(okRes.quota?.groups[0]?.buckets[0]?.remainingPercent).toBe(75);
-    expect(calls[0]).toEqual(['/custom/agy', '-p', '/usage', '--output-format', 'json']);
+    expect(calls[0]).toEqual(['/custom/agy', 'usage', '--json']);
 
     const fallbackCalls: string[][] = [];
     const fallbackRes = await fetchUsageQuota('agy', {
       execCommand: async (cmd) => {
         fallbackCalls.push([...cmd]);
+        if (cmd[1] === 'usage') {
+          return { exitCode: 2, stdout: '', stderr: 'unknown flag: --json' };
+        }
         if (cmd.includes('--output-format')) {
           return { exitCode: 2, stdout: '', stderr: 'flag provided but not defined: -output-format' };
         }
@@ -1345,15 +1348,21 @@ describe('Usage quota parsing & fetching (agy -p /usage)', () => {
     expect(fallbackRes.ok).toBe(true);
     expect(fallbackRes.quota?.groups[0]?.buckets[0]?.remainingPercent).toBe(52);
     expect(fallbackCalls).toEqual([
+      ['agy', 'usage', '--json'],
       ['agy', '-p', '/usage', '--output-format', 'json'],
       ['agy', '-p', '/usage'],
     ]);
 
+    const errCalls: string[][] = [];
     const errRes = await fetchUsageQuota('agy', {
-      execCommand: async () => ({ exitCode: 1, stdout: '', stderr: 'Not signed in' }),
+      execCommand: async (cmd) => {
+        errCalls.push([...cmd]);
+        return { exitCode: 1, stdout: '', stderr: 'Not signed in' };
+      },
     });
     expect(errRes.ok).toBe(false);
     expect(errRes.error).toContain('Not signed in');
+    expect(errCalls).toEqual([['agy', 'usage', '--json']]);
   });
 
   test('parseAgyVersionOutput and probeAgyVersion extract version quickly with safe error handling', async () => {

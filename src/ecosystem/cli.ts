@@ -1222,9 +1222,14 @@ export function formatQuotaResetDisplay(
   return { kind: 'unknown', text: '—' };
 }
 
+const UNSUPPORTED_USAGE_SUBCMD_RE =
+  /unknown command|unknown flag|flag provided but not defined|unrecognized|not a valid/i;
+const UNSUPPORTED_OUTPUT_FORMAT_RE =
+  /output-format|unknown flag|flag provided but not defined/i;
+
 /**
- * Fetches model quota windows by invoking `agy -p /usage --output-format json`
- * (falling back to plain `agy -p /usage` on older builds without `--output-format`).
+ * Fetches model quota windows by invoking `agy usage --json` (agy 1.5.22+)
+ * with automatic fallback to `agy -p /usage --output-format json` and plain `agy -p /usage`.
  */
 export async function fetchUsageQuota(
   agyBin?: string,
@@ -1239,12 +1244,18 @@ export async function fetchUsageQuota(
     timeoutMs,
   };
 
-  let res = await exec([bin, '-p', '/usage', '--output-format', 'json'], execOpts);
+  let res = await exec([bin, 'usage', '--json'], execOpts);
   if (
     res.exitCode !== 0 &&
-    /output-format|unknown flag|flag provided but not defined/i.test(`${res.stderr}\n${res.stdout}`)
+    UNSUPPORTED_USAGE_SUBCMD_RE.test(`${res.stderr}\n${res.stdout}`)
   ) {
-    res = await exec([bin, '-p', '/usage'], execOpts);
+    res = await exec([bin, '-p', '/usage', '--output-format', 'json'], execOpts);
+    if (
+      res.exitCode !== 0 &&
+      UNSUPPORTED_OUTPUT_FORMAT_RE.test(`${res.stderr}\n${res.stdout}`)
+    ) {
+      res = await exec([bin, '-p', '/usage'], execOpts);
+    }
   }
 
   if (res.exitCode !== 0) {
@@ -1255,7 +1266,7 @@ export async function fetchUsageQuota(
       error:
         res.stderr.trim() ||
         res.stdout.trim() ||
-        `agy -p /usage exited with code ${res.exitCode}`,
+        `agy usage exited with code ${res.exitCode}`,
     };
   }
 
@@ -1265,7 +1276,7 @@ export async function fetchUsageQuota(
       ok: false,
       quota: null,
       rawOutput: res.stdout,
-      error: 'No quota data returned by agy -p /usage',
+      error: 'No quota data returned by agy usage',
     };
   }
 

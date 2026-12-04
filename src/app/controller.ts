@@ -8374,7 +8374,7 @@ export class AppController {
       } else {
         this.store.setUsageQuota(
           null,
-          res.error ?? 'Failed to fetch quota via agy -p /usage'
+          res.error ?? 'Failed to fetch quota via agy usage'
         );
       }
     } catch (err) {

@@ -1104,7 +1104,7 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
                     <spinner key="sp" tone="accent" />
                     <text
                       key="lbl"
-                      spans={[{ t: 'Refreshing quota via agy -p /usage…', s: 'muted' }]}
+                      spans={[{ t: 'Refreshing quota via agy usage…', s: 'muted' }]}
                     />
                   </row>
                 ) : info.quotaError ? (
@@ -1121,7 +1121,7 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
                   <spinner key="sp" tone="accent" />
                   <text
                     key="lbl"
-                    spans={[{ t: 'Fetching live model quota via agy -p /usage…', s: 'muted' }]}
+                    spans={[{ t: 'Fetching live model quota via agy usage…', s: 'muted' }]}
                   />
                 </row>
               </card>
@@ -1135,7 +1135,7 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
                     spans={[
                       {
                         t: info.quotaError
-                          ? `Unable to fetch quota via agy -p /usage: ${info.quotaError}`
+                          ? `Unable to fetch quota via agy usage: ${info.quotaError}`
                           : 'Quota unavailable. Press Ctrl+R to retry.',
                         s: 'warning',
                       },

@@ -13575,7 +13575,7 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     await ctx.shutdown();
   });
 
-  test('/usage overlay fetches and renders quota via agy -p /usage, supports Ctrl+R refresh, and handles fetch errors', async () => {
+  test('/usage overlay fetches and renders quota via agy usage, supports Ctrl+R refresh, and handles fetch errors', async () => {
     const tmp = makeTempDir();
     let callCount = 0;
     let failNext = false;
@@ -13586,7 +13586,10 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
       tmp,
       controllerOptions: {
         ecosystemRunner: async (cmd) => {
-          if (cmd[1] === '-p' && cmd[2] === '/usage') {
+          if (
+            (cmd[1] === 'usage' && cmd.includes('--json')) ||
+            (cmd[1] === '-p' && cmd[2] === '/usage')
+          ) {
             callCount += 1;
             if (failNext) {
               return { exitCode: 1, stdout: '', stderr: 'OAuth token expired' };
