@@ -94,16 +94,33 @@ export interface SubagentActivityWatcherOptions {
   readonly intervalMs?: number;
   readonly now?: () => number;
   readonly onChange: () => void;
+  /** Maximum trailing byte window scanned per poll (protects multi-GB subagent transcripts). */
+  readonly maxSyncBytes?: number;
+  /** Batch buffer size per read iteration when streaming appended transcript bytes. */
+  readonly readBatchBytes?: number;
+  /** Maximum single JSONL line length in bytes before skipping cleanly. */
+  readonly maxLineBytes?: number;
 }
 
 const DEFAULT_POLL_INTERVAL_MS = 800;
 const MIN_POLL_INTERVAL_MS = 20;
+const READ_CHUNK_BYTES = 256 * 1024;
+const DEFAULT_MAX_SYNC_BYTES = 8 * 1024 * 1024;
+const DEFAULT_READ_BATCH_BYTES = 1 * 1024 * 1024;
+const DEFAULT_MAX_LINE_BYTES = 4 * 1024 * 1024;
 const MAX_SPANS_PER_CONVERSATION = 400;
 const MAX_RECENT_TOOLS = 10;
 const MAX_JOB_LOG_TAIL_BYTES = 8 * 1024;
 const MAX_JOB_LOG_LINES = 4;
 const MAX_SUBJECT_LEN = 72;
 const MAX_ASSISTANT_LINE_LEN = 160;
+
+function normalizePositiveIntOption(value: number | undefined, fallback: number): number {
+  if (typeof value === 'number' && Number.isFinite(value) && value >= 1) {
+    return Math.trunc(value);
+  }
+  return fallback;
+}
 
 const FENCE_LINE_RE = /^\s{0,3}(`{3,}|~{3,})/;
 const RULE_LINE_RE = /^\s{0,3}([-*_])(\s*\1){2,}\s*$/;
@@ -479,6 +496,9 @@ interface MutableConversationState {
   byteOffset: number;
   lastMtimeMs: number | null;
   pendingBytes: Buffer;
+  skippingOversizedLine: boolean;
+  discardPartialFirstLine: boolean;
+  atStartOfFile: boolean;
   firstTimestampMs?: number;
   lastActivityMs?: number;
   model?: string;
@@ -506,6 +526,9 @@ export class SubagentActivityWatcher {
   private readonly _intervalMs: number;
   private readonly _now: () => number;
   private readonly _onChange: () => void;
+  private readonly _maxSyncBytes: number;
+  private readonly _readBatchBytes: number;
+  private readonly _maxLineBytes: number;
 
   private readonly _conversations = new Map<string, MutableConversationState>();
   private readonly _jobLogs = new Map<string, MutableJobLogState>();
@@ -523,6 +546,9 @@ export class SubagentActivityWatcher {
     );
     this._now = options.now ?? (() => Date.now());
     this._onChange = options.onChange;
+    this._maxSyncBytes = normalizePositiveIntOption(options.maxSyncBytes, DEFAULT_MAX_SYNC_BYTES);
+    this._readBatchBytes = normalizePositiveIntOption(options.readBatchBytes, DEFAULT_READ_BATCH_BYTES);
+    this._maxLineBytes = normalizePositiveIntOption(options.maxLineBytes, DEFAULT_MAX_LINE_BYTES);
   }
 
   getSnapshot(conversationId: string): SubagentTranscriptSnapshot | undefined {
@@ -566,6 +592,9 @@ export class SubagentActivityWatcher {
           byteOffset: 0,
           lastMtimeMs: null,
           pendingBytes: Buffer.alloc(0),
+          skippingOversizedLine: false,
+          discardPartialFirstLine: false,
+          atStartOfFile: true,
           totalTokens: 0,
           toolCount: 0,
           spans: [],
@@ -731,6 +760,9 @@ export class SubagentActivityWatcher {
       state.byteOffset = 0;
       state.lastMtimeMs = null;
       state.pendingBytes = Buffer.alloc(0);
+      state.skippingOversizedLine = false;
+      state.discardPartialFirstLine = false;
+      state.atStartOfFile = true;
       state.firstTimestampMs = undefined;
       state.lastActivityMs = undefined;
       state.model = undefined;
@@ -743,9 +775,9 @@ export class SubagentActivityWatcher {
       truncated = true;
     }
 
-    const readFrom = state.byteOffset;
-    const bytesToRead = size - readFrom;
-    if (bytesToRead <= 0) {
+    let readFrom = state.byteOffset;
+    let remaining = size - readFrom;
+    if (remaining <= 0) {
       state.lastMtimeMs = mtimeMs;
       if (truncated) {
         state.revision += 1;
@@ -755,19 +787,64 @@ export class SubagentActivityWatcher {
       return false;
     }
 
-    let chunk: Buffer;
+    if (remaining > this._maxSyncBytes) {
+      readFrom = size - this._maxSyncBytes;
+      remaining = size - readFrom;
+      state.byteOffset = readFrom;
+      state.pendingBytes = Buffer.alloc(0);
+      state.skippingOversizedLine = false;
+      state.discardPartialFirstLine = readFrom > 0;
+      state.atStartOfFile = readFrom === 0;
+    }
+
+    let changed = false;
+    let fh: Awaited<ReturnType<typeof fs.open>> | null = null;
     try {
-      chunk = await readFileSlice(state.filePath, readFrom, bytesToRead);
+      fh = await fs.open(state.filePath, 'r');
+      if (this._disposed || this._conversations.get(state.conversationId) !== state) {
+        return false;
+      }
+      const batchBuf = Buffer.allocUnsafe(Math.min(remaining, this._readBatchBytes));
+      let cursor = readFrom;
+      while (remaining > 0) {
+        if (this._disposed || this._conversations.get(state.conversationId) !== state) {
+          return false;
+        }
+        const batchTarget = Math.min(remaining, batchBuf.length);
+        let filled = 0;
+        while (filled < batchTarget) {
+          const toRead = Math.min(READ_CHUNK_BYTES, batchTarget - filled);
+          const res = await fh.read(batchBuf, filled, toRead, cursor + filled);
+          if (res.bytesRead <= 0) break;
+          filled += res.bytesRead;
+        }
+        if (this._disposed || this._conversations.get(state.conversationId) !== state) {
+          return false;
+        }
+        if (filled <= 0) break;
+
+        const batchView = filled === batchBuf.length ? batchBuf : batchBuf.subarray(0, filled);
+        if (this.consumeTranscriptChunk(state, batchView)) {
+          changed = true;
+        }
+        cursor += filled;
+        remaining -= filled;
+        state.byteOffset = cursor;
+      }
     } catch {
+      if (changed || truncated) {
+        state.revision += 1;
+        state.cachedSnapshot = undefined;
+        return true;
+      }
       return false;
+    } finally {
+      await fh?.close().catch(() => {});
     }
 
     if (this._disposed || this._conversations.get(state.conversationId) !== state) {
       return false;
     }
-
-    const changed = this.consumeTranscriptChunk(state, chunk, readFrom === 0);
-    state.byteOffset = readFrom + chunk.length;
     state.lastMtimeMs = mtimeMs;
 
     if (changed || truncated) {
@@ -780,38 +857,28 @@ export class SubagentActivityWatcher {
   private consumeTranscriptChunk(
     state: MutableConversationState,
     chunk: Buffer,
-    isStartOfFile: boolean,
   ): boolean {
     if (chunk.length === 0) return false;
 
-    const combined =
-      state.pendingBytes.length > 0 ? Buffer.concat([state.pendingBytes, chunk]) : chunk;
-    const lastNl = combined.lastIndexOf(0x0a);
-    if (lastNl === -1) {
-      state.pendingBytes = Buffer.from(combined);
-      return false;
-    }
-
-    const complete = combined.subarray(0, lastNl + 1);
-    const tail = combined.subarray(lastNl + 1);
-    state.pendingBytes = tail.length > 0 ? Buffer.from(tail) : Buffer.alloc(0);
-
-    let text = complete.toString('utf8');
-    if (isStartOfFile && text.charCodeAt(0) === 0xfeff) {
-      text = text.slice(1);
-    }
-
     let changed = false;
-    for (const rawLine of text.split(/\r?\n/)) {
-      const trimmed = rawLine.trim();
-      if (!trimmed) continue;
+    const processLineBytes = (buf: Buffer, start: number, end: number): void => {
+      const wasStart = state.atStartOfFile;
+      state.atStartOfFile = false;
+      if (end <= start) return;
+
+      let line = buf.toString('utf8', start, end);
+      if (wasStart && line.charCodeAt(0) === 0xfeff) {
+        line = line.slice(1);
+      }
+      const trimmed = line.trim();
+      if (!trimmed) return;
       let raw: unknown;
       try {
         raw = JSON.parse(trimmed);
       } catch {
-        continue;
+        return;
       }
-      if (!isPlainObject(raw)) continue;
+      if (!isPlainObject(raw)) return;
 
       const ts = parseTranscriptTimestampMs(raw);
       if (ts !== undefined) {
@@ -886,6 +953,70 @@ export class SubagentActivityWatcher {
           changed = true;
         }
       }
+    };
+
+    let view = chunk;
+    if (state.discardPartialFirstLine || state.skippingOversizedLine) {
+      const firstNl = view.indexOf(0x0a);
+      state.atStartOfFile = false;
+      if (firstNl === -1) {
+        return false;
+      }
+      state.discardPartialFirstLine = false;
+      state.skippingOversizedLine = false;
+      view = view.subarray(firstNl + 1);
+      if (view.length === 0) {
+        return false;
+      }
+    }
+
+    let pos = 0;
+    if (state.pendingBytes.length > 0) {
+      const nl = view.indexOf(0x0a);
+      if (nl === -1) {
+        if (state.pendingBytes.length + view.length > this._maxLineBytes) {
+          state.pendingBytes = Buffer.alloc(0);
+          state.skippingOversizedLine = true;
+          state.atStartOfFile = false;
+        } else {
+          state.pendingBytes = Buffer.concat([state.pendingBytes, view]);
+        }
+        return false;
+      }
+      if (state.pendingBytes.length + nl <= this._maxLineBytes) {
+        const combined = Buffer.concat([state.pendingBytes, view.subarray(0, nl)]);
+        const end =
+          combined.length > 0 && combined[combined.length - 1] === 0x0d
+            ? combined.length - 1
+            : combined.length;
+        processLineBytes(combined, 0, end);
+      } else {
+        state.atStartOfFile = false;
+      }
+      state.pendingBytes = Buffer.alloc(0);
+      pos = nl + 1;
+    }
+
+    while (pos < view.length) {
+      const nl = view.indexOf(0x0a, pos);
+      if (nl === -1) {
+        if (view.length - pos > this._maxLineBytes) {
+          state.pendingBytes = Buffer.alloc(0);
+          state.skippingOversizedLine = true;
+          state.atStartOfFile = false;
+        } else {
+          // Copy tail bytes out of the reusable batch buffer before returning
+          state.pendingBytes = Buffer.from(view.subarray(pos));
+        }
+        break;
+      }
+      if (nl - pos <= this._maxLineBytes) {
+        const end = nl > pos && view[nl - 1] === 0x0d ? nl - 1 : nl;
+        processLineBytes(view, pos, end);
+      } else {
+        state.atStartOfFile = false;
+      }
+      pos = nl + 1;
     }
 
     return changed;

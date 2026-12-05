@@ -53,6 +53,12 @@ export interface SessionMetricsTrackerOptions extends TranscriptPathOptions {
   readonly now?: () => number;
   /** Optional initial session ID to bind on construction. */
   readonly sessionId?: string | null;
+  /** Maximum trailing byte window scanned per sync (protects multi-GB transcripts). */
+  readonly maxSyncBytes?: number;
+  /** Batch buffer size per read iteration when streaming appended transcript bytes. */
+  readonly readBatchBytes?: number;
+  /** Maximum single JSONL line length in bytes before skipping cleanly. */
+  readonly maxLineBytes?: number;
 }
 
 export interface TranscriptCompactionCheckpoint {
@@ -117,8 +123,18 @@ const BURST_GUARD_MAX_TPS = 400;
 const MAX_REASONABLE_TPS = 1_000;
 const CALIBRATION_EXPIRY_MS = 15_000;
 const READ_CHUNK_BYTES = 256 * 1024;
+const DEFAULT_MAX_SYNC_BYTES = 16 * 1024 * 1024;
+const DEFAULT_READ_BATCH_BYTES = 2 * 1024 * 1024;
+const DEFAULT_MAX_LINE_BYTES = 8 * 1024 * 1024;
 const ASCII_CHARS_PER_TOKEN = 4;
 const NON_ASCII_CHARS_PER_TOKEN = 1.5;
+
+function normalizePositiveIntOption(value: number | undefined, fallback: number): number {
+  if (typeof value === 'number' && Number.isFinite(value) && value >= 1) {
+    return Math.trunc(value);
+  }
+  return fallback;
+}
 
 export interface EndStreamTurnOptions {
   /** Authoritative single-turn output tokens reported by ACP `session/prompt` result. */
@@ -1036,14 +1052,21 @@ interface PendingTpsCalibration {
 export class SessionMetricsTracker {
   private readonly _now: () => number;
   private readonly _pathOpts: TranscriptPathOptions;
+  private readonly _maxSyncBytes: number;
+  private readonly _readBatchBytes: number;
+  private readonly _maxLineBytes: number;
 
   private _sessionId: string | null = null;
   private _transcriptPath: string | null = null;
 
   // Incremental file tail state
+  private _sessionSeq = 0;
   private _byteOffset = 0;
   private _lastMtimeMs: number | null = null;
   private _pendingBytes: Buffer = Buffer.alloc(0);
+  private _skippingOversizedLine = false;
+  private _discardPartialFirstLine = false;
+  private _atStartOfFile = true;
   private _syncChain: Promise<SessionMetricsSnapshot> = Promise.resolve(this.createEmptySnapshot());
 
   // Cumulative transcript stats
@@ -1097,6 +1120,9 @@ export class SessionMetricsTracker {
 
   constructor(options: SessionMetricsTrackerOptions = {}) {
     this._now = options.now ?? (() => Date.now());
+    this._maxSyncBytes = normalizePositiveIntOption(options.maxSyncBytes, DEFAULT_MAX_SYNC_BYTES);
+    this._readBatchBytes = normalizePositiveIntOption(options.readBatchBytes, DEFAULT_READ_BATCH_BYTES);
+    this._maxLineBytes = normalizePositiveIntOption(options.maxLineBytes, DEFAULT_MAX_LINE_BYTES);
     this._pathOpts = {
       ...(options.transcriptPath !== undefined ? { transcriptPath: options.transcriptPath } : {}),
       ...(options.baseBrainDir !== undefined ? { baseBrainDir: options.baseBrainDir } : {}),
@@ -1157,9 +1183,13 @@ export class SessionMetricsTracker {
   }
 
   private resetCountersAndWindow(): void {
+    this._sessionSeq += 1;
     this._byteOffset = 0;
     this._lastMtimeMs = null;
     this._pendingBytes = Buffer.alloc(0);
+    this._skippingOversizedLine = false;
+    this._discardPartialFirstLine = false;
+    this._atStartOfFile = true;
 
     this._totalUncachedInputTokens = 0;
     this._totalCacheReadTokens = 0;
@@ -1453,13 +1483,14 @@ export class SessionMetricsTracker {
   /**
    * Incrementally read newly appended bytes from the bound `transcript.jsonl`
    * using byte offsets and `stat(size, mtimeMs)`. Serialized internally to prevent
-   * concurrent reads from double-counting bytes.
+   * concurrent reads from double-counting bytes and guaranteed never to reject.
    */
   syncFromTranscript(): Promise<SessionMetricsSnapshot> {
-    const next = this._syncChain.then(() => this.syncFromTranscriptInternal());
-    // Keep chain healthy even if a caller inspects an error (internal never throws)
-    this._syncChain = next.catch(() => this.getSnapshot());
-    return next;
+    const safe = this._syncChain
+      .then(() => this.syncFromTranscriptInternal())
+      .catch(() => this.getSnapshot());
+    this._syncChain = safe;
+    return safe;
   }
 
   private async syncFromTranscriptInternal(): Promise<SessionMetricsSnapshot> {
@@ -1467,6 +1498,8 @@ export class SessionMetricsTracker {
     if (!filePath) {
       return this.getSnapshot();
     }
+    const boundSeq = this._sessionSeq;
+    const boundPath = this._transcriptPath;
 
     // Expire stale post-turn calibration window before reading
     if (
@@ -1485,6 +1518,10 @@ export class SessionMetricsTracker {
       return this.getSnapshot();
     }
 
+    if (this._sessionSeq !== boundSeq || this._transcriptPath !== boundPath) {
+      return this.getSnapshot();
+    }
+
     // Fast path: unchanged size and mtime
     if (st.size === this._byteOffset && this._lastMtimeMs === st.mtimeMs) {
       return this.getSnapshot();
@@ -1495,6 +1532,9 @@ export class SessionMetricsTracker {
       this._byteOffset = 0;
       this._lastMtimeMs = null;
       this._pendingBytes = Buffer.alloc(0);
+      this._skippingOversizedLine = false;
+      this._discardPartialFirstLine = false;
+      this._atStartOfFile = true;
       this._totalUncachedInputTokens = 0;
       this._totalCacheReadTokens = 0;
       this._totalOutputTokens = 0;
@@ -1516,34 +1556,72 @@ export class SessionMetricsTracker {
       this._pendingCalibration = null;
     }
 
-    // Capture path & session identity in case `setSession` / `reset` is invoked while awaiting I/O
-    const boundPath = this._transcriptPath;
-    const readFromOffset = this._byteOffset;
-    const bytesToRead = st.size - readFromOffset;
+    let readFromOffset = this._byteOffset;
+    const initialOffset = readFromOffset;
+    let remaining = st.size - readFromOffset;
 
-    if (bytesToRead <= 0) {
+    if (remaining <= 0) {
       this._lastMtimeMs = st.mtimeMs;
       return this.getSnapshot();
     }
 
-    let newBytes: Buffer;
+    // Jump to the trailing sync window when opening or lagging behind a multi-GB transcript
+    if (remaining > this._maxSyncBytes) {
+      readFromOffset = st.size - this._maxSyncBytes;
+      remaining = st.size - readFromOffset;
+      this._byteOffset = readFromOffset;
+      this._pendingBytes = Buffer.alloc(0);
+      this._skippingOversizedLine = false;
+      this._discardPartialFirstLine = readFromOffset > 0;
+      this._atStartOfFile = readFromOffset === 0;
+    }
+
+    let hadNonCheckpointOutputDelta = false;
+    let addedResponses = 0;
+    let fh: Awaited<ReturnType<typeof fs.open>> | null = null;
     try {
-      newBytes = await readFileSlice(filePath, readFromOffset, bytesToRead);
+      fh = await fs.open(filePath, 'r');
+      if (this._sessionSeq !== boundSeq || this._transcriptPath !== boundPath) {
+        return this.getSnapshot();
+      }
+      const batchBuf = Buffer.allocUnsafe(Math.min(remaining, this._readBatchBytes));
+      let cursor = readFromOffset;
+      while (remaining > 0) {
+        if (this._sessionSeq !== boundSeq || this._transcriptPath !== boundPath) {
+          return this.getSnapshot();
+        }
+        const batchTarget = Math.min(remaining, batchBuf.length);
+        let filled = 0;
+        while (filled < batchTarget) {
+          const toRead = Math.min(READ_CHUNK_BYTES, batchTarget - filled);
+          const res = await fh.read(batchBuf, filled, toRead, cursor + filled);
+          if (res.bytesRead <= 0) break;
+          filled += res.bytesRead;
+        }
+        if (this._sessionSeq !== boundSeq || this._transcriptPath !== boundPath) {
+          return this.getSnapshot();
+        }
+        if (filled <= 0) break;
+
+        const batchView = filled === batchBuf.length ? batchBuf : batchBuf.subarray(0, filled);
+        const batchStats = this.consumeAppendedBytes(batchView);
+        if (batchStats.hadNonCheckpointOutputDelta) {
+          hadNonCheckpointOutputDelta = true;
+        }
+        addedResponses += batchStats.addedResponses;
+        cursor += filled;
+        remaining -= filled;
+        this._byteOffset = cursor;
+      }
     } catch {
       return this.getSnapshot();
+    } finally {
+      await fh?.close().catch(() => {});
     }
 
-    // Abort applying results if session switched/reset during async I/O
-    if (this._transcriptPath !== boundPath || this._byteOffset !== readFromOffset) {
+    if (this._sessionSeq !== boundSeq || this._transcriptPath !== boundPath) {
       return this.getSnapshot();
     }
-
-    const { hadNonCheckpointOutputDelta, addedResponses } = this.consumeAppendedBytes(
-      newBytes,
-      readFromOffset === 0,
-    );
-
-    this._byteOffset = readFromOffset + newBytes.length;
     this._lastMtimeMs = st.mtimeMs;
 
     // One-shot post-turn TPS calibration using authoritative output_tokens delta.
@@ -1555,7 +1633,7 @@ export class SessionMetricsTracker {
       const cal = this._pendingCalibration;
       if (this._now() - cal.endedAt > CALIBRATION_EXPIRY_MS) {
         this._pendingCalibration = null;
-      } else if (readFromOffset === 0 && cal.baselineOutputTokens === 0 && addedResponses > 1) {
+      } else if (initialOffset === 0 && cal.baselineOutputTokens === 0 && addedResponses > 1) {
         this._pendingCalibration = null;
       } else if (hadNonCheckpointOutputDelta) {
         const deltaOutput = this._totalOutputTokens - cal.baselineOutputTokens;
@@ -1579,37 +1657,26 @@ export class SessionMetricsTracker {
 
   private consumeAppendedBytes(
     chunk: Buffer,
-    isStartOfFile: boolean,
   ): { readonly hadNonCheckpointOutputDelta: boolean; readonly addedResponses: number } {
     if (chunk.length === 0) {
       return { hadNonCheckpointOutputDelta: false, addedResponses: 0 };
     }
 
-    const combined =
-      this._pendingBytes.length > 0 ? Buffer.concat([this._pendingBytes, chunk]) : chunk;
-
-    const lastNewlineIdx = combined.lastIndexOf(0x0a);
-    if (lastNewlineIdx === -1) {
-      // Incomplete line without newline yet; retain raw bytes to avoid splitting UTF-8 sequences
-      this._pendingBytes = Buffer.from(combined);
-      return { hadNonCheckpointOutputDelta: false, addedResponses: 0 };
-    }
-
-    const completeSlice = combined.subarray(0, lastNewlineIdx + 1);
-    const tailSlice = combined.subarray(lastNewlineIdx + 1);
-    this._pendingBytes = tailSlice.length > 0 ? Buffer.from(tailSlice) : Buffer.alloc(0);
-
-    let text = completeSlice.toString('utf8');
-    if (isStartOfFile && text.charCodeAt(0) === 0xfeff) {
-      text = text.slice(1);
-    }
-
     let sawNonCheckpointOutputDelta = false;
     let addedResponses = 0;
-    const lines = text.split(/\r?\n/);
-    for (const line of lines) {
+
+    const processLineBytes = (buf: Buffer, start: number, end: number): void => {
+      const wasStart = this._atStartOfFile;
+      this._atStartOfFile = false;
+      if (end <= start) return;
+
+      let line = buf.toString('utf8', start, end);
+      if (wasStart && line.charCodeAt(0) === 0xfeff) {
+        line = line.slice(1);
+      }
+
       const parsed = parseTranscriptLine(line);
-      if (!parsed) continue;
+      if (!parsed) return;
       this._hasTranscriptData = true;
       if (parsed.tokens) {
         this._totalUncachedInputTokens += parsed.tokens.uncachedInputTokens;
@@ -1913,6 +1980,70 @@ export class SessionMetricsTracker {
           ...(parsed.backgroundTasksResetAll ? { resetAll: true } : {}),
         };
       }
+    };
+
+    let view = chunk;
+    if (this._discardPartialFirstLine || this._skippingOversizedLine) {
+      const firstNl = view.indexOf(0x0a);
+      this._atStartOfFile = false;
+      if (firstNl === -1) {
+        return { hadNonCheckpointOutputDelta: false, addedResponses: 0 };
+      }
+      this._discardPartialFirstLine = false;
+      this._skippingOversizedLine = false;
+      view = view.subarray(firstNl + 1);
+      if (view.length === 0) {
+        return { hadNonCheckpointOutputDelta: false, addedResponses: 0 };
+      }
+    }
+
+    let pos = 0;
+    if (this._pendingBytes.length > 0) {
+      const nl = view.indexOf(0x0a);
+      if (nl === -1) {
+        if (this._pendingBytes.length + view.length > this._maxLineBytes) {
+          this._pendingBytes = Buffer.alloc(0);
+          this._skippingOversizedLine = true;
+          this._atStartOfFile = false;
+        } else {
+          this._pendingBytes = Buffer.concat([this._pendingBytes, view]);
+        }
+        return { hadNonCheckpointOutputDelta: false, addedResponses: 0 };
+      }
+      if (this._pendingBytes.length + nl <= this._maxLineBytes) {
+        const combined = Buffer.concat([this._pendingBytes, view.subarray(0, nl)]);
+        const end =
+          combined.length > 0 && combined[combined.length - 1] === 0x0d
+            ? combined.length - 1
+            : combined.length;
+        processLineBytes(combined, 0, end);
+      } else {
+        this._atStartOfFile = false;
+      }
+      this._pendingBytes = Buffer.alloc(0);
+      pos = nl + 1;
+    }
+
+    while (pos < view.length) {
+      const nl = view.indexOf(0x0a, pos);
+      if (nl === -1) {
+        if (view.length - pos > this._maxLineBytes) {
+          this._pendingBytes = Buffer.alloc(0);
+          this._skippingOversizedLine = true;
+          this._atStartOfFile = false;
+        } else {
+          // Copy tail bytes out of the reusable batch buffer before returning
+          this._pendingBytes = Buffer.from(view.subarray(pos));
+        }
+        break;
+      }
+      if (nl - pos <= this._maxLineBytes) {
+        const end = nl > pos && view[nl - 1] === 0x0d ? nl - 1 : nl;
+        processLineBytes(view, pos, end);
+      } else {
+        this._atStartOfFile = false;
+      }
+      pos = nl + 1;
     }
 
     return { hadNonCheckpointOutputDelta: sawNonCheckpointOutputDelta, addedResponses };
