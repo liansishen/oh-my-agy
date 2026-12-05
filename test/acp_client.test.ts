@@ -39,11 +39,16 @@ import {
 import {
   AcpRpcError,
   JSON_RPC_ERROR,
+  extractAutoReviewMetadata,
   extractContentText,
   extractNoticeText,
   extractToolExitCode,
   extractToolOutputText,
   flattenConfigOptionChoices,
+  formatAutoReviewBadgeText,
+  formatAutoReviewPromptDetail,
+  isAutoReviewApproved,
+  isAutoReviewEscalated,
   isElicitationCreateRequest,
   isKnownSessionUpdate,
   isRequestPermissionRequest,
@@ -1780,5 +1785,122 @@ describe("src/acp/client.ts Mock ACP 端到端协议测试", () => {
     expect(client.supportsFork).toBe(false);
 
     await client.close({ timeoutMs: 50 });
+  });
+
+  test("agy 1.5.25: initialize agentCapabilities._meta.antigravity.autoReview 与 autoReview 元数据解析格式化", async () => {
+    let autoReviewEnabled = true;
+    const harness = createMockAcpHarness();
+    harness.onClientMessage((msg) => {
+      if (!("id" in msg) || !("method" in msg)) return;
+      if (msg.method === "initialize") {
+        harness.sendFromServer({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            protocolVersion: 1,
+            agentInfo: { name: "Antigravity ACP Server", version: "1.5.25" },
+            agentCapabilities: {
+              loadSession: true,
+              _meta: {
+                antigravity: {
+                  tier: true,
+                  systemPrompt: { append: true },
+                  autoReview: autoReviewEnabled,
+                },
+              },
+            },
+          },
+        });
+      }
+    });
+
+    const client = new AcpClient({ spawn: harness.spawn });
+    client.start();
+    expect(client.supportsAutoReview).toBe(false);
+
+    await client.initialize();
+    expect(client.supportsAutoReview).toBe(true);
+
+    autoReviewEnabled = false;
+    await client.initialize();
+    expect(client.supportsAutoReview).toBe(false);
+    await client.close({ timeoutMs: 50 });
+
+    // Real agy 1.5.25 escalated without trigger (e.g. .env sensitive path in accept-edits)
+    const escNoTrigger = extractAutoReviewMetadata({
+      antigravity: {
+        autoReview: {
+          decision: "escalated",
+          mode: "accept-edits",
+        },
+      },
+    });
+    expect(escNoTrigger).toEqual({
+      decision: "escalated",
+      mode: "accept-edits",
+    });
+    expect(isAutoReviewEscalated(escNoTrigger)).toBe(true);
+    expect(isAutoReviewApproved(escNoTrigger)).toBe(false);
+    expect(formatAutoReviewBadgeText(escNoTrigger!)).toBe("escalated (accept-edits)");
+    expect(formatAutoReviewPromptDetail(escNoTrigger!)).toBe("escalated from accept-edits");
+
+    // Real agy 1.5.25 escalated with object trigger { type: "default_fallback" }
+    const escDefaultFallback = extractAutoReviewMetadata({
+      antigravity: {
+        autoReview: {
+          decision: "escalated",
+          mode: "accept-edits",
+          trigger: { type: "default_fallback" },
+        },
+      },
+    });
+    expect(escDefaultFallback?.trigger).toEqual({ type: "default_fallback" });
+    expect(formatAutoReviewBadgeText(escDefaultFallback!)).toBe(
+      "escalated · default fallback",
+    );
+    expect(formatAutoReviewPromptDetail(escDefaultFallback!)).toBe(
+      "escalated from accept-edits: default fallback",
+    );
+
+    // Escalated with detailed rule trigger
+    const escRule = extractAutoReviewMetadata({
+      antigravity: {
+        autoReview: {
+          decision: "escalated",
+          mode: "auto",
+          trigger: { type: "ask_rule", rule: "command(git push)" },
+        },
+      },
+    });
+    expect(formatAutoReviewBadgeText(escRule!)).toBe(
+      "escalated · ask rule: command(git push)",
+    );
+    expect(formatAutoReviewPromptDetail(escRule!)).toBe(
+      "escalated from auto: ask rule: command(git push)",
+    );
+
+    // Auto-approved variants
+    const approved = extractAutoReviewMetadata({
+      antigravity: {
+        autoReview: { decision: "approved", mode: "auto" },
+      },
+    });
+    expect(isAutoReviewApproved(approved)).toBe(true);
+    expect(isAutoReviewEscalated(approved)).toBe(false);
+    expect(formatAutoReviewBadgeText(approved!)).toBe("auto-approved (auto)");
+    expect(formatAutoReviewPromptDetail(approved!)).toBeNull();
+
+    const autoApproved = extractAutoReviewMetadata({
+      antigravity: {
+        autoReview: { decision: "auto_approved" },
+      },
+    });
+    expect(isAutoReviewApproved(autoApproved)).toBe(true);
+    expect(formatAutoReviewBadgeText(autoApproved!)).toBe("auto-approved");
+
+    // Missing or malformed metadata safely returns null
+    expect(extractAutoReviewMetadata(null)).toBeNull();
+    expect(extractAutoReviewMetadata({})).toBeNull();
+    expect(extractAutoReviewMetadata({ antigravity: { autoReview: { mode: "auto" } } })).toBeNull();
   });
 });

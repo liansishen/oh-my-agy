@@ -14819,4 +14819,120 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
 
     await ctx.shutdown();
   });
+
+  test('agy 1.5.25: autoReview renders escalated trigger ask text & warning badge and preserves auto-approved meta badge', async () => {
+    const tmp = makeTempDir();
+    const host = new FakeTernHost();
+    const previewStore = new PreviewStore({ sessionsDir: join(tmp, 'sessions') });
+    let pendingPromptId: string | number | undefined;
+
+    const ctx = await createTestController({
+      tmp,
+      tag: 'autoreview-ui',
+      host,
+      previewStore,
+      newSessionId: 'sess-1525-ar',
+      onPrompt: (_rec, msg, h) => {
+        pendingPromptId = msg.id;
+        // 1. Auto-approved tool_call carrying _meta.antigravity.autoReview
+        h.sendUpdate('sess-1525-ar', {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'tc-auto-ui',
+          name: 'write_file',
+          kind: 'edit',
+          title: 'File note.txt',
+          status: 'in_progress',
+          _meta: {
+            antigravity: {
+              autoReview: {
+                decision: 'approved',
+                mode: 'accept-edits',
+              },
+            },
+          },
+        });
+        h.sendUpdate('sess-1525-ar', {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'tc-auto-ui',
+          status: 'completed',
+        });
+
+        // 2. Escalated tool call followed by session/request_permission carrying _meta.antigravity.autoReview
+        h.sendUpdate('sess-1525-ar', {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'tc-esc-ui',
+          name: 'run_command',
+          kind: 'execute',
+          title: 'echo probe',
+          status: 'in_progress',
+        });
+        h.send({
+          jsonrpc: '2.0',
+          id: 'perm-ar-ui',
+          method: 'session/request_permission',
+          params: {
+            sessionId: 'sess-1525-ar',
+            toolCall: {
+              toolCallId: 'tc-esc-ui',
+              name: 'run_command',
+              kind: 'execute',
+              title: 'echo probe',
+              status: 'pending',
+            },
+            options: [
+              { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+              { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+            ],
+            _meta: {
+              antigravity: {
+                autoReview: {
+                  decision: 'escalated',
+                  mode: 'accept-edits',
+                  trigger: { type: 'default_fallback' },
+                },
+              },
+            },
+          },
+        });
+        return true;
+      },
+      onRpc: (msg, h) => {
+        if (msg.id === 'perm-ar-ui' && msg.result) {
+          h.sendUpdate('sess-1525-ar', {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'tc-esc-ui',
+            status: 'completed',
+          });
+          h.reply(pendingPromptId, { stopReason: 'end_turn' });
+          return true;
+        }
+      },
+    });
+    await ctx.boot();
+
+    void ctx.controller.submitInput('trigger autoReview tools');
+    await waitFor(() => ctx.controller.store.approvals.hasPending());
+    await waitFor(() => host.findWireNodes(n => n.k === 'tool' && n.p?.['status'] === 'ask').length === 1);
+
+    const askTools = host.findWireNodes(n => n.k === 'tool' && n.p?.['status'] === 'ask');
+    expect(askTools.length).toBe(1);
+    const askNode = askTools[0]!;
+    expect((askNode.p?.['ask'] as { text?: string } | undefined)?.text).toBe(
+      'Allow echo probe? (escalated from accept-edits: default fallback)',
+    );
+    const askMeta = askNode.p?.['meta'] as Array<Array<{ t?: string; s?: string }>> | undefined;
+    expect(askMeta?.some(spans => spans.some(sp => sp.t === 'escalated · default fallback' && sp.s === 'warning mono'))).toBe(true);
+
+    const autoToolNode = host.findWireNodes(
+      n => n.k === 'tool' && n.p?.['title'] === 'File note.txt',
+    )[0];
+    expect(autoToolNode).toBeDefined();
+    const autoMeta = autoToolNode?.p?.['meta'] as Array<Array<{ t?: string; s?: string }>> | undefined;
+    expect(autoMeta?.some(spans => spans.some(sp => sp.t === 'auto-approved (accept-edits)' && sp.s === 'muted mono'))).toBe(true);
+
+    host.input.emit('y');
+    await waitFor(() => !ctx.controller.store.approvals.hasPending());
+    await waitFor(() => !ctx.controller.store.getState().isStreaming);
+    await ctx.shutdown();
+  });
 });

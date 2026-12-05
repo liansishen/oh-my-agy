@@ -1,5 +1,6 @@
 import { node, type EditEvent, type JSX, type SpanData } from '@stencil-hq/tern';
 import { toFileUri } from '../acp/path';
+import { formatAutoReviewBadgeText, isAutoReviewEscalated } from '../acp/protocol';
 import type { ToolDisplayMode } from '../config/config';
 import type { ApprovalAction } from '../state/approval';
 import type { AppState } from '../state/store';
@@ -171,7 +172,7 @@ function computeCompletedTurnMemoKey(
       diffSig += `,${d.path}:${hashTextFingerprint(d.patchText ?? '')}:${hashTextFingerprint(d.oldText ?? '')}:${hashTextFingerprint(d.newText ?? '')}`;
     }
     parts.push(
-      `tc:${tc.toolCallId}:${tc.displayName}:${tc.kind ?? ''}:${tc.targetKind}:${tc.status}:${tc.collapsed ? 1 : 0}:${tc.cancelled ? 1 : 0}:${tc.exitCode ?? ''}:${tc.tookMs ?? ''}:${tc.endedAt ?? ''}:${tc.backgroundRunning ? 1 : 0}:${tc.backgroundTaskId ?? ''}:${tc.locations.length}:${hashTextFingerprint(tc.outputText)}:${diffSig}:${tc.awaitingPermission ? 1 : 0}:${tc.approved ?? ''}:${hashTextFingerprint(tc.title)}:${hashTextFingerprint(tc.target ?? '')}:${hashTextFingerprint(tc.intent ?? '')}`,
+      `tc:${tc.toolCallId}:${tc.displayName}:${tc.kind ?? ''}:${tc.targetKind}:${tc.status}:${tc.collapsed ? 1 : 0}:${tc.cancelled ? 1 : 0}:${tc.exitCode ?? ''}:${tc.tookMs ?? ''}:${tc.endedAt ?? ''}:${tc.backgroundRunning ? 1 : 0}:${tc.backgroundTaskId ?? ''}:${tc.locations.length}:${hashTextFingerprint(tc.outputText)}:${diffSig}:${tc.awaitingPermission ? 1 : 0}:${tc.approved ?? ''}:${hashTextFingerprint(tc.title)}:${hashTextFingerprint(tc.target ?? '')}:${hashTextFingerprint(tc.intent ?? '')}:${tc.autoReview?.decision ?? ''}:${tc.autoReview?.mode ?? ''}:${tc.autoReview?.trigger?.type ?? ''}:${hashTextFingerprint(tc.ask?.text ?? '')}`,
     );
   }
   for (const n of turn.notices) {
@@ -488,6 +489,17 @@ function computeToolMeta(tool: ToolCallItem): readonly (readonly SpanData[])[] |
         s: 'warning mono',
       },
     ]);
+  }
+  if (tool.autoReview) {
+    const reviewLabel = formatAutoReviewBadgeText(tool.autoReview);
+    if (reviewLabel) {
+      meta.push([
+        {
+          t: reviewLabel,
+          s: isAutoReviewEscalated(tool.autoReview) ? 'warning mono' : 'muted mono',
+        },
+      ]);
+    }
   }
   return meta.length > 0 ? meta : undefined;
 }

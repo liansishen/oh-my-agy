@@ -2657,6 +2657,7 @@ export class AppController {
           req.id,
           req.params.toolCall,
           {
+            ...(result.autoReview ? { autoReview: result.autoReview } : {}),
             ask: { text: '', allow: 'Allow', deny: 'Deny', always: false },
           },
           thoughtOpts

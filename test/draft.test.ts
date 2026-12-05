@@ -3742,4 +3742,226 @@ describe('QueuedMessages & Transcript steer primitives', () => {
     });
     expect(turn0.toolCalls[0]?.status).toBe('done');
   });
+
+  test('settles agy 1.5.23 schedule tool_call_update(completed) without output cleanly and detects timestamp-prefixed or DurationSeconds handoffs', () => {
+    let clock = 500_000;
+    const app = new AppStore({ now: () => (clock += 50) });
+    const { transcript } = app;
+
+    // 1. Real agy 1.5.23 wire pattern (direct blocking schedule waiting until trigger):
+    // `tool_call(in_progress)` -> `tool_call_update(completed)` with NO content/rawOutput
+    transcript.beginUserTurn('Wait 5 seconds');
+    app.setStreaming(true);
+    transcript.applySessionUpdate({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'tc-sched-direct',
+      name: 'schedule',
+      title: 'Run schedule',
+      kind: 'other',
+      status: 'in_progress',
+      rawInput: { DurationSeconds: 5, Prompt: 'TIMER_FIRED_OK' },
+    });
+    expect(transcript.hasActiveBackgroundTasks()).toBe(true);
+    expect(transcript.getBackgroundJobsSnapshot().runningJobCount).toBe(1);
+
+    // Also simulate transcript.jsonl RUNNING sync having attached a taskId while tool was running
+    transcript.syncTranscriptBackgroundTasks([
+      {
+        taskId: 'sess-live/task-2',
+        stepIndex: 2,
+        description: 'Timer: 5s, Prompt: TIMER_FIRED_OK',
+        scheduleKind: 'timer',
+        status: 'running',
+      },
+    ]);
+    expect(transcript.getBackgroundJobsSnapshot().runningJobCount).toBe(1);
+
+    // Timer fires -> agy acp emits empty-output `tool_call_update(status: "completed")`
+    transcript.applySessionUpdate({
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'tc-sched-direct',
+      name: 'schedule',
+      title: 'Run schedule',
+      kind: 'other',
+      status: 'completed',
+      rawInput: { DurationSeconds: 5, Prompt: 'TIMER_FIRED_OK' },
+    });
+    expect(transcript.getToolById('tc-sched-direct')?.status).toBe('done');
+    expect(transcript.hasActiveBackgroundTasks()).toBe(false);
+    expect(transcript.getBackgroundJobsSnapshot().runningJobCount).toBe(0);
+    expect(transcript.getBackgroundJobsSnapshot().recent.find(j => j.id === 'tc-sched-direct')?.status).toBe('completed');
+
+    // 2. Empty-output completion WITHOUT transcript sync and AFTER end_turn deferment also settles cleanly
+    transcript.applySessionUpdate({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'tc-sched-deferred',
+      title: 'Run schedule',
+      kind: 'other',
+      status: 'in_progress',
+      rawInput: { DurationSeconds: 10, Prompt: 'ORCH_TIMER' },
+    });
+    transcript.finishActiveTurn('end_turn', undefined, undefined, { preserveInFlightBackgroundTools: true });
+    expect(transcript.hasActiveBackgroundTasks()).toBe(true);
+
+    transcript.applySessionUpdate({
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'tc-sched-deferred',
+      status: 'completed',
+    });
+    expect(transcript.getToolById('tc-sched-deferred')?.status).toBe('done');
+    expect(transcript.hasActiveBackgroundTasks()).toBe(false);
+    expect(transcript.getBackgroundJobsSnapshot().runningJobCount).toBe(0);
+    transcript.finalizeBackgroundTurn();
+    app.setStreaming(false);
+
+    // 3. Timestamp-prefixed immediate handoff AND title-only (`Run schedule` / descriptive title with DurationSeconds) stay tracked
+    transcript.beginUserTurn('Immediate handoff with timestamps');
+    transcript.applySessionUpdate({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'tc-sched-ts-handoff',
+      title: 'Wait 30s for health check',
+      kind: 'other',
+      status: 'completed',
+      rawInput: { DurationSeconds: 30, Prompt: 'Check health' },
+      content: [
+        {
+          type: 'content',
+          content: {
+            type: 'text',
+            text: [
+              'Created At: 2026-12-04T10:52:48+08:00',
+              'Completed At: 2026-12-04T10:52:48+08:00',
+              'Tool is running as a background task with task id: sess-ts/task-9',
+              'Task Description: Timer: 30s, Prompt: Check health',
+            ].join('\n'),
+          },
+        },
+      ],
+    });
+    transcript.finishActiveTurn('end_turn');
+    expect(transcript.hasActiveBackgroundTasks()).toBe(true);
+    const snap = transcript.getBackgroundJobsSnapshot();
+    expect(snap.runningJobCount).toBe(1);
+    expect(snap.running.find(j => j.id === 'tc-sched-ts-handoff')).toMatchObject({
+      type: 'schedule',
+      taskId: 'sess-ts/task-9',
+      status: 'running',
+    });
+  });
+
+  test('agy 1.5.25: ApprovalQueue & TranscriptStore parse and preserve _meta.antigravity.autoReview across updates', () => {
+    const queue = new ApprovalQueue();
+    const res1 = queue.enqueue(
+      'req-esc-1',
+      {
+        sessionId: 'sess-ar',
+        toolCall: {
+          toolCallId: 'tc-cmd-1',
+          name: 'run_command',
+          kind: 'execute',
+          title: 'echo probe',
+        },
+        options: [
+          { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+          { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+        ],
+        _meta: {
+          antigravity: {
+            autoReview: {
+              decision: 'escalated',
+              mode: 'accept-edits',
+              trigger: { type: 'default_fallback' },
+            },
+          },
+        },
+      },
+      () => {},
+    );
+    expect(res1.autoAllowed).toBe(false);
+    if (!res1.autoAllowed) {
+      expect(res1.item.autoReview).toEqual({
+        decision: 'escalated',
+        mode: 'accept-edits',
+        trigger: { type: 'default_fallback' },
+      });
+      expect(res1.item.mapped.ask.text).toBe(
+        'Allow echo probe? (escalated from accept-edits: default fallback)',
+      );
+    }
+
+    const mappedNoTrigger = mapPermissionOptions(
+      [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
+      { toolCallId: 'tc-env', name: 'write_file', title: 'File .env' },
+      {
+        antigravity: {
+          autoReview: { decision: 'escalated', mode: 'accept-edits' },
+        },
+      },
+    );
+    expect(mappedNoTrigger.ask.text).toBe('Allow File .env? (escalated from accept-edits)');
+    expect(mappedNoTrigger.autoReview).toEqual({
+      decision: 'escalated',
+      mode: 'accept-edits',
+    });
+
+    // TranscriptStore attaches autoReview on tool_call_update & preserves it across later metadata-less updates
+    const app = new AppStore();
+    const transcript = app.transcript;
+    transcript.beginUserTurn('test autoReview persistence');
+    transcript.applySessionUpdate({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'tc-ar-flow',
+      name: 'write_file',
+      title: 'File .env',
+      kind: 'edit',
+      status: 'in_progress',
+    });
+    expect(transcript.getToolById('tc-ar-flow')?.autoReview).toBeUndefined();
+
+    transcript.applySessionUpdate({
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'tc-ar-flow',
+      status: 'pending',
+      _meta: {
+        antigravity: {
+          autoReview: {
+            decision: 'escalated',
+            mode: 'accept-edits',
+          },
+        },
+      },
+    });
+    expect(transcript.getToolById('tc-ar-flow')?.autoReview).toEqual({
+      decision: 'escalated',
+      mode: 'accept-edits',
+    });
+
+    if (!res1.autoAllowed) {
+      transcript.attachPermissionRequest(
+        'req-esc-1',
+        {
+          toolCallId: 'tc-ar-flow',
+          name: 'write_file',
+          title: 'File .env',
+          kind: 'edit',
+        },
+        res1.item.mapped,
+      );
+    }
+    expect(transcript.getToolById('tc-ar-flow')?.ask?.text).toContain(
+      'escalated from accept-edits: default fallback',
+    );
+
+    // Subsequent completed update omits _meta -> autoReview must be preserved
+    transcript.applySessionUpdate({
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'tc-ar-flow',
+      status: 'completed',
+    });
+    expect(transcript.getToolById('tc-ar-flow')?.autoReview).toEqual({
+      decision: 'escalated',
+      mode: 'accept-edits',
+      trigger: { type: 'default_fallback' },
+    });
+  });
 });

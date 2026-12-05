@@ -4,6 +4,12 @@
  * and batch cancellation support for `Esc` / shutdown races (DESIGN.md 4.2.3, 4.5.1, 4.8, 5).
  */
 
+import {
+  extractAutoReviewMetadata,
+  formatAutoReviewPromptDetail,
+  type AutoReviewMetadata,
+} from '../acp/protocol';
+
 export type ApprovalAction = 'allow' | 'always' | 'deny';
 export type ApprovalDecision = 'once' | 'always' | 'denied' | 'cancelled';
 
@@ -19,12 +25,14 @@ export interface PermissionToolCallLike {
   readonly title?: string;
   readonly kind?: string;
   readonly rawInput?: unknown;
+  readonly _meta?: Record<string, unknown>;
 }
 
 export interface PermissionRequestLike {
   readonly sessionId: string;
   readonly toolCall: PermissionToolCallLike;
   readonly options: readonly PermissionOptionLike[];
+  readonly _meta?: Record<string, unknown>;
 }
 
 export type PermissionResponsePayload =
@@ -36,6 +44,7 @@ export interface MappedPermissionOptions {
   readonly allowAlways?: PermissionOptionLike;
   readonly rejectOnce?: PermissionOptionLike;
   readonly rejectAlways?: PermissionOptionLike;
+  readonly autoReview?: AutoReviewMetadata;
   readonly ask: {
     readonly text: string;
     readonly allow: string;
@@ -52,6 +61,7 @@ export interface PendingApproval {
   readonly toolKind?: string;
   readonly title?: string;
   readonly rawInput?: unknown;
+  readonly autoReview?: AutoReviewMetadata;
   readonly options: readonly PermissionOptionLike[];
   readonly mapped: MappedPermissionOptions;
   readonly createdAt: number;
@@ -65,6 +75,7 @@ export type EnqueueApprovalResult =
       readonly optionId: string;
       readonly decision: 'once' | 'always';
       readonly matchedRule: string;
+      readonly autoReview?: AutoReviewMetadata;
     }
   | {
       readonly autoAllowed: false;
@@ -148,6 +159,7 @@ export function findMatchingAutoAllowRule(
 export function mapPermissionOptions(
   options: readonly PermissionOptionLike[],
   toolCall?: PermissionToolCallLike,
+  requestMeta?: Record<string, unknown>,
 ): MappedPermissionOptions {
   const allowOnce =
     options.find((o) => o.kind === 'allow_once') ??
@@ -164,14 +176,20 @@ export function mapPermissionOptions(
 
   const rejectAlways = options.find((o) => o.kind === 'reject_always');
 
+  const autoReview =
+    extractAutoReviewMetadata(requestMeta) ??
+    extractAutoReviewMetadata(toolCall?._meta) ??
+    undefined;
+  const reviewDetail = autoReview ? formatAutoReviewPromptDetail(autoReview) : null;
   const label = toolCall?.title || toolCall?.name || toolCall?.kind || 'this tool';
-  const askText = `Allow ${label}?`;
+  const askText = reviewDetail ? `Allow ${label}? (${reviewDetail})` : `Allow ${label}?`;
 
   return {
     allowOnce,
     allowAlways,
     rejectOnce,
     rejectAlways,
+    ...(autoReview ? { autoReview } : {}),
     ask: {
       text: askText,
       allow: allowOnce?.name || 'Allow',
@@ -233,7 +251,7 @@ export class ApprovalQueue {
     request: PermissionRequestLike,
     resolve: (response: PermissionResponsePayload) => void,
   ): EnqueueApprovalResult {
-    const mapped = mapPermissionOptions(request.options, request.toolCall);
+    const mapped = mapPermissionOptions(request.options, request.toolCall, request._meta);
 
     const matchedRule = findMatchingAutoAllowRule(request.toolCall, this._autoAllowTools);
     if (matchedRule !== null && mapped.allowOnce) {
@@ -249,6 +267,7 @@ export class ApprovalQueue {
         optionId: mapped.allowOnce.optionId,
         decision: mapped.allowOnce.kind === 'allow_always' ? 'always' : 'once',
         matchedRule,
+        ...(mapped.autoReview ? { autoReview: mapped.autoReview } : {}),
       };
     }
 
@@ -260,6 +279,7 @@ export class ApprovalQueue {
       ...(request.toolCall.kind !== undefined ? { toolKind: request.toolCall.kind } : {}),
       ...(request.toolCall.title !== undefined ? { title: request.toolCall.title } : {}),
       ...(request.toolCall.rawInput !== undefined ? { rawInput: request.toolCall.rawInput } : {}),
+      ...(mapped.autoReview ? { autoReview: mapped.autoReview } : {}),
       options: request.options,
       mapped,
       createdAt: this._now(),

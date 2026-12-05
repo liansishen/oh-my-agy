@@ -16,9 +16,13 @@ import { normalizeDisplayPath, sameDir } from '../acp/path';
 import {
   AcpRpcError,
   JSON_RPC_ERROR,
+  extractAutoReviewMetadata,
   extractContentText,
   extractNoticeText,
+  formatAutoReviewBadgeText,
+  formatAutoReviewPromptDetail,
   isRequestPermissionRequest,
+  type AutoReviewMetadata,
   type RequestPermissionResult,
   type SessionUpdateParams,
 } from '../acp/protocol';
@@ -501,11 +505,13 @@ export interface PlainAcpUpdate {
   text?: string;
   toolTitle?: string;
   toolStatus?: string;
+  autoReview?: AutoReviewMetadata;
 }
 
 export interface PlainPermissionRequest {
   toolCallId: string;
   title?: string;
+  autoReview?: AutoReviewMetadata;
   options: Array<{ optionId: string; name: string; kind: string }>;
 }
 
@@ -607,7 +613,10 @@ export async function runPlainRepl(opts: RunPlainReplOptions): Promise<number> {
       if (u.kind === 'message' && u.text) {
         stdout.write(u.text);
       } else if (u.kind === 'tool' && u.toolTitle) {
-        stdout.write(`\n[tool:${u.toolStatus ?? 'update'}] ${u.toolTitle}\n`);
+        const reviewTag = u.autoReview ? formatAutoReviewBadgeText(u.autoReview) : null;
+        stdout.write(
+          `\n[tool:${u.toolStatus ?? 'update'}] ${u.toolTitle}${reviewTag ? ` [${reviewTag}]` : ''}\n`
+        );
       } else if (u.kind === 'notice' && u.text) {
         stdout.write(`\n[notice] ${u.text}\n`);
       }
@@ -620,7 +629,10 @@ export async function runPlainRepl(opts: RunPlainReplOptions): Promise<number> {
         req.options.find(o => o.kind === 'reject_once') ??
         req.options.find(o => o.kind === 'reject_always');
 
-      stdout.write(`\n[permission] ${req.title ?? req.toolCallId}\n`);
+      const reviewDetail = req.autoReview ? formatAutoReviewPromptDetail(req.autoReview) : null;
+      stdout.write(
+        `\n[permission] ${req.title ?? req.toolCallId}${reviewDetail ? ` (${reviewDetail})` : ''}\n`
+      );
       stdout.write(
         allowAlways
           ? 'Allow? [y] allow / [a] always / [n] deny: '
@@ -1024,7 +1036,16 @@ export function createAcpPlainAdapter(options: {
         case 'tool_call':
         case 'tool_call_update': {
           const title = normalizeDisplayPath(u.title ?? u.name ?? u.toolCallId);
-          updateCb?.({ kind: 'tool', toolTitle: title, toolStatus: u.status });
+          const autoReview =
+            extractAutoReviewMetadata(u._meta) ??
+            extractAutoReviewMetadata(params._meta) ??
+            undefined;
+          updateCb?.({
+            kind: 'tool',
+            toolTitle: title,
+            toolStatus: u.status,
+            ...(autoReview ? { autoReview } : {}),
+          });
           break;
         }
         case 'config_option_update': {
@@ -1057,12 +1078,17 @@ export function createAcpPlainAdapter(options: {
           const res: RequestPermissionResult = { outcome: { outcome: 'cancelled' } };
           return res;
         }
+        const autoReview =
+          extractAutoReviewMetadata(req.params._meta) ??
+          extractAutoReviewMetadata(req.params.toolCall._meta) ??
+          undefined;
         const outcome = await permCb({
           toolCallId: req.params.toolCall.toolCallId,
           title: req.params.toolCall.title
             ? normalizeDisplayPath(req.params.toolCall.title)
             : req.params.toolCall.name,
           options: req.params.options,
+          ...(autoReview ? { autoReview } : {}),
         });
         const res: RequestPermissionResult = { outcome };
         return res;

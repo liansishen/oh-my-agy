@@ -325,6 +325,12 @@ export class AcpClient {
     return forkCap !== undefined && forkCap !== false;
   }
 
+  /** 服务端 initialize 响应中是否声明支持 `autoReview` 元数据（agy 1.5.25+） */
+  get supportsAutoReview(): boolean {
+    const cap = this.lastInitializeResult?.agentCapabilities?._meta?.antigravity?.autoReview;
+    return cap !== undefined && cap !== false;
+  }
+
   /** 最近一次 initialize 完整结果 */
   get initializeResult(): InitializeResult | null {
     return this.lastInitializeResult;

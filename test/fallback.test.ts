@@ -1339,5 +1339,152 @@ describe('runPlainRepl (--plain)', () => {
     expect(out).toContain('[new session sess-fresh]');
     expect(promptCalls).toBe(2);
   });
+
+  test('agy 1.5.25: createAcpPlainAdapter and runPlainRepl surface _meta.antigravity.autoReview on tool updates and permission prompts', async () => {
+    const adapter = createAcpPlainAdapter({
+      spawn: ((cmd: string[]) => {
+        void cmd;
+        const encoder = new TextEncoder();
+        const decoder = new TextDecoder();
+        let stdoutCtrl: ReadableStreamDefaultController<Uint8Array> | null = null;
+        let stdinBuf = '';
+        const stdout = new ReadableStream<Uint8Array>({
+          start(c) {
+            stdoutCtrl = c;
+          },
+        });
+        const stderr = new ReadableStream<Uint8Array>({
+          start(c) {
+            c.close();
+          },
+        });
+        const send = (obj: unknown) => {
+          stdoutCtrl?.enqueue(encoder.encode(`${JSON.stringify(obj)}\n`));
+        };
+        let resolveExited: ((code: number) => void) | null = null;
+        const exited = new Promise<number>(r => {
+          resolveExited = r;
+        });
+
+        let pendingPromptId: number | string | null = null;
+
+        return {
+          pid: 99999,
+          stdout,
+          stderr,
+          exited,
+          stdin: {
+            write(chunk: string | Uint8Array) {
+              stdinBuf += typeof chunk === 'string' ? chunk : decoder.decode(chunk);
+              let nl: number;
+              while ((nl = stdinBuf.indexOf('\n')) !== -1) {
+                const line = stdinBuf.slice(0, nl).trim();
+                stdinBuf = stdinBuf.slice(nl + 1);
+                if (!line) continue;
+                const msg = JSON.parse(line);
+                if (msg.method === 'initialize') {
+                  send({
+                    jsonrpc: '2.0',
+                    id: msg.id,
+                    result: {
+                      protocolVersion: 1,
+                      agentInfo: { name: 'Antigravity ACP Server', version: '1.5.25' },
+                      agentCapabilities: {
+                        loadSession: true,
+                        _meta: { antigravity: { autoReview: true } },
+                      },
+                    },
+                  });
+                } else if (msg.method === 'session/new') {
+                  send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'sess-plain-ar' } });
+                } else if (msg.method === 'session/prompt') {
+                  pendingPromptId = msg.id;
+                  send({
+                    jsonrpc: '2.0',
+                    method: 'session/update',
+                    params: {
+                      sessionId: 'sess-plain-ar',
+                      update: {
+                        sessionUpdate: 'tool_call',
+                        toolCallId: 'tc-auto-ok',
+                        name: 'write_file',
+                        title: 'File note.txt',
+                        status: 'in_progress',
+                        _meta: {
+                          antigravity: {
+                            autoReview: { decision: 'approved', mode: 'accept-edits' },
+                          },
+                        },
+                      },
+                    },
+                  });
+                  send({
+                    jsonrpc: '2.0',
+                    id: 'perm-ar-1',
+                    method: 'session/request_permission',
+                    params: {
+                      sessionId: 'sess-plain-ar',
+                      toolCall: {
+                        toolCallId: 'tc-esc-cmd',
+                        name: 'run_command',
+                        title: 'echo probe',
+                        kind: 'execute',
+                      },
+                      options: [
+                        { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+                        { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+                      ],
+                      _meta: {
+                        antigravity: {
+                          autoReview: {
+                            decision: 'escalated',
+                            mode: 'accept-edits',
+                            trigger: { type: 'default_fallback' },
+                          },
+                        },
+                      },
+                    },
+                  });
+                } else if (msg.id === 'perm-ar-1') {
+                  send({ jsonrpc: '2.0', id: pendingPromptId, result: { stopReason: 'end_turn' } });
+                } else if (msg.method === 'session/close') {
+                  send({ jsonrpc: '2.0', id: msg.id, result: {} });
+                  stdoutCtrl?.close();
+                  resolveExited?.(0);
+                }
+              }
+            },
+            end() {},
+          },
+          kill() {
+            resolveExited?.(0);
+          },
+        };
+      }) as unknown as NonNullable<Parameters<typeof createAcpPlainAdapter>[0]['spawn']>,
+      cwd: '/work/oma',
+    });
+
+    let out = '';
+    const stdin = new PassThrough();
+    stdin.write('probe autoreview\n');
+    stdin.write('y\n');
+    stdin.write('/quit\n');
+    stdin.end();
+
+    const code = await runPlainRepl({
+      cli: parseCliArgs(['--plain']),
+      cwd: '/work/oma',
+      adapter,
+      stdin,
+      stdout: { write: c => { out += String(c); return true; } },
+      stderr: { write: () => true },
+    });
+
+    expect(code).toBe(0);
+    expect(out).toContain('[tool:in_progress] File note.txt [auto-approved (accept-edits)]');
+    expect(out).toContain(
+      '[permission] echo probe (escalated from accept-edits: default fallback)',
+    );
+  });
 });
 
