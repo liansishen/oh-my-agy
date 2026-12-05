@@ -1,5 +1,10 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { callTodoMcp, createTestController, replayWire } from './helpers/controller_harness';
+import {
+  callTodoMcp,
+  createTestController,
+  DEFAULT_TEST_CONFIG_OPTIONS,
+  replayWire,
+} from './helpers/controller_harness';
 import {
   appendFileSync,
   existsSync,
@@ -13575,7 +13580,7 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     await ctx.shutdown();
   });
 
-  test('/usage overlay fetches and renders quota via agy -p /usage, supports Ctrl+R refresh, and handles fetch errors', async () => {
+  test('/usage overlay fetches and renders quota via agy usage, supports Ctrl+R refresh, and handles fetch errors', async () => {
     const tmp = makeTempDir();
     let callCount = 0;
     let failNext = false;
@@ -13586,7 +13591,10 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
       tmp,
       controllerOptions: {
         ecosystemRunner: async (cmd) => {
-          if (cmd[1] === '-p' && cmd[2] === '/usage') {
+          if (
+            (cmd[1] === 'usage' && cmd.includes('--json')) ||
+            (cmd[1] === '-p' && cmd[2] === '/usage')
+          ) {
             callCount += 1;
             if (failNext) {
               return { exitCode: 1, stdout: '', stderr: 'OAuth token expired' };
@@ -14066,6 +14074,7 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     const ctx = await createTestController({
       tmp,
       previewStore,
+      agentVersion: '1.5.20',
       newSessionId: 'sess-fresh-1520',
       cliArgs: ['--resume', 'sess-desktop-startup'],
       sessions: [
@@ -14657,6 +14666,273 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     deferredPrompts.get('ctrl+g queues now')?.shift()?.resolve();
     await waitFor(() => !ctx.controller.store.getState().isStreaming);
 
+    await ctx.shutdown();
+  });
+
+  test('agy 1.5.23: --fork uses session/fork when supported, carries over anchor controls, and keeps legacy fallback when unsupported', async () => {
+    const tmp = makeTempDir();
+    const previewStore = new PreviewStore({ sessionsDir: join(tmp, 'sessions') });
+    await previewStore.save({
+      sessionId: 'sess-fork-source',
+      cwd: tmp,
+      title: 'Fork Anchor Title',
+      titleSource: 'user',
+      model: 'gemini-4-carbon',
+      thoughtLevel: 'low',
+      mode: 'plan',
+      preview: [],
+    });
+    const anchorPath = previewStore.getFilePath('sess-fork-source');
+
+    let forkConfigOptions = DEFAULT_TEST_CONFIG_OPTIONS.map(o => ({ ...o }));
+    const setConfigCalls: Array<{ sessionId: string; configId: string; value: string }> = [];
+
+    const ctxFork = await createTestController({
+      tmp,
+      tag: 'fork-supported',
+      previewStore,
+      cliArgs: ['--fork', anchorPath],
+      forkSessionId: 'sess-forked-1523',
+      onRpc: (msg, h) => {
+        if (msg.method === 'session/set_config_option') {
+          const p = (msg.params ?? {}) as {
+            sessionId?: string;
+            configId?: string;
+            value?: string;
+          };
+          setConfigCalls.push({
+            sessionId: String(p.sessionId ?? ''),
+            configId: String(p.configId ?? ''),
+            value: String(p.value ?? ''),
+          });
+          forkConfigOptions = forkConfigOptions.map(o =>
+            o.id === p.configId ? { ...o, currentValue: p.value ?? o.currentValue } : o,
+          );
+          h.reply(msg.id, { configOptions: forkConfigOptions });
+          return true;
+        }
+      },
+    });
+    await ctxFork.boot();
+
+    expect(ctxFork.controller.store.getState().agentInfo?.version).toBe('1.5.23');
+    expect(ctxFork.acp.forkCount).toBe(1);
+    expect(ctxFork.acp.loadCount).toBe(0);
+    expect(ctxFork.acp.newCount).toBe(0);
+    expect(ctxFork.acp.forkParams[0]?.['sessionId']).toBe('sess-fork-source');
+    expect(setConfigCalls).toEqual([
+      { sessionId: 'sess-forked-1523', configId: 'model', value: 'gemini-4-carbon' },
+      { sessionId: 'sess-forked-1523', configId: 'thought_level', value: 'low' },
+      { sessionId: 'sess-forked-1523', configId: 'mode', value: 'plan' },
+    ]);
+    expect(ctxFork.controller.store.getState().sessionId).toBe('sess-forked-1523');
+    expect(ctxFork.controller.store.getState().sessionTitle).toBe('Fork Anchor Title');
+    expect(ctxFork.controller.store.getState().controls.currentModelId).toBe('gemini-4-carbon');
+    expect(ctxFork.controller.store.getState().controls.currentThoughtLevel).toBe('low');
+    expect(ctxFork.controller.store.getState().controls.currentModeId).toBe('plan');
+    expect(ctxFork.controller.store.getState().activeToast?.text).toContain('Forked session');
+
+    await ctxFork.shutdown();
+
+    const ctxLegacy = await createTestController({
+      tmp,
+      tag: 'fork-legacy',
+      previewStore,
+      agentVersion: '1.5.20',
+      supportsFork: false,
+      cliArgs: ['--fork', 'sess-fork-source'],
+    });
+    await ctxLegacy.boot();
+
+    expect(ctxLegacy.acp.forkCount).toBe(0);
+    expect(ctxLegacy.acp.loadCount).toBe(1);
+    expect(ctxLegacy.controller.store.getState().sessionId).toBe('sess-fork-source');
+    expect(ctxLegacy.controller.store.getState().activeToast?.text).toContain(
+      'agy acp does not support independent fork; safely loading original session.',
+    );
+
+    await ctxLegacy.shutdown();
+  });
+
+  test('agy 1.5.23: active-session -32002 on prompt and config updates cleans stale anchor and shows recovery toast', async () => {
+    const tmp = makeTempDir();
+    const previewStore = new PreviewStore({ sessionsDir: join(tmp, 'sessions') });
+
+    const ctx = await createTestController({
+      tmp,
+      tag: 'active-32002',
+      previewStore,
+      newSessionId: 'sess-1523-active',
+      onPrompt: (_rec, msg, h) => {
+        h.replyError(msg.id, -32002, 'Session not found');
+        return true;
+      },
+      onRpc: (msg, h) => {
+        if (msg.method === 'session/set_config_option') {
+          h.replyError(msg.id, -32002, 'Session not found');
+          return true;
+        }
+      },
+    });
+    await ctx.boot();
+
+    const anchorPath = previewStore.getFilePath('sess-1523-active');
+    await waitFor(() => existsSync(anchorPath));
+
+    await ctx.controller.submitInput('/model gemini-4-carbon');
+    await waitFor(() => !existsSync(anchorPath));
+    expect(ctx.controller.store.getState().activeToast?.text).toContain(
+      'expired or not found on backend while switching model',
+    );
+    expect(ctx.controller.store.getState().activeToast?.text).toContain(
+      'Use /new or /resume to continue.',
+    );
+
+    await ctx.controller.submitInput('/thought low');
+    expect(ctx.controller.store.getState().activeToast?.text).toContain(
+      'expired or not found on backend while updating thought level',
+    );
+
+    await ctx.controller.submitInput('/mode plan');
+    expect(ctx.controller.store.getState().activeToast?.text).toContain(
+      'expired or not found on backend while switching mode',
+    );
+
+    await previewStore.save({
+      sessionId: 'sess-1523-active',
+      cwd: tmp,
+      title: 'Stale Active Anchor',
+      preview: [],
+    });
+    expect(existsSync(anchorPath)).toBe(true);
+
+    await ctx.controller.submitInput('hello after expiry');
+    await waitFor(
+      () => !ctx.controller.store.getState().isStreaming && !existsSync(anchorPath),
+    );
+    expect(ctx.controller.store.getState().activeToast?.text).toContain(
+      'expired or not found on backend while sending prompt',
+    );
+    expect(ctx.controller.store.getState().activeToast?.text).toContain(
+      'Use /new or /resume to continue.',
+    );
+
+    await ctx.shutdown();
+  });
+
+  test('agy 1.5.25: autoReview renders escalated trigger ask text & warning badge and preserves auto-approved meta badge', async () => {
+    const tmp = makeTempDir();
+    const host = new FakeTernHost();
+    const previewStore = new PreviewStore({ sessionsDir: join(tmp, 'sessions') });
+    let pendingPromptId: string | number | undefined;
+
+    const ctx = await createTestController({
+      tmp,
+      tag: 'autoreview-ui',
+      host,
+      previewStore,
+      newSessionId: 'sess-1525-ar',
+      onPrompt: (_rec, msg, h) => {
+        pendingPromptId = msg.id;
+        // 1. Auto-approved tool_call carrying _meta.antigravity.autoReview
+        h.sendUpdate('sess-1525-ar', {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'tc-auto-ui',
+          name: 'write_file',
+          kind: 'edit',
+          title: 'File note.txt',
+          status: 'in_progress',
+          _meta: {
+            antigravity: {
+              autoReview: {
+                decision: 'approved',
+                mode: 'accept-edits',
+              },
+            },
+          },
+        });
+        h.sendUpdate('sess-1525-ar', {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'tc-auto-ui',
+          status: 'completed',
+        });
+
+        // 2. Escalated tool call followed by session/request_permission carrying _meta.antigravity.autoReview
+        h.sendUpdate('sess-1525-ar', {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'tc-esc-ui',
+          name: 'run_command',
+          kind: 'execute',
+          title: 'echo probe',
+          status: 'in_progress',
+        });
+        h.send({
+          jsonrpc: '2.0',
+          id: 'perm-ar-ui',
+          method: 'session/request_permission',
+          params: {
+            sessionId: 'sess-1525-ar',
+            toolCall: {
+              toolCallId: 'tc-esc-ui',
+              name: 'run_command',
+              kind: 'execute',
+              title: 'echo probe',
+              status: 'pending',
+            },
+            options: [
+              { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+              { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+            ],
+            _meta: {
+              antigravity: {
+                autoReview: {
+                  decision: 'escalated',
+                  mode: 'accept-edits',
+                  trigger: { type: 'default_fallback' },
+                },
+              },
+            },
+          },
+        });
+        return true;
+      },
+      onRpc: (msg, h) => {
+        if (msg.id === 'perm-ar-ui' && msg.result) {
+          h.sendUpdate('sess-1525-ar', {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'tc-esc-ui',
+            status: 'completed',
+          });
+          h.reply(pendingPromptId, { stopReason: 'end_turn' });
+          return true;
+        }
+      },
+    });
+    await ctx.boot();
+
+    void ctx.controller.submitInput('trigger autoReview tools');
+    await waitFor(() => ctx.controller.store.approvals.hasPending());
+    await waitFor(() => host.findWireNodes(n => n.k === 'tool' && n.p?.['status'] === 'ask').length === 1);
+
+    const askTools = host.findWireNodes(n => n.k === 'tool' && n.p?.['status'] === 'ask');
+    expect(askTools.length).toBe(1);
+    const askNode = askTools[0]!;
+    expect((askNode.p?.['ask'] as { text?: string } | undefined)?.text).toBe(
+      'Allow echo probe? (escalated from accept-edits: default fallback)',
+    );
+    const askMeta = askNode.p?.['meta'] as Array<Array<{ t?: string; s?: string }>> | undefined;
+    expect(askMeta?.some(spans => spans.some(sp => sp.t === 'escalated · default fallback' && sp.s === 'warning mono'))).toBe(true);
+
+    const autoToolNode = host.findWireNodes(
+      n => n.k === 'tool' && n.p?.['title'] === 'File note.txt',
+    )[0];
+    expect(autoToolNode).toBeDefined();
+    const autoMeta = autoToolNode?.p?.['meta'] as Array<Array<{ t?: string; s?: string }>> | undefined;
+    expect(autoMeta?.some(spans => spans.some(sp => sp.t === 'auto-approved (accept-edits)' && sp.s === 'muted mono'))).toBe(true);
+
+    host.input.emit('y');
+    await waitFor(() => !ctx.controller.store.approvals.hasPending());
+    await waitFor(() => !ctx.controller.store.getState().isStreaming);
     await ctx.shutdown();
   });
 });

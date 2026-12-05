@@ -985,6 +985,63 @@ describe('src/ecosystem/cli.ts offline CLI wrappers & parsers', () => {
     expect(isolated).toEqual([]);
   });
 
+  test('agy 1.5.21: scanLocalSkills resolves versioned <package>/<version>/SKILL.md choosing stable or highest SemVer', async () => {
+    const root = await makeTempDir('oma-versioned-skills-');
+    const wsSkills = join(root, 'ws-skills');
+
+    // 1. Package with `stable` and higher SemVer `2.0.0` -> prefers `stable`
+    for (const [ver, desc] of [
+      ['1.0.0', 'Old 1.0.0'],
+      ['2.0.0', 'Unstable 2.0.0'],
+      ['stable', 'Stable release'],
+    ] as const) {
+      const dir = join(wsSkills, 'pkg-stable', ver);
+      await mkdir(dir, { recursive: true });
+      await writeFile(join(dir, 'SKILL.md'), `---\ndescription: ${desc}\n---\nBody ${ver}`, 'utf8');
+    }
+
+    // 2. Package without `stable` -> chooses highest SemVer (2.0.0 > 2.0.0-rc.1 > 1.10.0 > 1.2.0)
+    for (const [ver, desc] of [
+      ['1.2.0', 'v1.2.0'],
+      ['1.10.0', 'v1.10.0'],
+      ['2.0.0-rc.1', 'v2.0.0 rc1'],
+      ['2.0.0', 'v2.0.0 final'],
+      ['notes', 'Not a version'],
+    ] as const) {
+      const dir = join(wsSkills, 'pkg-semver', ver);
+      await mkdir(dir, { recursive: true });
+      await writeFile(join(dir, 'SKILL.md'), `---\ndescription: ${desc}\n---\nBody ${ver}`, 'utf8');
+    }
+
+    // 3. Package comparing minor numbers numerically (1.10.0 > 1.2.0)
+    for (const [ver, desc] of [
+      ['1.2.0', 'Minor 2'],
+      ['1.10.0', 'Minor 10'],
+    ] as const) {
+      const dir = join(wsSkills, 'pkg-minor', ver);
+      await mkdir(dir, { recursive: true });
+      await writeFile(join(dir, 'SKILL.md'), `---\ndescription: ${desc}\n---\nBody ${ver}`, 'utf8');
+    }
+
+    // 4. Package with only non-SemVer subfolder -> ignored
+    await mkdir(join(wsSkills, 'pkg-non-semver', 'drafts'), { recursive: true });
+    await writeFile(
+      join(wsSkills, 'pkg-non-semver', 'drafts', 'SKILL.md'),
+      '---\ndescription: Ignored draft\n---\n',
+      'utf8',
+    );
+
+    const skills = await scanLocalSkills(root, [], {
+      workspaceSkillsDir: wsSkills,
+      globalSkillsDir: join(root, 'empty-global'),
+    });
+
+    expect(skills.map((s) => s.name)).toEqual(['pkg-minor', 'pkg-semver', 'pkg-stable']);
+    expect(skills.find((s) => s.name === 'pkg-stable')?.description).toBe('Stable release');
+    expect(skills.find((s) => s.name === 'pkg-semver')?.description).toBe('v2.0.0 final');
+    expect(skills.find((s) => s.name === 'pkg-minor')?.description).toBe('Minor 10');
+  });
+
   test('exportTranscriptMarkdown renders full Markdown and writes atomically to default or custom path', async () => {
     const dir = await makeTempDir('oma-export-');
     const turns: ExportableTurn[] = [
@@ -1240,7 +1297,7 @@ describe('Usage quota parsing & fetching (agy -p /usage)', () => {
     expect(formatQuotaPercent(1.5)).toBe('100.00%');
   });
 
-  test('fetchUsageQuota invokes --output-format json, falls back when flag unsupported, and reports errors', async () => {
+  test('agy 1.5.22: fetchUsageQuota invokes agy usage --json, falls back when unsupported, and reports errors', async () => {
     const calls: string[][] = [];
     const okRes = await fetchUsageQuota('/custom/agy', {
       execCommand: async (cmd, opts) => {
@@ -1269,12 +1326,15 @@ describe('Usage quota parsing & fetching (agy -p /usage)', () => {
     });
     expect(okRes.ok).toBe(true);
     expect(okRes.quota?.groups[0]?.buckets[0]?.remainingPercent).toBe(75);
-    expect(calls[0]).toEqual(['/custom/agy', '-p', '/usage', '--output-format', 'json']);
+    expect(calls[0]).toEqual(['/custom/agy', 'usage', '--json']);
 
     const fallbackCalls: string[][] = [];
     const fallbackRes = await fetchUsageQuota('agy', {
       execCommand: async (cmd) => {
         fallbackCalls.push([...cmd]);
+        if (cmd[1] === 'usage') {
+          return { exitCode: 2, stdout: '', stderr: 'unknown flag: --json' };
+        }
         if (cmd.includes('--output-format')) {
           return { exitCode: 2, stdout: '', stderr: 'flag provided but not defined: -output-format' };
         }
@@ -1288,15 +1348,21 @@ describe('Usage quota parsing & fetching (agy -p /usage)', () => {
     expect(fallbackRes.ok).toBe(true);
     expect(fallbackRes.quota?.groups[0]?.buckets[0]?.remainingPercent).toBe(52);
     expect(fallbackCalls).toEqual([
+      ['agy', 'usage', '--json'],
       ['agy', '-p', '/usage', '--output-format', 'json'],
       ['agy', '-p', '/usage'],
     ]);
 
+    const errCalls: string[][] = [];
     const errRes = await fetchUsageQuota('agy', {
-      execCommand: async () => ({ exitCode: 1, stdout: '', stderr: 'Not signed in' }),
+      execCommand: async (cmd) => {
+        errCalls.push([...cmd]);
+        return { exitCode: 1, stdout: '', stderr: 'Not signed in' };
+      },
     });
     expect(errRes.ok).toBe(false);
     expect(errRes.error).toContain('Not signed in');
+    expect(errCalls).toEqual([['agy', 'usage', '--json']]);
   });
 
   test('parseAgyVersionOutput and probeAgyVersion extract version quickly with safe error handling', async () => {

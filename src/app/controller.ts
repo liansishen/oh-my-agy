@@ -41,6 +41,7 @@ import {
 import { normalizeDisplayPath, sameDir, toFileUri } from '../acp/path';
 import {
   AcpRpcError,
+  JSON_RPC_ERROR,
   extractNoticeText,
   extractSessionTier,
   isElicitationCreateRequest,
@@ -582,6 +583,7 @@ interface InitialSessionOutcome {
   readonly kind: 'new' | 'resumed';
   readonly epoch: number;
   readonly todoProvider: TodoProvider;
+  readonly sourceSessionId?: string;
   readonly anchorHint?: ResumeAnchorHint;
 }
 
@@ -1557,13 +1559,6 @@ export class AppController {
 
     if (this.#cli.resume) {
       const target = resolveResumeTarget(this.#cli.resume);
-      if (this.#cli.resumeKind === 'fork') {
-        this.store.pushToast(
-          'agy acp does not support independent fork; safely loading original session.',
-          'info'
-        );
-      }
-
       if (target.sessionId) {
         const targetCwd = target.cwd || cwd;
         const anchorHint: ResumeAnchorHint = {
@@ -1574,42 +1569,142 @@ export class AppController {
           ...(target.mode ? { mode: target.mode } : {}),
           ...(target.todoState ? { todoState: target.todoState } : {}),
         };
-        try {
-          const loadedProvider = await this.#loadSessionWithReplay(
-            client,
-            target.sessionId,
-            targetCwd,
-            target.title,
-            undefined,
-            {
-              ...(Object.keys(anchorHint).length > 0 ? { anchorHint } : {}),
-              startupPreferences: { preferSavedOverCli: false, isBootstrapActive },
+
+        let shouldLoadOriginal = this.#cli.resumeKind !== 'fork';
+        if (this.#cli.resumeKind === 'fork') {
+          if (client.supportsFork) {
+            const forkEpoch = this.#beginSessionTransition('creating');
+            const { todoProvider: sessionTodoProvider, ...bootstrapOptions } =
+              this.#buildSessionBootstrapOptions(forkEpoch, client);
+            if (this.#lifecycle.phase === 'creating' && this.#lifecycle.epoch === forkEpoch) {
+              this.#lifecycle.provider = sessionTodoProvider;
             }
-          );
-          if (!isBootstrapActive() || !loadedProvider) {
-            return null;
+            this.store.transcript.setPreferNativeSteps(sessionTodoProvider === 'native');
+            try {
+              this.#lastAutoSessionTitle = null;
+              const forked = await client.forkSession({
+                sessionId: target.sessionId,
+                cwd: targetCwd,
+                ...bootstrapOptions,
+              });
+              if (!isBootstrapActive() || forkEpoch !== this.#lifecycle.epoch) {
+                return null;
+              }
+              const forkedTier = client.currentTier ?? extractSessionTier(forked._meta);
+              this.store.applySessionSnapshot({
+                sessionId: forked.sessionId,
+                cwd: targetCwd,
+                ...(target.title !== undefined ? { title: target.title } : {}),
+                ...(anchorHint.titleSource !== undefined
+                  ? { titleSource: anchorHint.titleSource }
+                  : {}),
+                configOptions: forked.configOptions,
+                models: forked.models,
+                modes: forked.modes,
+                ...(forkedTier ? { tier: forkedTier } : {}),
+              });
+              this.#drainPendingNewSessionUpdates(forked.sessionId, forkEpoch);
+              this.#bindSessionMetrics(forked.sessionId);
+
+              const forkOutcome: InitialSessionOutcome = {
+                kind: 'resumed',
+                epoch: forkEpoch,
+                todoProvider: sessionTodoProvider,
+                sourceSessionId: target.sessionId,
+                ...(Object.keys(anchorHint).length > 0 ? { anchorHint } : {}),
+              };
+              await this.#applyInitialPreferences(client, forkOutcome, false);
+              if (!isBootstrapActive() || forkEpoch !== this.#lifecycle.epoch) {
+                return null;
+              }
+              this.#commitActiveTodoSessionRoute(
+                forkEpoch,
+                forked.sessionId,
+                client,
+                sessionTodoProvider
+              );
+              this.#ensureSwarmWatcher(forked.sessionId, { forceRestart: true });
+              void this.#refreshGitStatus();
+              this.#syncTerminalTitle();
+              this.store.pushToast(
+                `Forked session ${target.title || target.sessionId.slice(0, 8)} → ${forked.sessionId.slice(0, 8)}`,
+                'info',
+                { ttl: 2500 }
+              );
+              return forkOutcome;
+            } catch (err) {
+              if (forkEpoch === this.#lifecycle.epoch) {
+                this.#resetLifecycleToIdle();
+              }
+              if (!isBootstrapActive()) return null;
+              if (err instanceof AcpRpcError && err.isAuthRequired()) {
+                throw err;
+              }
+              if (err instanceof AcpRpcError && err.code === JSON_RPC_ERROR.METHOD_NOT_FOUND) {
+                shouldLoadOriginal = true;
+              } else {
+                const isNotFound = err instanceof AcpRpcError && err.isSessionNotFound();
+                if (isNotFound) {
+                  void this.#deleteSessionAnchor(target.sessionId).catch(() => {});
+                }
+                this.store.pushToast(
+                  isNotFound
+                    ? `Session ${target.sessionId} not found (deleted or belongs to another Antigravity app); starting a new session.`
+                    : `Failed to fork session ${target.sessionId}; starting a new session.`,
+                  'warning'
+                );
+              }
+            }
+          } else {
+            shouldLoadOriginal = true;
           }
-          return {
-            kind: 'resumed',
-            epoch: this.#lifecycle.epoch,
-            todoProvider: loadedProvider,
-            ...(Object.keys(anchorHint).length > 0 ? { anchorHint } : {}),
-          };
-        } catch (err) {
-          if (!isBootstrapActive()) return null;
-          if (err instanceof AcpRpcError && err.isAuthRequired()) {
-            throw err;
+
+          if (shouldLoadOriginal) {
+            this.store.pushToast(
+              'agy acp does not support independent fork; safely loading original session.',
+              'info'
+            );
           }
-          const isNotFound = err instanceof AcpRpcError && err.isSessionNotFound();
-          if (isNotFound) {
-            void this.#deleteSessionAnchor(target.sessionId).catch(() => {});
+        }
+
+        if (shouldLoadOriginal) {
+          try {
+            const loadedProvider = await this.#loadSessionWithReplay(
+              client,
+              target.sessionId,
+              targetCwd,
+              target.title,
+              undefined,
+              {
+                ...(Object.keys(anchorHint).length > 0 ? { anchorHint } : {}),
+                startupPreferences: { preferSavedOverCli: false, isBootstrapActive },
+              }
+            );
+            if (!isBootstrapActive() || !loadedProvider) {
+              return null;
+            }
+            return {
+              kind: 'resumed',
+              epoch: this.#lifecycle.epoch,
+              todoProvider: loadedProvider,
+              ...(Object.keys(anchorHint).length > 0 ? { anchorHint } : {}),
+            };
+          } catch (err) {
+            if (!isBootstrapActive()) return null;
+            if (err instanceof AcpRpcError && err.isAuthRequired()) {
+              throw err;
+            }
+            const isNotFound = err instanceof AcpRpcError && err.isSessionNotFound();
+            if (isNotFound) {
+              void this.#deleteSessionAnchor(target.sessionId).catch(() => {});
+            }
+            this.store.pushToast(
+              isNotFound
+                ? `Session ${target.sessionId} not found (deleted or belongs to another Antigravity app); starting a new session.`
+                : `Failed to load session ${target.sessionId}; starting a new session.`,
+              'warning'
+            );
           }
-          this.store.pushToast(
-            isNotFound
-              ? `Session ${target.sessionId} not found (deleted or belongs to another Antigravity app); starting a new session.`
-              : `Failed to load session ${target.sessionId}; starting a new session.`,
-            'warning'
-          );
         }
       } else {
         this.store.pushToast(
@@ -2021,7 +2116,10 @@ export class AppController {
       return;
     }
 
-    const saved = await this.#resolveResumedSessionControls(sessionId, outcome.anchorHint);
+    const saved = await this.#resolveResumedSessionControls(
+      outcome.sourceSessionId ?? sessionId,
+      outcome.anchorHint
+    );
     if (
       this.#shuttingDown ||
       !this.#isAcpClientLive(client) ||
@@ -2559,6 +2657,7 @@ export class AppController {
           req.id,
           req.params.toolCall,
           {
+            ...(result.autoReview ? { autoReview: result.autoReview } : {}),
             ask: { text: '', allow: 'Allow', deny: 'Deny', always: false },
           },
           thoughtOpts
@@ -4656,14 +4755,21 @@ export class AppController {
           ) {
             return;
           }
-          const msg = err instanceof Error ? err.message : String(err);
+          const isNotFound = err instanceof AcpRpcError && err.isSessionNotFound();
+          const msg = isNotFound
+            ? this.#handleActiveSessionNotFound(sessionId, 'sending prompt')
+            : err instanceof Error
+              ? err.message
+              : String(err);
           if (this.#inFlightPrompts.size === 0) {
             this.#abortStreamingTurn('error', msg);
             this.osc.setStatusError();
           } else {
             this.#refreshTray(false);
           }
-          this.store.pushToast(`Prompt failed: ${msg}`, 'error');
+          if (!isNotFound) {
+            this.store.pushToast(`Prompt failed: ${msg}`, 'error');
+          }
           this.scheduler.renderNow();
           void this.#syncSessionMetricsFromTranscript();
           void this.#refreshGitStatus();
@@ -4832,14 +4938,21 @@ export class AppController {
           }
           return;
         }
-        const msg = err instanceof Error ? err.message : String(err);
+        const isNotFound = err instanceof AcpRpcError && err.isSessionNotFound();
+        const msg = isNotFound
+          ? this.#handleActiveSessionNotFound(sessionId, 'sending prompt')
+          : err instanceof Error
+            ? err.message
+            : String(err);
         if (this.#inFlightPrompts.size === 0) {
           this.#abortStreamingTurn('error', msg);
           this.osc.setStatusError();
         } else {
           this.#refreshTray(false);
         }
-        this.store.pushToast(`Prompt failed: ${msg}`, 'error');
+        if (!isNotFound) {
+          this.store.pushToast(`Prompt failed: ${msg}`, 'error');
+        }
         this.scheduler.renderNow();
         void this.#syncSessionMetricsFromTranscript();
         void this.#refreshGitStatus();
@@ -7204,6 +7317,13 @@ export class AppController {
     return ok;
   }
 
+  #handleActiveSessionNotFound(sessionId: string, actionLabel: string): string {
+    void this.#deleteSessionAnchor(sessionId).catch(() => {});
+    const message = `Session ${sessionId.slice(0, 8)} expired or not found on backend while ${actionLabel}. Use /new or /resume to continue.`;
+    this.store.pushToast(message, 'error');
+    return message;
+  }
+
   async #applyModelQuery(query: string, overrideThoughtLevel?: string): Promise<void> {
     const client = this.#acpClient;
     const state = this.store.getState();
@@ -7251,10 +7371,14 @@ export class AppController {
       await this.#persistSessionAnchorAndOsc();
       this.scheduler.renderNow();
     } catch (err) {
-      this.store.pushToast(
-        `Failed to switch model: ${err instanceof Error ? err.message : String(err)}`,
-        'error'
-      );
+      if (err instanceof AcpRpcError && err.isSessionNotFound()) {
+        this.#handleActiveSessionNotFound(state.sessionId, 'switching model');
+      } else {
+        this.store.pushToast(
+          `Failed to switch model: ${err instanceof Error ? err.message : String(err)}`,
+          'error'
+        );
+      }
       this.scheduler.renderNow();
     }
   }
@@ -7621,10 +7745,14 @@ export class AppController {
       this.scheduler.renderNow();
     } catch (err) {
       if (!silent) {
-        this.store.pushToast(
-          `Failed to set thought level: ${err instanceof Error ? err.message : String(err)}`,
-          'error'
-        );
+        if (err instanceof AcpRpcError && err.isSessionNotFound()) {
+          this.#handleActiveSessionNotFound(state.sessionId, 'updating thought level');
+        } else {
+          this.store.pushToast(
+            `Failed to set thought level: ${err instanceof Error ? err.message : String(err)}`,
+            'error'
+          );
+        }
         this.scheduler.renderNow();
       }
     }
@@ -7686,10 +7814,14 @@ export class AppController {
       this.scheduler.renderNow();
     } catch (err) {
       if (!silent) {
-        this.store.pushToast(
-          `Failed to switch mode: ${err instanceof Error ? err.message : String(err)}`,
-          'error'
-        );
+        if (err instanceof AcpRpcError && err.isSessionNotFound()) {
+          this.#handleActiveSessionNotFound(state.sessionId, 'switching mode');
+        } else {
+          this.store.pushToast(
+            `Failed to switch mode: ${err instanceof Error ? err.message : String(err)}`,
+            'error'
+          );
+        }
         this.scheduler.renderNow();
       }
     }
@@ -8374,7 +8506,7 @@ export class AppController {
       } else {
         this.store.setUsageQuota(
           null,
-          res.error ?? 'Failed to fetch quota via agy -p /usage'
+          res.error ?? 'Failed to fetch quota via agy usage'
         );
       }
     } catch (err) {

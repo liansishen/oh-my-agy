@@ -2112,4 +2112,70 @@ describe('ComposerView working phase intent & AppController Fleet Tray integrati
     );
     expect(claudeStats).toBe('50%');
   });
+
+  test('SubagentActivityWatcher tail-windows large transcripts and skips oversized lines across small read batches', async () => {
+    const brainDir = makeTempDir('oma-watch-bounded-');
+    const convId = 'conv-bounded-1';
+    const filePath = getTranscriptPath(convId, { baseBrainDir: brainDir });
+    mkdirSync(join(filePath, '..'), { recursive: true });
+
+    const oldLines = Array.from({ length: 8 }, (_, idx) =>
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        created_at: `2026-12-03T10:00:0${idx}Z`,
+        model: 'old-model',
+        input_tokens: 1000,
+        tool_calls: [{ name: 'read_file', args: { Path: `/old/file-${idx}.ts`, filler: 'x'.repeat(140) } }],
+      }),
+    );
+    const oversizedMiddle = JSON.stringify({
+      type: 'GENERIC',
+      status: 'DONE',
+      created_at: '2026-12-03T10:01:00Z',
+      content: 'Z'.repeat(500),
+    });
+    const recentResp = JSON.stringify({
+      type: 'PLANNER_RESPONSE',
+      created_at: '2026-12-03T10:02:00Z',
+      model: 'gemini-4-neon',
+      input_tokens: 250,
+      output_tokens: 50,
+      content: 'Final summary line',
+      tool_calls: [{ name: 'schedule', args: { DurationSeconds: 15, Prompt: 'Check port' } }],
+    });
+    const recentDone = JSON.stringify({
+      type: 'GENERIC',
+      status: 'DONE',
+      created_at: '2026-12-03T10:02:15Z',
+      content: 'Completed At: 2026-12-03T10:02:15Z',
+    });
+
+    const tailSlice = `${oversizedMiddle}\n${recentResp}\n${recentDone}\n`;
+    const fullContent = `${oldLines.join('\n')}\n${tailSlice}`;
+    writeFileSync(filePath, fullContent, 'utf8');
+
+    const watcher = new SubagentActivityWatcher({
+      pathOpts: { baseBrainDir: brainDir },
+      maxSyncBytes: Buffer.byteLength(tailSlice, 'utf8') + 25,
+      readBatchBytes: 40,
+      maxLineBytes: 350,
+      onChange: () => {},
+    });
+    try {
+      watcher.syncTargets([{ conversationId: convId, active: true }], []);
+      await watcher.refreshNow();
+
+      const snap = watcher.getSnapshot(convId);
+      expect(snap).toBeDefined();
+      expect(snap?.model).toBe('gemini-4-neon');
+      expect(snap?.totalTokens).toBe(300);
+      expect(snap?.toolCount).toBe(1);
+      expect(snap?.lastAssistantLine).toBe('Final summary line');
+      expect(snap?.spans).toHaveLength(1);
+      expect(snap?.spans[0]?.verb).toBe('Schedule');
+      expect(snap?.spans[0]?.state).toBe('ok');
+    } finally {
+      watcher.dispose();
+    }
+  });
 });

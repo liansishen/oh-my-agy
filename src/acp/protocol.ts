@@ -90,7 +90,7 @@ export class AcpRpcError extends Error {
     );
   }
 
-  /** 判断是否为会话/资源不存在或跨应用会话错误（agy 1.5.15+ / 1.5.20+ 返回 -32002） */
+  /** 判断是否为会话/资源不存在或跨应用会话错误（agy 1.5.15+ / 1.5.20+ / 1.5.23+ 返回 -32002，覆盖 load/resume/fork/prompt/set_model/set_mode/set_config_option） */
   isSessionNotFound(): boolean {
     if (this.code === JSON_RPC_ERROR.RESOURCE_NOT_FOUND) {
       return true;
@@ -225,12 +225,28 @@ export interface AuthCapabilities {
   [key: string]: unknown;
 }
 
+export interface AntigravityAgentCapabilities {
+  tier?: boolean;
+  systemPrompt?: {
+    append?: boolean;
+    [key: string]: unknown;
+  };
+  autoReview?: boolean | Record<string, unknown>;
+  [key: string]: unknown;
+}
+
+export interface AgentCapabilitiesMeta {
+  antigravity?: AntigravityAgentCapabilities;
+  [key: string]: unknown;
+}
+
 export interface AgentCapabilities {
   loadSession?: boolean;
   promptCapabilities?: PromptCapabilities;
   mcpCapabilities?: McpCapabilities;
   sessionCapabilities?: SessionCapabilities;
   auth?: AuthCapabilities;
+  _meta?: AgentCapabilitiesMeta;
   [key: string]: unknown;
 }
 
@@ -251,7 +267,7 @@ export interface SessionMeta {
   [key: string]: unknown;
 }
 
-/** 从 `session/new` / `session/load` / `session/resume` 响应的 `_meta` 中安全提取订阅层级信息 */
+/** 从 `session/new` / `session/load` / `session/resume` / `session/fork` 响应的 `_meta` 中安全提取订阅层级信息 */
 export function extractSessionTier(
   meta?: SessionMeta | Record<string, unknown> | null,
 ): AntigravityTierInfo | null {
@@ -278,6 +294,136 @@ export function extractSessionTier(
   if (hasId) out.id = tier.id!.trim();
   if (hasUpgrade) out.upgradeUri = tier.upgradeUri!.trim();
   return out;
+}
+
+export interface AutoReviewTrigger {
+  readonly type: string;
+  readonly rule?: string;
+  readonly pattern?: string;
+  readonly reason?: string;
+  readonly detail?: string;
+  readonly [key: string]: unknown;
+}
+
+export type AutoReviewDecision =
+  | "approved"
+  | "auto_approved"
+  | "auto-approved"
+  | "allowed"
+  | "escalated"
+  | (string & {});
+
+export interface AutoReviewMetadata {
+  readonly decision: AutoReviewDecision;
+  readonly mode?: string;
+  readonly trigger?: AutoReviewTrigger;
+  readonly reason?: string;
+  readonly [key: string]: unknown;
+}
+
+function parseAutoReviewTrigger(raw: unknown): AutoReviewTrigger | undefined {
+  if (typeof raw === "string") {
+    const type = raw.trim();
+    return type ? { type } : undefined;
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return undefined;
+  }
+  const obj = raw as Record<string, unknown>;
+  const type = typeof obj.type === "string" ? obj.type.trim() : "";
+  if (!type) return undefined;
+  const out: Record<string, unknown> = { ...obj, type };
+  for (const key of ["rule", "pattern", "reason", "detail"] as const) {
+    const val = obj[key];
+    if (typeof val === "string") {
+      const trimmed = val.trim();
+      if (trimmed) out[key] = trimmed;
+      else delete out[key];
+    }
+  }
+  return out as AutoReviewTrigger;
+}
+
+/** 从 `tool_call` / `session/request_permission` 的 `_meta.antigravity.autoReview` 提取审查元数据 */
+export function extractAutoReviewMetadata(
+  meta?: Record<string, unknown> | null,
+): AutoReviewMetadata | null {
+  if (!meta || typeof meta !== "object" || Array.isArray(meta)) {
+    return null;
+  }
+  const agy = meta.antigravity;
+  if (!agy || typeof agy !== "object" || Array.isArray(agy)) {
+    return null;
+  }
+  const raw = (agy as Record<string, unknown>).autoReview;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return null;
+  }
+  const rec = raw as Record<string, unknown>;
+  const decision = typeof rec.decision === "string" ? rec.decision.trim() : "";
+  if (!decision) {
+    return null;
+  }
+  const mode = typeof rec.mode === "string" && rec.mode.trim() ? rec.mode.trim() : undefined;
+  const reason =
+    typeof rec.reason === "string" && rec.reason.trim() ? rec.reason.trim() : undefined;
+  const trigger = parseAutoReviewTrigger(rec.trigger);
+  return {
+    ...rec,
+    decision,
+    ...(mode ? { mode } : {}),
+    ...(trigger ? { trigger } : {}),
+    ...(reason ? { reason } : {}),
+  };
+}
+
+/** 判断 `autoReview` 结果是否为升级人工审批 */
+export function isAutoReviewEscalated(review?: AutoReviewMetadata | null): boolean {
+  return review?.decision.toLowerCase() === "escalated";
+}
+
+/** 判断 `autoReview` 结果是否为自动放行 */
+export function isAutoReviewApproved(review?: AutoReviewMetadata | null): boolean {
+  const d = review?.decision.toLowerCase();
+  return d === "approved" || d === "auto_approved" || d === "auto-approved" || d === "allowed";
+}
+
+/** 格式化 `autoReview.trigger` 为可读触发原因 */
+export function formatAutoReviewTrigger(trigger: AutoReviewTrigger): string {
+  const typeLabel = trigger.type.replace(/_/g, " ");
+  const detail = trigger.reason ?? trigger.detail ?? trigger.rule ?? trigger.pattern;
+  if (
+    detail &&
+    detail.toLowerCase() !== trigger.type.toLowerCase() &&
+    detail.toLowerCase() !== typeLabel.toLowerCase()
+  ) {
+    return `${typeLabel}: ${detail}`;
+  }
+  return typeLabel;
+}
+
+/** 生成工具卡片及纯文本输出中的 `autoReview` 简短徽标文案 */
+export function formatAutoReviewBadgeText(review: AutoReviewMetadata): string | null {
+  if (isAutoReviewEscalated(review)) {
+    if (review.trigger) return `escalated · ${formatAutoReviewTrigger(review.trigger)}`;
+    if (review.reason) return `escalated · ${review.reason}`;
+    if (review.mode) return `escalated (${review.mode})`;
+    return "escalated";
+  }
+  if (isAutoReviewApproved(review)) {
+    return review.mode ? `auto-approved (${review.mode})` : "auto-approved";
+  }
+  return null;
+}
+
+/** 生成权限确认提示中展示的升级原因说明 */
+export function formatAutoReviewPromptDetail(review: AutoReviewMetadata): string | null {
+  if (!isAutoReviewEscalated(review)) {
+    return null;
+  }
+  const base = review.mode ? `escalated from ${review.mode}` : "escalated";
+  const detail = review.trigger ? formatAutoReviewTrigger(review.trigger) : review.reason;
+  return detail ? `${base}: ${detail}` : base;
 }
 
 export interface AuthMethod {
@@ -474,6 +620,15 @@ export interface SessionResumeParams {
 }
 
 export type SessionResumeResult = SessionLoadResult;
+
+export interface SessionForkParams {
+  sessionId: string;
+  cwd: string;
+  mcpServers?: McpServerConfig[];
+  _meta?: Record<string, unknown>;
+}
+
+export type SessionForkResult = SessionStateResult;
 
 export type StopReason =
   | "end_turn"

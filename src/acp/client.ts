@@ -27,6 +27,7 @@ import {
   type McpServerConfig,
   type SessionCancelParams,
   type SessionCloseResult,
+  type SessionForkResult,
   type SessionListParams,
   type SessionListResult,
   type SessionLoadResult,
@@ -314,6 +315,22 @@ export class AcpClient {
     return logoutCap !== undefined && logoutCap !== false;
   }
 
+  /** 服务端 initialize 响应中是否声明支持标准 ACP `session/fork` RPC（agy 1.5.23+） */
+  get supportsFork(): boolean {
+    const caps = this.lastInitializeResult?.agentCapabilities;
+    const sessionCaps =
+      caps?.sessionCapabilities ??
+      (caps?.["session_capabilities"] as Record<string, unknown> | undefined);
+    const forkCap = sessionCaps?.["fork"];
+    return forkCap !== undefined && forkCap !== false;
+  }
+
+  /** 服务端 initialize 响应中是否声明支持 `autoReview` 元数据（agy 1.5.25+） */
+  get supportsAutoReview(): boolean {
+    const cap = this.lastInitializeResult?.agentCapabilities?._meta?.antigravity?.autoReview;
+    return cap !== undefined && cap !== false;
+  }
+
   /** 最近一次 initialize 完整结果 */
   get initializeResult(): InitializeResult | null {
     return this.lastInitializeResult;
@@ -512,7 +529,7 @@ export class AcpClient {
   ): Promise<InitializeResult> {
     const req: InitializeParams = {
       protocolVersion: params?.protocolVersion ?? 1,
-      clientInfo: params?.clientInfo ?? { name: "oma", version: "0.4.0" },
+      clientInfo: params?.clientInfo ?? { name: "oma", version: "0.4.1" },
       clientCapabilities: params?.clientCapabilities ?? {},
       ...(params?._meta ? { _meta: params._meta } : {}),
     };
@@ -634,6 +651,28 @@ export class AcpClient {
       this.activeTier = tier;
     }
     return { ...res, sessionId };
+  }
+
+  async forkSession(params: {
+    sessionId: string;
+    cwd: string;
+    mcpServers?: McpServerConfig[];
+    _meta?: Record<string, unknown>;
+  }): Promise<SessionForkResult> {
+    const res = await this.request<SessionForkResult>("session/fork", {
+      sessionId: params.sessionId,
+      cwd: params.cwd,
+      mcpServers: params.mcpServers ?? [],
+      ...(params._meta ? { _meta: params._meta } : {}),
+    });
+    if (res?.sessionId) {
+      this.activeSessionId = res.sessionId;
+    }
+    const tier = extractSessionTier(res?._meta);
+    if (tier) {
+      this.activeTier = tier;
+    }
+    return res;
   }
 
   async prompt(params: SessionPromptParams): Promise<SessionPromptResult> {

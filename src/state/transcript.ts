@@ -12,6 +12,7 @@
 
 import { normalizeDisplayPath } from '../acp/path';
 import {
+  extractAutoReviewMetadata,
   extractContentText,
   extractNoticeText,
   extractToolExitCode,
@@ -20,6 +21,7 @@ import {
   isToolRawOutputTimedOut,
   mapAcpToolStatusToTsp,
   mapPlanStatusToChecklist,
+  type AutoReviewMetadata,
   type AvailableCommand,
   type ConfigOption,
   type ElicitationCreateParams,
@@ -225,6 +227,7 @@ export interface ToolCallItem {
   permissionRequestId?: JsonRpcId;
   ask?: MappedPermissionOptions['ask'];
   approved?: 'once' | 'always' | 'denied';
+  autoReview?: AutoReviewMetadata;
   cancelled: boolean;
   /** Authoritative task ID when promoted/handed off to a background task. */
   backgroundTaskId?: string;
@@ -1009,6 +1012,32 @@ function isSwarmOrSubagentTool(tool: ToolCallItem): boolean {
   return rawName === 'swarm' || titleLower.startsWith('swarm') || isInvokeSubagentTool(tool);
 }
 
+function isScheduleTool(tool: ToolCallItem): boolean {
+  const rawName = (tool.rawName ?? '').toLowerCase();
+  const titleLower = tool.title.trim().toLowerCase();
+  if (
+    rawName === 'schedule' ||
+    rawName.includes('schedule') ||
+    titleLower === 'schedule' ||
+    titleLower.startsWith('schedule') ||
+    titleLower === 'run schedule'
+  ) {
+    return true;
+  }
+  const kindLower = (tool.kind ?? '').toLowerCase();
+  if (kindLower === 'read' || kindLower === 'edit' || kindLower === 'delete' || kindLower === 'move') {
+    return false;
+  }
+  const inputRec = getToolInputRecord(tool);
+  if (!inputRec) return false;
+  return (
+    inputRec.DurationSeconds !== undefined ||
+    inputRec.durationSeconds !== undefined ||
+    typeof inputRec.CronExpression === 'string' ||
+    typeof inputRec.cronExpression === 'string'
+  );
+}
+
 function classifyNonAgentJobType(tool: ToolCallItem): BackgroundJobType | null {
   if (isSwarmOrSubagentTool(tool)) return null;
 
@@ -1045,7 +1074,7 @@ function classifyNonAgentJobType(tool: ToolCallItem): BackgroundJobType | null {
     if (titleTailType) return titleTailType;
   }
 
-  if (rawName === 'schedule' || rawName.includes('schedule') || titleLower === 'schedule' || titleLower.startsWith('schedule')) {
+  if (isScheduleTool(tool)) {
     return 'schedule';
   }
   if (rawName === 'run_workflow' || rawName.includes('workflow') || titleLower.includes('run_workflow') || titleLower.startsWith('workflow')) {
@@ -1447,30 +1476,29 @@ function detectDetachedBackgroundTask(
     };
   }
 
-  if (explicitlyFinishedInObj || hasExplicitCompletedHeader) return null;
-
-  // 2. schedule (one-shot timer or recurring cron)
-  if (
-    rawName === 'schedule' ||
-    rawName.includes('schedule') ||
-    titleLower === 'schedule' ||
-    titleLower.startsWith('schedule')
-  ) {
-    const hasTimerSpec =
-      inputRec?.DurationSeconds !== undefined ||
-      inputRec?.durationSeconds !== undefined ||
-      typeof inputRec?.CronExpression === 'string' ||
-      typeof inputRec?.cronExpression === 'string';
-    const taskId = extractTaskIdFromTool(tool, headerText);
+  // 2. schedule (one-shot timer or recurring cron; also runs before `hasExplicitCompletedHeader`
+  // so `Created At / Completed At` headers never suppress immediate handoffs, while requiring
+  // explicit background/scheduled output cues so terminal empty updates settle cleanly)
+  if (isScheduleTool(tool)) {
+    if (explicitlyFinishedInObj) return null;
+    const scheduleBodyText = headerText.replace(
+      /^(?:\s*(?:Created|Completed)\s+At:[^\r\n]*(?:\r?\n|$))+/i,
+      '',
+    );
+    const taskId = extractTaskIdFromTool(tool, scheduleBodyText);
     const hasScheduleCue =
       explicitlyBgInObj ||
-      hasTimerSpec ||
       Boolean(taskId) ||
-      /\b(?:scheduled|timer|cron|running\s+as\s+a\s+background)\b/i.test(outText);
+      hasAuthoritativeBgHeader ||
+      /\b(?:scheduled|timer|cron|running\s+as\s+a\s+background)\b/i.test(scheduleBodyText);
     if (
       !hasScheduleCue ||
       (!hasAuthoritativeBgHeader &&
-        /\b(?:cancelled|canceled|removed|deleted|stopped|failed)\b/i.test(headerText))
+        !explicitlyBgInObj &&
+        (HEADER_EXITED_LINE_RE.test(scheduleBodyText) ||
+          /\b(?:cancelled|canceled|removed|deleted|stopped|failed|completed|finished|expired)\b/i.test(
+            scheduleBodyText,
+          )))
     ) {
       return null;
     }
@@ -1508,6 +1536,8 @@ function detectDetachedBackgroundTask(
       outputText: outText,
     };
   }
+
+  if (explicitlyFinishedInObj || hasExplicitCompletedHeader) return null;
 
   // 3. run_workflow backgrounded
   if (
@@ -3241,6 +3271,7 @@ export class TranscriptStore {
         rawInput: toolCall.rawInput,
         locations: toolCall.locations,
         content: toolCall.content,
+        _meta: toolCall._meta,
       },
       {
         autoCollapseThought: options.autoCollapseThought ?? true,
@@ -3251,6 +3282,9 @@ export class TranscriptStore {
     tool.awaitingPermission = true;
     tool.permissionRequestId = requestId;
     tool.ask = mapped.ask;
+    if (mapped.autoReview) {
+      tool.autoReview = mapped.autoReview;
+    }
     tool.endedAt = undefined;
     tool.tookMs = undefined;
     tool.cancelled = false;
@@ -4483,6 +4517,10 @@ export class TranscriptStore {
       if (fields.rawInput !== undefined) {
         tool.rawInput = fields.rawInput;
       }
+      const parsedAutoReview = extractAutoReviewMetadata(fields._meta);
+      if (parsedAutoReview) {
+        tool.autoReview = parsedAutoReview;
+      }
       if (fields.locations !== undefined) {
         tool.locations = fields.locations.map((loc) => ({
           ...loc,
@@ -4678,6 +4716,7 @@ export class TranscriptStore {
     const parsedReplayDur = finished
       ? (extractToolDurationFromOutput(outputText) ?? extractToolDurationFromOutput(rawOutText))
       : undefined;
+    const parsedAutoReview = extractAutoReviewMetadata(fields._meta);
     const tool: ToolCallItem = {
       toolCallId: fields.toolCallId,
       acpStatus,
@@ -4692,6 +4731,7 @@ export class TranscriptStore {
       ...(fields.args !== undefined ? { args: fields.args } : {}),
       ...(fields.rawInput !== undefined ? { rawInput: fields.rawInput } : {}),
       ...(fields.rawOutput !== undefined ? { rawOutput: fields.rawOutput } : {}),
+      ...(parsedAutoReview ? { autoReview: parsedAutoReview } : {}),
       ...(exitCode !== undefined ? { exitCode } : {}),
       ...(timedOut ? { timedOut: true } : {}),
       outputText,

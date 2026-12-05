@@ -1045,5 +1045,446 @@ describe('runPlainRepl (--plain)', () => {
     expect(errText).toContain('conversation "desktop-only-123" not found');
     expect(errText).toContain('another Antigravity app');
   });
+
+  test('agy 1.5.23: --fork uses session/fork via createAcpPlainAdapter, carries over source controls, and falls back when unsupported', async () => {
+    const tmp = makeTempDir();
+    const sessionsDir = join(tmp, 'sessions');
+    await saveSessionPreview(
+      {
+        sessionId: 'sess-src-fork',
+        cwd: 'D:/work',
+        title: 'Fork Source',
+        model: 'gemini-4-carbon',
+        thoughtLevel: 'low',
+        mode: 'plan',
+        preview: [],
+      },
+      { sessionsDir },
+    );
+
+    const encoder = new TextEncoder();
+    const decoder = new TextDecoder();
+    const buildConfigOptions = (model: string, thought: string, mode: string) => [
+      {
+        id: 'model',
+        name: 'Model',
+        category: 'model',
+        type: 'select',
+        currentValue: model,
+        options: [
+          { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+          { value: 'gemini-4-carbon', name: 'Gemini 4 Carbon' },
+        ],
+      },
+      {
+        id: 'thought_level',
+        name: 'Thought Level',
+        category: 'thought_level',
+        type: 'select',
+        currentValue: thought,
+        options: [
+          { value: 'low', name: 'Low' },
+          { value: 'medium', name: 'Medium' },
+          { value: 'high', name: 'High' },
+        ],
+      },
+      {
+        id: 'mode',
+        name: 'Mode',
+        category: 'mode',
+        type: 'select',
+        currentValue: mode,
+        options: [
+          { value: 'default', name: 'Default' },
+          { value: 'plan', name: 'Plan' },
+        ],
+      },
+    ];
+
+    // 1. Supported `session/fork`: forks without calling `session/load` and carries over source controls
+    const forkCalls: Array<{ sessionId: string }> = [];
+    const loadCalls: Array<{ sessionId: string }> = [];
+    const setConfigCalls: Array<{ sessionId: string; configId: string; value: string }> = [];
+    const makeSpawn = (supportsForkCap: boolean): AcpSpawnFn => {
+      return (): AcpChildProcess => {
+        let stdoutController: ReadableStreamDefaultController<Uint8Array> | null = null;
+        const exited = Promise.withResolvers<number>();
+        const sessionValues = new Map<string, { model: string; thought: string; mode: string }>();
+        let buf = '';
+        const send = (payload: Record<string, unknown>) => {
+          stdoutController?.enqueue(encoder.encode(`${JSON.stringify(payload)}\n`));
+        };
+        return {
+          stdout: new ReadableStream<Uint8Array>({ start(c) { stdoutController = c; } }),
+          stderr: new ReadableStream<Uint8Array>({ start() {} }),
+          exited: exited.promise,
+          pid: 4545,
+          stdin: {
+            write(chunk) {
+              buf += typeof chunk === 'string' ? chunk : decoder.decode(chunk);
+              for (;;) {
+                const nl = buf.indexOf('\n');
+                if (nl < 0) break;
+                const line = buf.slice(0, nl).trim();
+                buf = buf.slice(nl + 1);
+                if (!line) continue;
+                const msg = JSON.parse(line) as { id?: number | string; method?: string; params?: Record<string, unknown> };
+                if (msg.method === 'initialize') {
+                  send({
+                    jsonrpc: '2.0',
+                    id: msg.id,
+                    result: {
+                      protocolVersion: 1,
+                      agentInfo: { name: 'Antigravity ACP Server', version: supportsForkCap ? '1.5.23' : '1.5.20' },
+                      agentCapabilities: supportsForkCap ? { sessionCapabilities: { fork: {} } } : { sessionCapabilities: { load: {} } },
+                    },
+                  });
+                } else if (msg.method === 'session/fork') {
+                  const p = msg.params as { sessionId: string };
+                  forkCalls.push({ sessionId: p.sessionId });
+                  if (p.sessionId === 'missing-fork-src') {
+                    send({ jsonrpc: '2.0', id: msg.id, error: { code: -32002, message: 'Session not found' } });
+                    continue;
+                  }
+                  const forkedId = 'sess-forked-plain-1';
+                  const initVals = { model: 'gemini-4-neon', thought: 'high', mode: 'default' };
+                  sessionValues.set(forkedId, initVals);
+                  send({
+                    jsonrpc: '2.0',
+                    id: msg.id,
+                    result: {
+                      sessionId: forkedId,
+                      configOptions: buildConfigOptions(initVals.model, initVals.thought, initVals.mode),
+                    },
+                  });
+                } else if (msg.method === 'session/load') {
+                  const p = msg.params as { sessionId: string };
+                  loadCalls.push({ sessionId: p.sessionId });
+                  const initVals = { model: 'gemini-4-neon', thought: 'high', mode: 'default' };
+                  sessionValues.set(p.sessionId, initVals);
+                  send({
+                    jsonrpc: '2.0',
+                    id: msg.id,
+                    result: {
+                      sessionId: p.sessionId,
+                      configOptions: buildConfigOptions(initVals.model, initVals.thought, initVals.mode),
+                    },
+                  });
+                } else if (msg.method === 'session/set_config_option') {
+                  const p = msg.params as { sessionId: string; configId: string; value: string };
+                  setConfigCalls.push({ sessionId: p.sessionId, configId: p.configId, value: p.value });
+                  const cur = sessionValues.get(p.sessionId) ?? { model: 'gemini-4-neon', thought: 'high', mode: 'default' };
+                  if (p.configId === 'model') cur.model = p.value;
+                  else if (p.configId === 'thought_level') cur.thought = p.value;
+                  else if (p.configId === 'mode') cur.mode = p.value;
+                  sessionValues.set(p.sessionId, cur);
+                  send({
+                    jsonrpc: '2.0',
+                    id: msg.id,
+                    result: { configOptions: buildConfigOptions(cur.model, cur.thought, cur.mode) },
+                  });
+                } else if (msg.id !== undefined) {
+                  send({ jsonrpc: '2.0', id: msg.id, result: {} });
+                }
+              }
+            },
+            flush() {},
+            end() {
+              try { stdoutController?.close(); } catch {}
+              exited.resolve(0);
+            },
+          },
+          kill() {
+            try { stdoutController?.close(); } catch {}
+            exited.resolve(0);
+          },
+        };
+      };
+    };
+
+    let err1 = '';
+    const stdin1 = new PassThrough();
+    stdin1.write('/quit\n');
+    stdin1.end();
+    const code1 = await runPlainRepl({
+      cli: parseCliArgs(['--plain', '--fork', 'sess-src-fork']),
+      cwd: 'D:/work',
+      adapter: createAcpPlainAdapter({ spawn: makeSpawn(true), cwd: 'D:/work' }),
+      stdin: stdin1,
+      stdout: { write: () => true },
+      stderr: { write: c => { err1 += String(c); return true; } },
+      sessionsDir,
+    });
+    expect(code1).toBe(0);
+    expect(forkCalls).toEqual([{ sessionId: 'sess-src-fork' }]);
+    expect(loadCalls).toEqual([]);
+    expect(setConfigCalls).toEqual([
+      { sessionId: 'sess-forked-plain-1', configId: 'model', value: 'gemini-4-carbon' },
+      { sessionId: 'sess-forked-plain-1', configId: 'thought_level', value: 'low' },
+      { sessionId: 'sess-forked-plain-1', configId: 'mode', value: 'plan' },
+    ]);
+    expect(err1).toContain('forked from session sess-src-fork');
+
+    // 2. `--fork` with `-32002` exits with code 1 without creating a new session
+    let err2 = '';
+    const stdin2 = new PassThrough();
+    stdin2.end();
+    const code2 = await runPlainRepl({
+      cli: parseCliArgs(['--plain', '--fork', 'missing-fork-src']),
+      cwd: 'D:/work',
+      adapter: createAcpPlainAdapter({ spawn: makeSpawn(true), cwd: 'D:/work' }),
+      stdin: stdin2,
+      stdout: { write: () => true },
+      stderr: { write: c => { err2 += String(c); return true; } },
+      sessionsDir,
+    });
+    expect(code2).toBe(1);
+    expect(err2).toContain('conversation "missing-fork-src" not found');
+
+    // 3. Legacy `supportsFork: false` falls back to `loadSession` with notice
+    setConfigCalls.length = 0;
+    let err3 = '';
+    const stdin3 = new PassThrough();
+    stdin3.write('/quit\n');
+    stdin3.end();
+    const code3 = await runPlainRepl({
+      cli: parseCliArgs(['--plain', '--fork', 'sess-src-fork']),
+      cwd: 'D:/work',
+      adapter: createAcpPlainAdapter({ spawn: makeSpawn(false), cwd: 'D:/work' }),
+      stdin: stdin3,
+      stdout: { write: () => true },
+      stderr: { write: c => { err3 += String(c); return true; } },
+      sessionsDir,
+    });
+    expect(code3).toBe(0);
+    expect(loadCalls).toEqual([{ sessionId: 'sess-src-fork' }]);
+    expect(err3).toContain('--fork is not supported by agy acp; loading original session.');
+  });
+
+  test('agy 1.5.23: runPlainRepl handles active-session -32002 on prompt/control updates and hides [a] always when allow_always is omitted', async () => {
+    let promptCalls = 0;
+    let permHandler: ((req: PlainPermissionRequest) => Promise<{ outcome: 'selected'; optionId: string } | { outcome: 'cancelled' }>) | undefined;
+    let permDecision: { outcome: 'selected'; optionId: string } | { outcome: 'cancelled' } | undefined;
+
+    const adapter: PlainAcpAdapter = {
+      async start() {},
+      async initialize() {
+        return { agentInfo: { name: 'Antigravity ACP Server', version: '1.5.23' }, supportsFork: true };
+      },
+      async newSession() {
+        return { sessionId: promptCalls === 0 ? 'sess-expired' : 'sess-fresh' };
+      },
+      async loadSession(id) {
+        return { sessionId: id };
+      },
+      async listSessions() {
+        return [];
+      },
+      async prompt(sid, text) {
+        promptCalls += 1;
+        if (sid === 'sess-expired') {
+          if (permHandler) {
+            permDecision = await permHandler({
+              toolCallId: 'tc-ask',
+              title: 'Run protected command',
+              options: [
+                { optionId: 'allow-1', name: 'Allow once', kind: 'allow_once' },
+                { optionId: 'deny-1', name: 'Deny', kind: 'reject_once' },
+              ],
+            });
+          }
+          throw new AcpRpcError(-32002, 'Session not found');
+        }
+        return { stopReason: `ok:${text}` };
+      },
+      async cancel() {},
+      async setConfigOption(sid) {
+        if (sid === 'sess-expired') {
+          throw new AcpRpcError(-32002, 'Session not found');
+        }
+      },
+      async closeSession() {},
+      async shutdown() {},
+      onUpdate() {},
+      onPermission(cb) {
+        permHandler = cb;
+      },
+    };
+
+    let out = '';
+    let err = '';
+    const stdin = new PassThrough();
+    stdin.write('hello\n');
+    stdin.write('y\n');
+    stdin.write('/model gemini-4-carbon\n');
+    stdin.write('/new\n');
+    stdin.write('after new\n');
+    stdin.write('/quit\n');
+    stdin.end();
+
+    const code = await runPlainRepl({
+      cli: parseCliArgs(['--plain']),
+      cwd: '/work/oma',
+      adapter,
+      stdin,
+      stdout: { write: c => { out += String(c); return true; } },
+      stderr: { write: c => { err += String(c); return true; } },
+    });
+
+    expect(code).toBe(0);
+    expect(permDecision).toEqual({ outcome: 'selected', optionId: 'allow-1' });
+    expect(out).toContain('Allow? [y] allow / [n] deny: ');
+    expect(out).not.toContain('[a] always');
+    expect(err).toContain('session "sess-expired" was not found on backend. Use /new');
+    expect(out).toContain('[new session sess-fresh]');
+    expect(promptCalls).toBe(2);
+  });
+
+  test('agy 1.5.25: createAcpPlainAdapter and runPlainRepl surface _meta.antigravity.autoReview on tool updates and permission prompts', async () => {
+    const adapter = createAcpPlainAdapter({
+      spawn: ((cmd: string[]) => {
+        void cmd;
+        const encoder = new TextEncoder();
+        const decoder = new TextDecoder();
+        let stdoutCtrl: ReadableStreamDefaultController<Uint8Array> | null = null;
+        let stdinBuf = '';
+        const stdout = new ReadableStream<Uint8Array>({
+          start(c) {
+            stdoutCtrl = c;
+          },
+        });
+        const stderr = new ReadableStream<Uint8Array>({
+          start(c) {
+            c.close();
+          },
+        });
+        const send = (obj: unknown) => {
+          stdoutCtrl?.enqueue(encoder.encode(`${JSON.stringify(obj)}\n`));
+        };
+        let resolveExited: ((code: number) => void) | null = null;
+        const exited = new Promise<number>(r => {
+          resolveExited = r;
+        });
+
+        let pendingPromptId: number | string | null = null;
+
+        return {
+          pid: 99999,
+          stdout,
+          stderr,
+          exited,
+          stdin: {
+            write(chunk: string | Uint8Array) {
+              stdinBuf += typeof chunk === 'string' ? chunk : decoder.decode(chunk);
+              let nl: number;
+              while ((nl = stdinBuf.indexOf('\n')) !== -1) {
+                const line = stdinBuf.slice(0, nl).trim();
+                stdinBuf = stdinBuf.slice(nl + 1);
+                if (!line) continue;
+                const msg = JSON.parse(line);
+                if (msg.method === 'initialize') {
+                  send({
+                    jsonrpc: '2.0',
+                    id: msg.id,
+                    result: {
+                      protocolVersion: 1,
+                      agentInfo: { name: 'Antigravity ACP Server', version: '1.5.25' },
+                      agentCapabilities: {
+                        loadSession: true,
+                        _meta: { antigravity: { autoReview: true } },
+                      },
+                    },
+                  });
+                } else if (msg.method === 'session/new') {
+                  send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'sess-plain-ar' } });
+                } else if (msg.method === 'session/prompt') {
+                  pendingPromptId = msg.id;
+                  send({
+                    jsonrpc: '2.0',
+                    method: 'session/update',
+                    params: {
+                      sessionId: 'sess-plain-ar',
+                      update: {
+                        sessionUpdate: 'tool_call',
+                        toolCallId: 'tc-auto-ok',
+                        name: 'write_file',
+                        title: 'File note.txt',
+                        status: 'in_progress',
+                        _meta: {
+                          antigravity: {
+                            autoReview: { decision: 'approved', mode: 'accept-edits' },
+                          },
+                        },
+                      },
+                    },
+                  });
+                  send({
+                    jsonrpc: '2.0',
+                    id: 'perm-ar-1',
+                    method: 'session/request_permission',
+                    params: {
+                      sessionId: 'sess-plain-ar',
+                      toolCall: {
+                        toolCallId: 'tc-esc-cmd',
+                        name: 'run_command',
+                        title: 'echo probe',
+                        kind: 'execute',
+                      },
+                      options: [
+                        { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+                        { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+                      ],
+                      _meta: {
+                        antigravity: {
+                          autoReview: {
+                            decision: 'escalated',
+                            mode: 'accept-edits',
+                            trigger: { type: 'default_fallback' },
+                          },
+                        },
+                      },
+                    },
+                  });
+                } else if (msg.id === 'perm-ar-1') {
+                  send({ jsonrpc: '2.0', id: pendingPromptId, result: { stopReason: 'end_turn' } });
+                } else if (msg.method === 'session/close') {
+                  send({ jsonrpc: '2.0', id: msg.id, result: {} });
+                  stdoutCtrl?.close();
+                  resolveExited?.(0);
+                }
+              }
+            },
+            end() {},
+          },
+          kill() {
+            resolveExited?.(0);
+          },
+        };
+      }) as unknown as NonNullable<Parameters<typeof createAcpPlainAdapter>[0]['spawn']>,
+      cwd: '/work/oma',
+    });
+
+    let out = '';
+    const stdin = new PassThrough();
+    stdin.write('probe autoreview\n');
+    stdin.write('y\n');
+    stdin.write('/quit\n');
+    stdin.end();
+
+    const code = await runPlainRepl({
+      cli: parseCliArgs(['--plain']),
+      cwd: '/work/oma',
+      adapter,
+      stdin,
+      stdout: { write: c => { out += String(c); return true; } },
+      stderr: { write: () => true },
+    });
+
+    expect(code).toBe(0);
+    expect(out).toContain('[tool:in_progress] File note.txt [auto-approved (accept-edits)]');
+    expect(out).toContain(
+      '[permission] echo probe (escalated from accept-edits: default fallback)',
+    );
+  });
 });
 

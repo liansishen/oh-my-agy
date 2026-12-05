@@ -1597,4 +1597,128 @@ describe('SessionMetricsTracker background task tracking & resume baseline', () 
       await rm(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test('streams multi-batch UTF-8/BOM lines, tail-windows oversized files, and skips oversized JSONL lines without rejecting', async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'oma-metrics-bounded-'));
+    try {
+      // 1. Small readBatchBytes splitting UTF-8 BOM + multi-byte CJK across batches
+      const batchFile = path.join(tmpDir, 'batch.jsonl');
+      const l1 = JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        step_index: 1,
+        model: 'gemini-4-neon',
+        input_tokens: 100,
+        cache_read_tokens: 40,
+        output_tokens: 20,
+        content: '你好世界，测试跨分片UTF-8解码与BOM剥离。',
+      });
+      const l2 = JSON.stringify({
+        type: 'GENERIC',
+        status: 'RUNNING',
+        step_index: 2,
+        content: 'Tool is running as a background task with task id: sess-b/task-2\nTask Description: Timer: 5s, Prompt: ping',
+      });
+      await writeFile(batchFile, `\uFEFF${l1}\n${l2}\n`, 'utf8');
+
+      const batchTracker = new SessionMetricsTracker({
+        transcriptPath: batchFile,
+        readBatchBytes: 37,
+        maxSyncBytes: 64 * 1024,
+        maxLineBytes: 16 * 1024,
+      });
+      const batchSnap = await batchTracker.syncFromTranscript();
+      expect(batchSnap.totalInputTokens).toBe(140);
+      expect(batchSnap.totalOutputTokens).toBe(20);
+      expect(batchSnap.responseCount).toBe(1);
+      expect(batchTracker.getTranscriptBackgroundTasks()).toMatchObject([
+        { taskId: 'sess-b/task-2', scheduleKind: 'timer', status: 'running' },
+      ]);
+
+      // 2. Oversized file (> maxSyncBytes) jumps to tail window, discards partial first line, and continues incremental appends
+      const bigFile = path.join(tmpDir, 'huge.jsonl');
+      const oldPadding = Array.from({ length: 10 }, (_, idx) =>
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          step_index: idx + 1,
+          input_tokens: 999,
+          output_tokens: 99,
+          content: `old-padding-${'x'.repeat(180)}`,
+        }),
+      );
+      const recentLine = JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        step_index: 11,
+        input_tokens: 210,
+        cache_read_tokens: 90,
+        output_tokens: 35,
+        content: 'recent-entry',
+      });
+      await writeFile(bigFile, `${oldPadding.join('\n')}\n${recentLine}\n`, 'utf8');
+
+      const tailTracker = new SessionMetricsTracker({
+        transcriptPath: bigFile,
+        maxSyncBytes: Buffer.byteLength(recentLine, 'utf8') + 40,
+        readBatchBytes: 48,
+        maxLineBytes: 4096,
+      });
+      const tailSnap = await tailTracker.syncFromTranscript();
+      expect(tailSnap.totalInputTokens).toBe(300);
+      expect(tailSnap.totalOutputTokens).toBe(35);
+      expect(tailSnap.responseCount).toBe(1);
+
+      const appendedLine = JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        step_index: 12,
+        input_tokens: 50,
+        output_tokens: 15,
+        content: 'appended-after-tail-jump',
+      });
+      await appendFile(bigFile, `${appendedLine}\n`, 'utf8');
+      const afterAppend = await tailTracker.syncFromTranscript();
+      expect(afterAppend.totalInputTokens).toBe(350);
+      expect(afterAppend.totalOutputTokens).toBe(50);
+      expect(afterAppend.responseCount).toBe(2);
+
+      // 3. Single oversized line (> maxLineBytes) is skipped cleanly across batches while following lines still parse
+      const oversizedFile = path.join(tmpDir, 'oversized-line.jsonl');
+      const beforeBig = JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        step_index: 1,
+        input_tokens: 10,
+        output_tokens: 5,
+      });
+      const hugeLine = JSON.stringify({
+        type: 'GENERIC',
+        status: 'DONE',
+        step_index: 2,
+        content: 'A'.repeat(600),
+      });
+      const afterBig = JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        step_index: 3,
+        input_tokens: 40,
+        output_tokens: 12,
+      });
+      await writeFile(oversizedFile, `${beforeBig}\n${hugeLine}\n${afterBig}\n`, 'utf8');
+
+      const lineCapTracker = new SessionMetricsTracker({
+        transcriptPath: oversizedFile,
+        maxSyncBytes: 64 * 1024,
+        readBatchBytes: 32,
+        maxLineBytes: 180,
+      });
+      const lineCapSnap = await lineCapTracker.syncFromTranscript();
+      expect(lineCapSnap.totalInputTokens).toBe(50);
+      expect(lineCapSnap.totalOutputTokens).toBe(17);
+      expect(lineCapSnap.responseCount).toBe(2);
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

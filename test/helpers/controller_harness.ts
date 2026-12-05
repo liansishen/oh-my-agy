@@ -242,11 +242,13 @@ export class DeclarativeAcpHarness {
   readonly received: TestRpcEnvelope[] = [];
   readonly newParams: Array<Record<string, unknown>> = [];
   readonly loadParams: Array<Record<string, unknown>> = [];
+  readonly forkParams: Array<Record<string, unknown>> = [];
   readonly mcpUrls: string[] = [];
   readonly sentPrompts: SentPromptRecord[] = [];
   spawnCount = 0;
   newCount = 0;
   loadCount = 0;
+  forkCount = 0;
   shuttingDown = false;
   #stdoutController: ReadableStreamDefaultController<Uint8Array> | null = null;
   #exitResolve: ((code: number) => void) | null = null;
@@ -322,6 +324,7 @@ export interface CreateTestControllerOptions {
   config?: Partial<OmaConfig>;
   agentVersion?: string;
   supportsLogout?: boolean;
+  supportsFork?: boolean;
   previewStore?: PreviewStore;
   host?: {
     input: TermInput & { emit(chunk: Uint8Array | string): void };
@@ -332,6 +335,7 @@ export interface CreateTestControllerOptions {
   };
   sessions?: SessionSummary[];
   newSessionId?: string | ((count: number) => string);
+  forkSessionId?: string | ((count: number, sourceSessionId: string) => string);
   replayUpdates?: (sessionId: string, loadCount: number) => Array<Record<string, unknown>>;
   onPrompt?: (prompt: SentPromptRecord, msg: TestRpcEnvelope, acp: DeclarativeAcpHarness) => boolean | void | Promise<boolean | void>;
   onRpc?: (msg: TestRpcEnvelope, acp: DeclarativeAcpHarness) => boolean | void | Promise<boolean | void>;
@@ -347,8 +351,9 @@ export async function createTestController(opts: CreateTestControllerOptions = {
   const host = opts.host ?? defaultHost!;
   const session = await createConnectedTestSession(host);
   const acp = new DeclarativeAcpHarness();
-  const agentVersion = opts.agentVersion ?? '1.5.20';
+  const agentVersion = opts.agentVersion ?? '1.5.23';
   const supportsLogout = opts.supportsLogout ?? true;
+  const supportsFork = opts.supportsFork ?? true;
 
   acp.setHandler((msg, h) => {
     const recordMcpUrl = (params: Record<string, unknown> | undefined): void => {
@@ -365,7 +370,11 @@ export async function createTestController(opts: CreateTestControllerOptions = {
       h.reply(msg.id, {
         protocolVersion: 1,
         agentInfo: { name: 'Antigravity ACP Server', version: agentVersion },
-        agentCapabilities: { loadSession: true, ...(supportsLogout ? { auth: { logout: {} } } : {}) },
+        agentCapabilities: {
+          loadSession: true,
+          ...(supportsFork ? { sessionCapabilities: { fork: {} } } : {}),
+          ...(supportsLogout ? { auth: { logout: {} } } : {}),
+        },
       });
     } else if (msg.method === 'session/new') {
       h.newCount += 1;
@@ -387,6 +396,19 @@ export async function createTestController(opts: CreateTestControllerOptions = {
       const sid = String(p['sessionId'] ?? '');
       for (const update of opts.replayUpdates?.(sid, h.loadCount) ?? []) h.sendUpdate(sid, update);
       h.reply(msg.id, { sessionId: sid, configOptions: DEFAULT_TEST_CONFIG_OPTIONS });
+    } else if (msg.method === 'session/fork') {
+      h.forkCount += 1;
+      const p = (msg.params ?? {}) as Record<string, unknown>;
+      h.forkParams.push(p);
+      recordMcpUrl(p);
+      const sourceSid = String(p['sessionId'] ?? '');
+      const forkedId =
+        typeof opts.forkSessionId === 'function'
+          ? opts.forkSessionId(h.forkCount, sourceSid)
+          : opts.forkSessionId && h.forkCount === 1
+            ? opts.forkSessionId
+            : `sess-fork-${h.forkCount}`;
+      h.reply(msg.id, { sessionId: forkedId, configOptions: DEFAULT_TEST_CONFIG_OPTIONS });
     } else if (msg.method === 'session/list') {
       h.reply(msg.id, { sessions: opts.sessions ?? [], nextCursor: null });
     } else if (msg.method === 'session/set_config_option') {

@@ -15,9 +15,14 @@ import {
 import { normalizeDisplayPath, sameDir } from '../acp/path';
 import {
   AcpRpcError,
+  JSON_RPC_ERROR,
+  extractAutoReviewMetadata,
   extractContentText,
   extractNoticeText,
+  formatAutoReviewBadgeText,
+  formatAutoReviewPromptDetail,
   isRequestPermissionRequest,
+  type AutoReviewMetadata,
   type RequestPermissionResult,
   type SessionUpdateParams,
 } from '../acp/protocol';
@@ -393,7 +398,7 @@ export function formatHelpText(): string {
     '  -c, --continue              Continue the most recent session in current directory',
     '  -r, --resume <id|file>      Resume a session by ID or oma anchor JSON file (alias: --conversation)',
     '      --restore <id|file>     Alias for --resume (Tern reopen plugin compatibility)',
-    '      --fork <id|file>        Tern pane fork compatibility (loads original session safely)',
+    '      --fork <id|file>        Fork a session via ACP session/fork (falls back to loading original on older agy)',
     '      --sessions              Open /resume session picker immediately on startup',
     '      --model <model>         Initial model (base name or full ID with thought suffix)',
     '      --thought <level>       Initial thought level (low|medium|high|xhigh|max; alias: --effort)',
@@ -475,9 +480,10 @@ export interface PlainSessionControlState {
 
 export interface PlainAcpAdapter {
   start(): Promise<void>;
-  initialize(): Promise<{ agentInfo?: { name?: string; version?: string } }>;
+  initialize(): Promise<{ agentInfo?: { name?: string; version?: string }; supportsFork?: boolean }>;
   newSession(cwd: string): Promise<{ sessionId: string }>;
   loadSession(sessionId: string, cwd: string): Promise<{ sessionId: string }>;
+  forkSession?(sessionId: string, cwd: string): Promise<{ sessionId: string }>;
   listSessions(): Promise<Array<{ sessionId: string; cwd?: string; title?: string; updatedAt?: string }>>;
   prompt(sessionId: string, text: string): Promise<{ stopReason?: string }>;
   cancel(sessionId: string): Promise<void>;
@@ -499,11 +505,13 @@ export interface PlainAcpUpdate {
   text?: string;
   toolTitle?: string;
   toolStatus?: string;
+  autoReview?: AutoReviewMetadata;
 }
 
 export interface PlainPermissionRequest {
   toolCallId: string;
   title?: string;
+  autoReview?: AutoReviewMetadata;
   options: Array<{ optionId: string; name: string; kind: string }>;
 }
 
@@ -605,15 +613,31 @@ export async function runPlainRepl(opts: RunPlainReplOptions): Promise<number> {
       if (u.kind === 'message' && u.text) {
         stdout.write(u.text);
       } else if (u.kind === 'tool' && u.toolTitle) {
-        stdout.write(`\n[tool:${u.toolStatus ?? 'update'}] ${u.toolTitle}\n`);
+        const reviewTag = u.autoReview ? formatAutoReviewBadgeText(u.autoReview) : null;
+        stdout.write(
+          `\n[tool:${u.toolStatus ?? 'update'}] ${u.toolTitle}${reviewTag ? ` [${reviewTag}]` : ''}\n`
+        );
       } else if (u.kind === 'notice' && u.text) {
         stdout.write(`\n[notice] ${u.text}\n`);
       }
     });
 
     opts.adapter.onPermission(async req => {
-      stdout.write(`\n[permission] ${req.title ?? req.toolCallId}\n`);
-      stdout.write('Allow? [y] allow / [a] always / [n] deny: ');
+      const allowOnce = req.options.find(o => o.kind === 'allow_once') ?? req.options[0];
+      const allowAlways = req.options.find(o => o.kind === 'allow_always');
+      const rejectOnce =
+        req.options.find(o => o.kind === 'reject_once') ??
+        req.options.find(o => o.kind === 'reject_always');
+
+      const reviewDetail = req.autoReview ? formatAutoReviewPromptDetail(req.autoReview) : null;
+      stdout.write(
+        `\n[permission] ${req.title ?? req.toolCallId}${reviewDetail ? ` (${reviewDetail})` : ''}\n`
+      );
+      stdout.write(
+        allowAlways
+          ? 'Allow? [y] allow / [a] always / [n] deny: '
+          : 'Allow? [y] allow / [n] deny: '
+      );
       const decision = await new Promise<string | null>(resolve => {
         pendingPermCancel = () => resolve(null);
         void readLine().then(ans => {
@@ -623,11 +647,6 @@ export async function runPlainRepl(opts: RunPlainReplOptions): Promise<number> {
       });
       if (decision === null) return { outcome: 'cancelled' };
       const key = decision.trim().toLowerCase();
-      const allowOnce = req.options.find(o => o.kind === 'allow_once') ?? req.options[0];
-      const allowAlways = req.options.find(o => o.kind === 'allow_always') ?? allowOnce;
-      const rejectOnce =
-        req.options.find(o => o.kind === 'reject_once') ??
-        req.options.find(o => o.kind === 'reject_always');
 
       if (key === 'a' && allowAlways) {
         return { outcome: 'selected', optionId: allowAlways.optionId };
@@ -642,31 +661,62 @@ export async function runPlainRepl(opts: RunPlainReplOptions): Promise<number> {
     });
 
     let resumedFromSession = false;
+    let controlLookupSessionId = '';
     let resumeAnchorHint: { model?: string; thoughtLevel?: string; mode?: string } | undefined;
 
     if (opts.cli.resume) {
       const target = resolveResumeTarget(opts.cli.resume);
-      if (opts.cli.resumeKind === 'fork') {
-        stderr.write('[oma] notice: --fork is not supported by agy acp; loading original session.\n');
-      }
       if (target.sessionId) {
-        replayMuted = true;
-        let loaded: { sessionId: string };
-        try {
-          loaded = await opts.adapter.loadSession(target.sessionId, target.cwd ?? opts.cwd);
-        } catch (err) {
-          if (err instanceof AcpRpcError && err.isSessionNotFound()) {
-            stderr.write(
-              `[oma] conversation "${target.sessionId}" not found (deleted or belongs to another Antigravity app).\n`
-            );
-            return 1;
+        let shouldLoadOriginal = opts.cli.resumeKind !== 'fork';
+        if (opts.cli.resumeKind === 'fork') {
+          if (init.supportsFork && opts.adapter.forkSession) {
+            try {
+              const forked = await opts.adapter.forkSession(target.sessionId, target.cwd ?? opts.cwd);
+              sessionId = forked.sessionId;
+              controlLookupSessionId = target.sessionId;
+              resumedFromSession = true;
+              stderr.write(`[oma] forked from session ${target.sessionId}\n`);
+            } catch (err) {
+              if (err instanceof AcpRpcError && err.isSessionNotFound()) {
+                stderr.write(
+                  `[oma] conversation "${target.sessionId}" not found (deleted or belongs to another Antigravity app).\n`
+                );
+                return 1;
+              }
+              if (err instanceof AcpRpcError && err.code === JSON_RPC_ERROR.METHOD_NOT_FOUND) {
+                shouldLoadOriginal = true;
+              } else {
+                throw err;
+              }
+            }
+          } else {
+            shouldLoadOriginal = true;
           }
-          throw err;
-        } finally {
-          replayMuted = false;
+          if (shouldLoadOriginal) {
+            stderr.write('[oma] notice: --fork is not supported by agy acp; loading original session.\n');
+          }
         }
-        sessionId = loaded.sessionId;
-        resumedFromSession = true;
+
+        if (shouldLoadOriginal) {
+          replayMuted = true;
+          let loaded: { sessionId: string };
+          try {
+            loaded = await opts.adapter.loadSession(target.sessionId, target.cwd ?? opts.cwd);
+          } catch (err) {
+            if (err instanceof AcpRpcError && err.isSessionNotFound()) {
+              stderr.write(
+                `[oma] conversation "${target.sessionId}" not found (deleted or belongs to another Antigravity app).\n`
+              );
+              return 1;
+            }
+            throw err;
+          } finally {
+            replayMuted = false;
+          }
+          sessionId = loaded.sessionId;
+          controlLookupSessionId = sessionId;
+          resumedFromSession = true;
+        }
         resumeAnchorHint = {
           ...(target.model ? { model: target.model } : {}),
           ...(target.thoughtLevel ? { thoughtLevel: target.thoughtLevel } : {}),
@@ -688,6 +738,7 @@ export async function runPlainRepl(opts: RunPlainReplOptions): Promise<number> {
         const loaded = await opts.adapter.loadSession(latest.sessionId, opts.cwd);
         replayMuted = false;
         sessionId = loaded.sessionId;
+        controlLookupSessionId = sessionId;
         resumedFromSession = true;
       } else {
         const created = await opts.adapter.newSession(opts.cwd);
@@ -770,8 +821,9 @@ export async function runPlainRepl(opts: RunPlainReplOptions): Promise<number> {
       let initialMode = opts.cli.mode?.trim() || undefined;
 
       if (resumedFromSession) {
+        const lookupSessionId = controlLookupSessionId || sessionId;
         const stored = await loadSessionPreview(
-          sessionId,
+          lookupSessionId,
           opts.sessionsDir ? { sessionsDir: opts.sessionsDir } : {}
         ).catch(() => null);
         let savedModel = resumeAnchorHint?.model?.trim() || stored?.model?.trim() || undefined;
@@ -782,7 +834,7 @@ export async function runPlainRepl(opts: RunPlainReplOptions): Promise<number> {
 
         if (!savedModel) {
           const candidates = await readTranscriptModelCandidates(
-            sessionId,
+            lookupSessionId,
             opts.baseBrainDir ? { baseBrainDir: opts.baseBrainDir } : {}
           );
           if (opts.adapter.resolveSelectableModel) {
@@ -816,13 +868,44 @@ export async function runPlainRepl(opts: RunPlainReplOptions): Promise<number> {
     stdout.write(`oma ${OMA_VERSION} (--plain) connected to ${agentLabel} [session ${sessionId}]\n`);
     stdout.write('Type a prompt, or /new, /help, /quit.\n');
 
+    const reportSessionNotFound = (): void => {
+      stderr.write(
+        `[oma] session "${sessionId}" was not found on backend. Use /new to start a fresh session.\n`
+      );
+    };
+
     const runTurn = async (text: string): Promise<void> => {
       inPrompt = true;
       try {
         await opts.adapter.prompt(sessionId, text);
         stdout.write('\n');
+      } catch (err) {
+        if (err instanceof AcpRpcError && err.isSessionNotFound()) {
+          reportSessionNotFound();
+          return;
+        }
+        throw err;
       } finally {
         inPrompt = false;
+      }
+    };
+
+    const applyInteractiveControl = async (
+      configId: 'model' | 'thought_level' | 'mode',
+      value: string,
+      onApplied: () => void
+    ): Promise<void> => {
+      if (!opts.adapter.setConfigOption) return;
+      try {
+        await opts.adapter.setConfigOption(sessionId, configId, value);
+        onApplied();
+        stdout.write(`[${configId} updated]\n`);
+      } catch (err) {
+        if (err instanceof AcpRpcError && err.isSessionNotFound()) {
+          reportSessionNotFound();
+          return;
+        }
+        throw err;
       }
     };
 
@@ -870,30 +953,30 @@ export async function runPlainRepl(opts: RunPlainReplOptions): Promise<number> {
       if (trimmed.startsWith('/model ') && opts.adapter.setConfigOption) {
         const value = trimmed.slice(7).trim();
         if (value) {
-          await opts.adapter.setConfigOption(sessionId, 'model', value);
-          selectedModel = value;
-          if (splitModelThoughtSuffix(value)) {
-            selectedThought = undefined;
-          }
-          stdout.write('[model updated]\n');
+          await applyInteractiveControl('model', value, () => {
+            selectedModel = value;
+            if (splitModelThoughtSuffix(value)) {
+              selectedThought = undefined;
+            }
+          });
         }
         continue;
       }
       if (trimmed.startsWith('/thought ') && opts.adapter.setConfigOption) {
         const value = trimmed.slice(9).trim();
         if (value) {
-          await opts.adapter.setConfigOption(sessionId, 'thought_level', value);
-          selectedThought = value;
-          stdout.write('[thought_level updated]\n');
+          await applyInteractiveControl('thought_level', value, () => {
+            selectedThought = value;
+          });
         }
         continue;
       }
       if (trimmed.startsWith('/mode ') && opts.adapter.setConfigOption) {
         const value = trimmed.slice(6).trim();
         if (value) {
-          await opts.adapter.setConfigOption(sessionId, 'mode', value);
-          selectedMode = value;
-          stdout.write('[mode updated]\n');
+          await applyInteractiveControl('mode', value, () => {
+            selectedMode = value;
+          });
         }
         continue;
       }
@@ -953,7 +1036,16 @@ export function createAcpPlainAdapter(options: {
         case 'tool_call':
         case 'tool_call_update': {
           const title = normalizeDisplayPath(u.title ?? u.name ?? u.toolCallId);
-          updateCb?.({ kind: 'tool', toolTitle: title, toolStatus: u.status });
+          const autoReview =
+            extractAutoReviewMetadata(u._meta) ??
+            extractAutoReviewMetadata(params._meta) ??
+            undefined;
+          updateCb?.({
+            kind: 'tool',
+            toolTitle: title,
+            toolStatus: u.status,
+            ...(autoReview ? { autoReview } : {}),
+          });
           break;
         }
         case 'config_option_update': {
@@ -986,12 +1078,17 @@ export function createAcpPlainAdapter(options: {
           const res: RequestPermissionResult = { outcome: { outcome: 'cancelled' } };
           return res;
         }
+        const autoReview =
+          extractAutoReviewMetadata(req.params._meta) ??
+          extractAutoReviewMetadata(req.params.toolCall._meta) ??
+          undefined;
         const outcome = await permCb({
           toolCallId: req.params.toolCall.toolCallId,
           title: req.params.toolCall.title
             ? normalizeDisplayPath(req.params.toolCall.title)
             : req.params.toolCall.name,
           options: req.params.options,
+          ...(autoReview ? { autoReview } : {}),
         });
         const res: RequestPermissionResult = { outcome };
         return res;
@@ -1010,7 +1107,7 @@ export function createAcpPlainAdapter(options: {
         clientInfo: { name: 'oma', version: OMA_VERSION },
         clientCapabilities: {},
       });
-      return { agentInfo: res.agentInfo };
+      return { agentInfo: res.agentInfo, supportsFork: client.supportsFork };
     },
     async newSession(cwd) {
       const res = await client.newSession({ cwd, mcpServers: [] });
@@ -1023,6 +1120,15 @@ export function createAcpPlainAdapter(options: {
     },
     async loadSession(sessionId, cwd) {
       const res = await client.loadSession({ sessionId, cwd, mcpServers: [] });
+      controlContext = {
+        configOptions: res.configOptions,
+        models: res.models,
+        modes: res.modes,
+      };
+      return { sessionId: res.sessionId };
+    },
+    async forkSession(sessionId, cwd) {
+      const res = await client.forkSession({ sessionId, cwd, mcpServers: [] });
       controlContext = {
         configOptions: res.configOptions,
         models: res.models,
