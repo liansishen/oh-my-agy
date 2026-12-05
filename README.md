@@ -33,7 +33,7 @@ curl -fsSL https://raw.githubusercontent.com/liansishen/oh-my-agy/main/scripts/i
 默认安装到 `~/.local/bin/oma`（以 `root` 运行且存在 `/usr/local/bin` 时自动创建 `/usr/local/bin/oma` 软链接）；若检测到 `tern`，自动安装 `oma-reopen` 插件。
 
 > **安装脚本可选环境变量**：
-> - `OMA_VERSION`：指定版本（如 `v0.4.0`，默认 `latest`）
+> - `OMA_VERSION`：指定版本（如 `v0.4.1`，默认 `latest`）
 > - `OMA_INSTALL_DIR`：自定义安装目录
 > - `OMA_SKIP_PLUGIN=1`：跳过自动安装 `oma-reopen` Tern 插件
 > - `OMA_REPO`：自定义 GitHub 仓库（默认 `liansishen/oh-my-agy`）
@@ -49,7 +49,7 @@ oma update --check
 
 # 强制重装或切换到指定版本
 oma update --force
-oma update --version v0.4.0
+oma update --version v0.4.1
 ```
 
 ## 核心特性
@@ -66,13 +66,14 @@ oma update --version v0.4.0
   - **运行中消息排队与并发插队（Queue & Steer）及蜂群直发**：支持在回合执行期间输入后续指令并展示 `omp.queue` 队列条，默认按 `ui.queued_messages`（`queue` / `steer`，可在 `/settings` Interface 页切换）处理 `Enter`，提供 `Ctrl+Enter` 立即插队、`Ctrl+Q` 入队、`Ctrl+G` 反向提交、`Alt+Up` / `Shift+Up` 或 `Edit` 取回编辑以及队列项 `Now` 立即发出；蜂群运行期间支持直接按 `Enter` 并发向协调者发送消息并保持后台成员继续执行；
   - **原版 `agy` 风格 Swarm Board 蜂群实时看板（含 Overview 概览）与像素小蜜蜂动效**：常驻轻量监听 `swarm.json` / `members.json` / `board.jsonl` / `plan.json`，在高度 ≥ 28 行的终端中于看板顶部实时展示集群目标、完成/阻塞进度与最多 6 个并行工作流状态，蜂群模式下按实际成员数动态环绕飞舞像素小蜜蜂；按 `Alt+S`、点击 `jobs` 左侧小蜜蜂或输入 `/swarm board` 打开；
   - **512k 上下文进度条校准**：将 Antigravity 模型上下文窗口进度条上限精准校准为 `512k`（匹配实际模型上下文容量），保证 `/context` 与底部 Meter 占比读数准确；
+  - **`agy 1.5.21–1.5.25` ACP 对齐与大对话稳定性**：支持版本化技能目录、优先通过 `agy usage --json` 获取账户配额、支持标准 ACP `session/fork` 独立分叉会话与活跃会话 `-32002` 恢复、展示 `autoReview` 自动审批与升级原因徽标，并通过有界尾窗流式读取与空输出 `schedule` 收敛保障数 GB 级会话稳定运行；
   - **光标下方 `/` 与 `@` 智能补全 & 全量命令**：支持带空格、逗号与前导 `@` 路径的统一 `@"..."` 文件引用解析，覆盖 `/todo`、`/resume`、`/git`、`/jobs`（`/tasks`）、`/settings`（`/config`）、`/permissions`、`/status`、`/context`、`/usage`、`/mcp`、`/plugins`、`/skills`、`/agents`、`/model`、`/thought`、`/thinking`、`/mode`、`/new`、`/export`、`/copy`、`/login`、`/logout`、`/log`、`/compact`、`/help`、`/quit`；
   - **可靠的后台任务收敛、完成门控与终端光标抑制**：精准收敛 Timer、Cron、后台任务与 `manage_task` 状态，将 HUD `jobs` 计数与独立子代理严格解耦；后台执行结束后等待 `transcript.jsonl` 权威 `planner_final` 才发出 `OSC 7501 state=done`；双锁 + 节流重申 `DECTCEM` 消除 Windows ConPTY 下孤立光标。
 - **跨平台单文件分发**：通过 `bun build --compile` 打包为 Windows / Linux / macOS 独立单可执行文件，零外部运行时依赖。
 - **可选 Tern 重启自动恢复**：配套轻量 Host 插件 [plugins/oma-reopen](plugins/oma-reopen/README.md)，在 Tern 守护进程重建或分屏时自动拉起 `oma --resume` 续接会话。
 - **合规与后端能力边界**：严格调用官方未修改的 `agy acp` 二进制并走其原生本地认证，不提取/转发 OAuth Token，不触碰任何凭证文件。受限于当前 `agy acp` 协议接口：
-  - `/usage` 展示当前会话的 Token、缓存命中率与输出速率统计（非提供商账户配额周期面板）；
-  - `--fork` 不支持独立分叉会话，将安全回退为加载原会话；
+  - `/usage` 优先通过官方 `agy usage --json` 获取模型配额与重置时间，并结合当前会话 Token、缓存命中率与输出速率统计展示；
+  - `--fork` 在 `agy acp 1.5.23+` 上调用标准 ACP `session/fork` 创建独立分叉会话，在旧版后端上自动回退为加载原会话；
   - `/resume` 搜索基于 ACP `session/list` 与本地预览缓存正文，不做全量磁盘对话全文索引。
 
 ## 从源码构建
