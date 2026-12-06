@@ -232,13 +232,13 @@ sequenceDiagram
     OMA->>User: connect({ app: "oma", features: [edit,undo,send], output: SafeTermOutput, exitHooks: false })
     User-->>OMA: r: hello (caps, credits, apc, dark)
     OMA->>User: surface = session.open({ id: "oma", mode: "inline", chat: true, role: "omp.session" })
-    OMA->>User: render(初始加载态, editor sendable=false typeahead=true) + surface.focus("dock.composer.line.input")
+    OMA->>User: render(初始加载态 + 本地缓存水合, editor sendable=false typeahead=false) + surface.focus("dock.composer.line.input")
     OMA->>ACP: spawn "agy acp" + initialize
     ACP-->>OMA: agentCapabilities, agentInfo, authMethods
     OMA->>ACP: session/new (或 --continue/--resume/--restore 时 session/load)
     ACP-->>OMA: sessionId, models, modes, configOptions
     ACP-->>OMA: session/update (available_commands_update, usage_update)
-    OMA->>User: OSC 1337 SetUserVar + OSC 7501 state=idle + render(editor sendable=true typeahead=false)
+    OMA->>User: OSC 1337 SetUserVar + OSC 7501 state=idle + render(editor sendable=true typeahead=false) + 回放启动期预选与排队请求
 
     User->>OMA: Key / EditEvent / UndoEvent (普通打字走 Key，选区与软换行移动走 EditEvent)
     OMA->>User: 同步 Editor Draft 并触发 `/` 或 `@` 补全浮层 (<overlay role="omp.autocomplete" anchor={{ caret: "dock.composer.line.input" }}>)
@@ -442,7 +442,7 @@ const session = await connect({
 3. **`UndoEvent` 轨**：`Ctrl+Z` / `Cmd+Z` 到达 `UndoEvent` 时从 `undoStack`（上限 200 步；连续普通单字符输入按 500ms 间隔合并快照，`EditEvent` 每次独立成步）弹出上一快照恢复 `text` 与 `cursor`。
 4. **`SendEvent` 轨（宿主原子提交）**：
    - `SendEvent { text }` 是 Tern 宿主（例如外部触发或自动化指令）原子注入 prompt 的通道，**不是**用户按 `Enter` 发出的事件（用户按 `Enter` 走 `Key` 轨）。
-   - 初始化阶段（`session/new` 或 `session/load` 尚未完成）将编辑器渲染为 `sendable={false} typeahead={true}`，允许用户提前打字由 Tern 暂存；会话就绪后发送一帧切换为 `sendable={true} typeahead={false}`。收到 `SendEvent` 时直接路由至 `submitInput(e.text)`。
+   - 初始化阶段（`session/new` 或 `session/load` 尚未完成）将编辑器渲染为 `sendable={false} typeahead={false}`，同时从本地 `model_catalog.json` / `sessions_index.json` 同步水合模型、思考等级、模式、斜杠技能与会话索引，使用户在连接完成前即可直接编辑、触发 `/` 补全、预选控件、打开 `/resume` 或将普通消息与透传技能入队等待连接后按 FIFO 顺序自动发送；会话就绪后切换为 `sendable={true}`。收到 `SendEvent` 时直接路由至 `submitInput(e.text)`。
 
 #### 4.3.2 焦点状态机与键盘路由优先级
 
@@ -574,7 +574,7 @@ const surface = session.open({
 3. **Composer 主输入卡片（`<col key="composer" role="omp.editor">`）**：
    - **顶部 Context 进度条**：有 `usage_update` 时渲染 `<meter key="context" role="omp.composer.context" style="bar" thresholds={{ warn: 0.7, bad: 0.9 }} />`；
    - **待发附件芯片行**：`<row key="chips" role="omp.composer.chips">` 内渲染 `<card role="omp.composer.chip" />`；
-   - **输入行**：`<row key="line" role="omp.composer.line">` 内渲染可选非默认模式芯片 `omp.composer.mode` + `<editor key="input" sendable={isReady} typeahead={!isReady} maxLines={8} />`（**不传 `prompt="> "`**，完整节点 ID 为 `dock.composer.line.input`）；
+   - **输入行**：`<row key="line" role="omp.composer.line">` 内渲染可选非默认模式芯片 `omp.composer.mode` + `<editor key="input" sendable={isReady} typeahead={false} maxLines={8} />`（**不传 `prompt="> "`**，完整节点 ID 为 `dock.composer.line.input`）；
    - **一体化底部控件栏（`<row key="bar" role="omp.composer.bar">`）**：左侧 `omp.composer.model`（点击 `status.model` 打开 `/model`）、`omp.composer.effort`（内含 `<effort>` 图标，按 `configOptions` 动态显隐，点击 `thinking.cycle` 打开 `/thought`）、中间透明 `<status key="extras" role="omp.composer.extras" transparent grow={1}>`（`omp.composer.fact` 展示模式/目录/退出确认），右侧 `omp.composer.usage`（如 `14k / 1M (1.4%)`）与 `omp.composer.send`（`submit`）/ `omp.composer.stop`（`interrupt`）。
 
 #### 4.5.3 `layer` 区域（浮层与模态面板）
