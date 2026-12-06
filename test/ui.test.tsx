@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import {
   callTodoMcp,
   createTestController,
@@ -51,6 +51,8 @@ import { SWARM_POSTS_LIST_PREFIX } from '../src/ui/SwarmBoardView';
 import { parseReadToolOutput } from '../src/ui/TranscriptView';
 
 const tempDirs: string[] = [];
+let prevXdgDataHome: string | undefined;
+let prevLocalAppData: string | undefined;
 
 function makeTempDir(): string {
   const dir = mkdtempSync(join(tmpdir(), 'oma-ui-test-'));
@@ -58,7 +60,20 @@ function makeTempDir(): string {
   return dir;
 }
 
+beforeEach(() => {
+  prevXdgDataHome = process.env['XDG_DATA_HOME'];
+  prevLocalAppData = process.env['LOCALAPPDATA'];
+  const dataRoot = makeTempDir();
+  process.env['XDG_DATA_HOME'] = dataRoot;
+  process.env['LOCALAPPDATA'] = dataRoot;
+});
+
 afterEach(() => {
+  if (prevXdgDataHome === undefined) delete process.env['XDG_DATA_HOME'];
+  else process.env['XDG_DATA_HOME'] = prevXdgDataHome;
+  if (prevLocalAppData === undefined) delete process.env['LOCALAPPDATA'];
+  else process.env['LOCALAPPDATA'] = prevLocalAppData;
+
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
     if (!dir) continue;
@@ -475,11 +490,10 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     expect(openMsg!.body['chat']).toBe(true);
     expect(openMsg!.body['font']).toBeUndefined();
 
-    // Before session/new finishes: editor must be sendable=false, typeahead=true, no prompt="> ", and focused on EDITOR_NODE_ID
     await waitFor(() => host.findWireNodes(n => n.id === EDITOR_NODE_ID).length > 0);
     const initialEd = host.findWireNodes(n => n.id === EDITOR_NODE_ID)[0]!;
     expect(initialEd.p?.['sendable']).toBe(false);
-    expect(initialEd.p?.['typeahead']).toBe(true);
+    expect(initialEd.p?.['typeahead']).toBe(false);
     expect(initialEd.p?.['prompt']).toBeUndefined();
     expect(host.getFocusOps()[0]).toBe(EDITOR_NODE_ID);
 
@@ -531,9 +545,10 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
 
     await waitFor(() =>
       host.allOps.some(
-        op => op[0] === 'set' && op[1] === EDITOR_NODE_ID && op[2]['sendable'] === true && op[2]['typeahead'] === false
+        op => op[0] === 'set' && op[1] === EDITOR_NODE_ID && op[2]['sendable'] === true
       )
     );
+    expect(replayWire(host).get(EDITOR_NODE_ID)?.p?.['typeahead']).toBe(false);
     const welcomeVersionNode = replayWire(host).get('main.welcome.lockup.mark.omp.welcome.version');
     expect(welcomeVersionNode?.p?.['spans']).toEqual([
       { t: expect.stringMatching(/^v\d+\.\d+\.\d+/), s: 'dim mono' },
@@ -7362,17 +7377,16 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
       }
     });
 
-    const basePreviewStore = new PreviewStore({ sessionsDir: join(tmp, 'sessions') });
+    const delayedPreviewStore = new PreviewStore({ sessionsDir: join(tmp, 'sessions') });
+    const baseSave = delayedPreviewStore.save.bind(delayedPreviewStore);
     let holdKeptSave = false;
-    const delayedPreviewStore = Object.assign(Object.create(Object.getPrototypeOf(basePreviewStore)), basePreviewStore, {
-      async save(input: Parameters<PreviewStore['save']>[0]): Promise<string> {
-        const savedPath = await basePreviewStore.save(input);
-        if (input.sessionId === 'sess-kept' && holdKeptSave) {
-          await releaseOldSave.promise;
-        }
-        return savedPath;
-      },
-    }) as PreviewStore;
+    delayedPreviewStore.save = async (input: Parameters<PreviewStore['save']>[0]): Promise<string> => {
+      const savedPath = await baseSave(input);
+      if (input.sessionId === 'sess-kept' && holdKeptSave) {
+        await releaseOldSave.promise;
+      }
+      return savedPath;
+    };
 
     const controller = new AppController({
       cli: parseCliArgs([]),
@@ -12694,6 +12708,7 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
       previewStore,
       configPath: join(tmp, 'config.toml'),
       agySettingsPath: join(tmp, 'agy-settings.json'),
+      dataDir: join(tmp, 'data'),
       now: () => clock,
       installSignals: false,
     });

@@ -802,7 +802,7 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
                 role="omp.queue.item"
                 align="center"
                 gap="sm"
-                title={kind === 'steering' ? 'Steering' : 'Queued · sends after current turn'}
+                title={kind === 'steering' ? 'Steering' : state.isReady ? 'Queued · sends after current turn' : 'Queued · sends once connected'}
               >
                 <icon
                   key="icon"
@@ -824,7 +824,7 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
                     role="omp.queue.count"
                   />
                 ) : null}
-                {kind === 'follow-up' ? (
+                {kind === 'follow-up' && state.isReady ? (
                   <row
                     key="steer"
                     role="omp.queue.edit"
@@ -924,7 +924,7 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
             decor={decor}
             ghost={ghost}
             sendable={state.isReady}
-            typeahead={state.connectionStatus !== 'ready'}
+            typeahead={false}
             placeholder={placeholder}
             maxLines={8}
             onEdit={ev => callbacks.onEdit(ev)}

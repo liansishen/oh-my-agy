@@ -292,6 +292,8 @@ export function computePickerData(
   nowMs = Date.now()
 ): ComputedPickerData {
   const query = picker.query.trim();
+  const cachedSubtitle =
+    state.controlsSource === 'cached' ? 'Cached · connecting…' : undefined;
 
   // -------------------------------------------------------------------------
   // 1. `/resume` — `omp` clean sidebar-less session picker (Tab toggles scope)
@@ -430,6 +432,7 @@ export function computePickerData(
 
     return {
       icon: 'history',
+      ...(picker.loading && items.length > 0 ? { subtitle: 'Cached · syncing sessions…' } : {}),
       size: 'lg',
       layout: 'cards',
       preview: 'side',
@@ -749,6 +752,14 @@ export function computePickerData(
       picker.kind === 'model'
         ? formatAutoCompactSummary(state.autoCompactOverrideRaw, state.usage?.size)
         : null;
+    const autoCompactSubtitle = autoCompact?.isOverride
+      ? `Auto-compact: ${autoCompact.compactLabel} (override)`
+      : undefined;
+    const modelSubtitle = isOrchestratorRole
+      ? cachedSubtitle
+      : cachedSubtitle && autoCompactSubtitle
+        ? `${cachedSubtitle} · ${autoCompactSubtitle}`
+        : (cachedSubtitle ?? autoCompactSubtitle);
 
     return {
       ...(isOrchestratorRole
@@ -758,9 +769,8 @@ export function computePickerData(
                 ? 'Orchestrator · Planner'
                 : 'Orchestrator · Executor',
           }
-        : autoCompact?.isOverride
-          ? { subtitle: `Auto-compact: ${autoCompact.compactLabel} (override)` }
-          : {}),
+        : {}),
+      ...(modelSubtitle ? { subtitle: modelSubtitle } : {}),
       icon: isOrchestratorRole ? 'plan' : 'cpu',
       size: 'md',
       layout: 'rows',
@@ -839,6 +849,7 @@ export function computePickerData(
 
     return {
       title: isOrch ? 'Thinking level · Planner' : 'Thinking level',
+      ...(cachedSubtitle ? { subtitle: cachedSubtitle } : {}),
       icon: 'brain',
       size: 'md',
       layout: 'rows',
@@ -895,6 +906,7 @@ export function computePickerData(
 
     return {
       title: 'Permission Mode',
+      ...(cachedSubtitle ? { subtitle: cachedSubtitle } : {}),
       icon: 'shield',
       size: 'md',
       layout: 'rows',
@@ -2086,7 +2098,7 @@ export function PickerView(props: PickerViewProps): JSX.Element {
       placeholder={data.placeholder}
       noun={data.noun}
       columns={data.columns}
-      state={picker.error ? 'error' : picker.loading ? 'loading' : 'ready'}
+      state={picker.error ? 'error' : picker.loading && data.items.length === 0 ? 'loading' : 'ready'}
       message={picker.error}
       empty={data.empty}
       total={data.items.length}
