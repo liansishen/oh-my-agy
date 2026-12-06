@@ -21,23 +21,28 @@ import {
   inferOrchestratorDefaultPlannerModel,
   isOrchestratorModelId,
   ORCHESTRATOR_PICKER_ID,
+  resolveModeSelection,
+  resolveModelSelection,
+  resolveThoughtLevel,
   resolveThoughtLevelsForModel,
   type SessionControlState,
 } from '../acp/model';
 import { normalizeDisplayPath } from '../acp/path';
-import type {
-  AuthMethod,
-  ConfigOption,
-  ConfigOptionChoice,
-  ElicitationCreateParams,
-  ElicitationCreateResult,
-  ImplementationInfo,
-  JsonRpcId,
-  PromptCapabilities,
-  SessionModeState,
-  SessionModelState,
-  SessionUpdate,
-  UnknownSessionUpdate,
+import {
+  flattenConfigOptionChoices,
+  isConfigOptionGroup,
+  type AuthMethod,
+  type ConfigOption,
+  type ConfigOptionChoice,
+  type ElicitationCreateParams,
+  type ElicitationCreateResult,
+  type ImplementationInfo,
+  type JsonRpcId,
+  type PromptCapabilities,
+  type SessionModeState,
+  type SessionModelState,
+  type SessionUpdate,
+  type UnknownSessionUpdate,
 } from '../acp/protocol';
 import type { SettingsPageId } from '../commands/handlers';
 import { CommandRegistry, fuzzyMatchText, type SlashCommandDef } from '../commands/registry';
@@ -46,6 +51,7 @@ import {
   type AgyOrchestratorSettings,
 } from '../config/agy_settings';
 import type { QueuedMessageBehavior, ToolDisplayMode } from '../config/config';
+import type { ModelCatalogCache } from '../config/model_cache';
 import { DraftEngine, type DraftEngineOptions } from '../editor/draft';
 import { InputHistory, type InputHistoryOptions } from '../editor/history';
 import {
@@ -465,6 +471,8 @@ export type ConnectionStatus =
   | 'crashed'
   | 'closing';
 
+export type ControlsSource = 'empty' | 'cached' | 'authoritative';
+
 export interface CrashBannerState {
   readonly message: string;
   readonly stderrTail: string;
@@ -554,7 +562,8 @@ export interface AppState {
   readonly models?: SessionModelState;
   readonly modes?: SessionModeState;
   readonly controls: SessionControlState;
-  /** Authoritative per-model thought_level options observed from ACP `configOptions` in this session. */
+  readonly controlsSource: ControlsSource;
+  /** Cached or authoritative per-model thought_level options observed from ACP `configOptions`. */
   readonly modelThoughtLevels: Readonly<Record<string, readonly ConfigOptionChoice[]>>;
   /** Persisted `agy` Orchestrator Planner / Executor configuration from `settings.json`. */
   readonly orchestratorSettings: AgyOrchestratorSettings;
@@ -670,6 +679,41 @@ function normalizeRecentModels(models: readonly string[] | undefined, max = MAX_
   return out;
 }
 
+function cloneConfigOption(opt: ConfigOption): ConfigOption {
+  return {
+    ...opt,
+    options: opt.options.map((entry) =>
+      isConfigOptionGroup(entry)
+        ? { ...entry, options: entry.options.map((c) => ({ ...c })) }
+        : { ...entry },
+    ),
+  };
+}
+
+function cloneModelState(models: SessionModelState): SessionModelState {
+  return {
+    currentModelId: models.currentModelId,
+    availableModels: models.availableModels.map((m) => ({ ...m })),
+  };
+}
+
+function cloneModeState(modes: SessionModeState): SessionModeState {
+  return {
+    currentModeId: modes.currentModeId,
+    availableModes: modes.availableModes.map((m) => ({ ...m })),
+  };
+}
+
+function cloneModelThoughtLevels(
+  map: Readonly<Record<string, readonly ConfigOptionChoice[]>>,
+): Record<string, readonly ConfigOptionChoice[]> {
+  const out: Record<string, readonly ConfigOptionChoice[]> = {};
+  for (const [modelId, choices] of Object.entries(map)) {
+    out[modelId] = choices.map((c) => ({ ...c }));
+  }
+  return out;
+}
+
 export class AppStore {
   readonly draft: DraftEngine;
   readonly history: InputHistory;
@@ -727,6 +771,7 @@ export class AppStore {
   private _models: SessionModelState | undefined;
   private _modes: SessionModeState | undefined;
   private _controls: SessionControlState;
+  private _controlsSource: ControlsSource = 'empty';
   private _modelThoughtLevels: Record<string, readonly ConfigOptionChoice[]> = {};
   private _orchestratorSettings: AgyOrchestratorSettings;
   private _terminalRows: number;
@@ -1296,6 +1341,7 @@ export class AppStore {
       ...(this._models ? { models: this._models } : {}),
       ...(this._modes ? { modes: this._modes } : {}),
       controls: this._controls,
+      controlsSource: this._controlsSource,
       modelThoughtLevels: this._modelThoughtLevels,
       orchestratorSettings: this._orchestratorSettings,
       terminalRows: this._terminalRows,
@@ -1474,14 +1520,32 @@ export class AppStore {
         this._sessionTitleSource = snapshot.titleSource ?? 'auto';
       }
     }
-    if (snapshot.configOptions !== undefined) {
-      this._configOptions = [...snapshot.configOptions];
-    }
-    if (snapshot.models !== undefined) {
-      this._models = snapshot.models;
-    }
-    if (snapshot.modes !== undefined) {
-      this._modes = snapshot.modes;
+    const hasControlData =
+      snapshot.configOptions !== undefined ||
+      snapshot.models !== undefined ||
+      snapshot.modes !== undefined;
+    if (hasControlData) {
+      if (this._controlsSource === 'cached') {
+        this._configOptions = snapshot.configOptions ? [...snapshot.configOptions] : [];
+        this._models = snapshot.models;
+        this._modes = snapshot.modes;
+      } else {
+        if (snapshot.configOptions !== undefined) {
+          this._configOptions = [...snapshot.configOptions];
+        }
+        if (snapshot.models !== undefined) {
+          this._models = snapshot.models;
+        }
+        if (snapshot.modes !== undefined) {
+          this._modes = snapshot.modes;
+        }
+      }
+      this._controlsSource = 'authoritative';
+    } else if (this._controlsSource === 'cached') {
+      this._configOptions = [];
+      this._models = undefined;
+      this._modes = undefined;
+      this._controlsSource = 'empty';
     }
     if (snapshot.tier !== undefined) {
       this._tier = snapshot.tier;
@@ -1491,9 +1555,200 @@ export class AppStore {
   }
 
   updateConfigOptions(configOptions: readonly ConfigOption[]): void {
+    if (this._controlsSource === 'cached') {
+      this._models = undefined;
+      this._modes = undefined;
+    }
+    this._controlsSource = 'authoritative';
     this._configOptions = [...configOptions];
     this.recomputeControls();
     this.emit();
+  }
+
+  hydrateCachedCatalog(
+    cache: ModelCatalogCache,
+    initialSelection?: {
+      readonly modelId?: string;
+      readonly thoughtLevel?: string;
+      readonly modeId?: string;
+    },
+  ): void {
+    if (this._controlsSource !== 'empty') {
+      return;
+    }
+    this._configOptions = cache.configOptions.map(cloneConfigOption);
+    this._models = cache.models ? cloneModelState(cache.models) : undefined;
+    this._modes = cache.modes ? cloneModeState(cache.modes) : undefined;
+    this._modelThoughtLevels = cloneModelThoughtLevels(cache.modelThoughtLevels);
+    this._controlsSource = 'cached';
+    if (cache.availableCommands && cache.availableCommands.length > 0) {
+      this.commands.setAcpCommands(cache.availableCommands);
+    }
+    this.recomputeControls();
+
+    if (initialSelection) {
+      let resolvedModelId: string | undefined;
+      let resolvedModelThought: string | undefined;
+      if (initialSelection.modelId?.trim()) {
+        const resolvedModel = resolveModelSelection(initialSelection.modelId, {
+          configOptions: this._configOptions,
+          models: this._models,
+          modes: this._modes,
+        });
+        if (resolvedModel) {
+          resolvedModelId = resolvedModel.modelId;
+          resolvedModelThought = resolvedModel.thoughtLevel;
+        }
+      }
+      let resolvedModeId: string | undefined;
+      if (initialSelection.modeId?.trim()) {
+        const resolvedMode = resolveModeSelection(initialSelection.modeId, {
+          configOptions: this._configOptions,
+          models: this._models,
+          modes: this._modes,
+        });
+        if (resolvedMode) {
+          resolvedModeId = resolvedMode.modeId;
+        }
+      }
+      const effectiveThought = initialSelection.thoughtLevel?.trim() || resolvedModelThought;
+      if (resolvedModelId || effectiveThought || resolvedModeId) {
+        this.applyProvisionalPatch({
+          ...(resolvedModelId ? { modelId: resolvedModelId } : {}),
+          ...(effectiveThought ? { thoughtLevel: effectiveThought } : {}),
+          ...(resolvedModeId ? { modeId: resolvedModeId } : {}),
+        });
+      }
+    }
+
+    this.emit();
+  }
+
+  applyProvisionalControlSelection(patch: {
+    readonly modelId?: string;
+    readonly thoughtLevel?: string;
+    readonly modeId?: string;
+  }): void {
+    if (this._controlsSource === 'empty' || this._sessionId !== null) {
+      return;
+    }
+    this.applyProvisionalPatch(patch);
+    this.emit();
+  }
+
+  clearControlsCatalog(): void {
+    this._configOptions = [];
+    this._models = undefined;
+    this._modes = undefined;
+    this._modelThoughtLevels = {};
+    this._controlsSource = 'empty';
+    this.commands.setAcpCommands([]);
+    this.recomputeControls();
+    this.emit();
+  }
+
+  private applyProvisionalPatch(patch: {
+    readonly modelId?: string;
+    readonly thoughtLevel?: string;
+    readonly modeId?: string;
+  }): void {
+    if (patch.modelId !== undefined) {
+      const targetModelId = patch.modelId;
+      const hasExplicitCachedLevels = Object.prototype.hasOwnProperty.call(
+        this._modelThoughtLevels,
+        targetModelId,
+      );
+      const nextThoughtChoices: readonly ConfigOptionChoice[] = hasExplicitCachedLevels
+        ? (this._modelThoughtLevels[targetModelId] ?? [])
+        : resolveThoughtLevelsForModel(
+            targetModelId,
+            this._controls,
+            this._modelThoughtLevels,
+          );
+
+      let hasModelOption = false;
+      this._configOptions = this._configOptions.map((opt) => {
+        if (opt.id === 'model' || opt.category === 'model') {
+          hasModelOption = true;
+          return { ...opt, currentValue: targetModelId };
+        }
+        return opt;
+      });
+      if (this._models) {
+        this._models = { ...this._models, currentModelId: targetModelId };
+      }
+
+      if (hasModelOption) {
+        if (nextThoughtChoices.length > 0) {
+          const desiredThought =
+            patch.thoughtLevel ?? this._controls.currentThoughtLevel ?? 'high';
+          const nextThoughtVal =
+            clampThoughtLevelForChoices(desiredThought, nextThoughtChoices) ??
+            nextThoughtChoices[0]!.value;
+          let updatedThoughtOption = false;
+          this._configOptions = this._configOptions.map((opt) => {
+            if (opt.id === 'thought_level' || opt.category === 'thought_level') {
+              updatedThoughtOption = true;
+              return {
+                ...opt,
+                currentValue: nextThoughtVal,
+                options: nextThoughtChoices.map((c) => ({ ...c })),
+              };
+            }
+            return opt;
+          });
+          if (!updatedThoughtOption) {
+            this._configOptions = [
+              ...this._configOptions,
+              {
+                id: 'thought_level',
+                name: 'Thought Level',
+                category: 'thought_level',
+                type: 'select',
+                currentValue: nextThoughtVal,
+                options: nextThoughtChoices.map((c) => ({ ...c })),
+              },
+            ];
+          }
+        } else {
+          this._configOptions = this._configOptions.filter(
+            (opt) => opt.id !== 'thought_level' && opt.category !== 'thought_level',
+          );
+        }
+      }
+    } else if (patch.thoughtLevel !== undefined) {
+      const thoughtOpt = this._configOptions.find(
+        (opt) => opt.id === 'thought_level' || opt.category === 'thought_level',
+      );
+      if (thoughtOpt) {
+        const resolved = resolveThoughtLevel(patch.thoughtLevel, this._configOptions);
+        const choices = flattenConfigOptionChoices(thoughtOpt);
+        const nextVal = resolved.ok
+          ? resolved.value
+          : clampThoughtLevelForChoices(patch.thoughtLevel, choices);
+        if (nextVal) {
+          this._configOptions = this._configOptions.map((opt) =>
+            opt.id === 'thought_level' || opt.category === 'thought_level'
+              ? { ...opt, currentValue: nextVal }
+              : opt,
+          );
+        }
+      }
+    }
+
+    if (patch.modeId !== undefined) {
+      const targetModeId = patch.modeId;
+      this._configOptions = this._configOptions.map((opt) =>
+        opt.id === 'mode' || opt.category === 'mode'
+          ? { ...opt, currentValue: targetModeId }
+          : opt,
+      );
+      if (this._modes) {
+        this._modes = { ...this._modes, currentModeId: targetModeId };
+      }
+    }
+
+    this.recomputeControls();
   }
 
   updateCurrentModelId(modelId: string): void {
@@ -1631,7 +1886,14 @@ export class AppStore {
   /**
    * Reset session-scoped state for `/new` or switching to another session.
    */
-  resetSessionState(options: { keepCommands?: boolean } = {}): void {
+  resetSessionState(
+    options: {
+      keepCommands?: boolean;
+      keepQueuedMessages?: boolean;
+      keepPendingAttachments?: boolean;
+      keepCompletion?: boolean;
+    } = {},
+  ): void {
     this._sessionId = null;
     if (this._sessionPhase === 'ready') {
       this._sessionPhase = 'none';
@@ -1644,9 +1906,15 @@ export class AppStore {
     this._sessionTitle = null;
     this._sessionTitleSource = null;
     this._isStreaming = false;
-    this._pendingAttachments = [];
-    this._queuedMessages = [];
-    this._completion = EMPTY_COMPLETION;
+    if (!options.keepPendingAttachments) {
+      this._pendingAttachments = [];
+    }
+    if (!options.keepQueuedMessages) {
+      this._queuedMessages = [];
+    }
+    if (!options.keepCompletion) {
+      this._completion = EMPTY_COMPLETION;
+    }
     this._swarmSnapshot = null;
     this._hasSwarmHint = false;
     this._swarmTriggeredInSession = false;
@@ -1671,13 +1939,25 @@ export class AppStore {
       models: this._models,
       modes: this._modes,
     });
-    if (this._controls.useConfigOptions && this._controls.currentModelId) {
-      this._modelThoughtLevels = {
-        ...this._modelThoughtLevels,
-        [this._controls.currentModelId]: this._controls.supportsThoughtLevel
-          ? [...this._controls.availableThoughtLevels]
-          : [],
-      };
+    if (this._controlsSource === 'authoritative' && this._sessionId !== null) {
+      if (this._controls.availableModels.length > 0) {
+        const validIds = new Set(this._controls.availableModels.map((c) => c.value));
+        const pruned: Record<string, readonly ConfigOptionChoice[]> = {};
+        for (const [modelId, levels] of Object.entries(this._modelThoughtLevels)) {
+          if (validIds.has(modelId)) {
+            pruned[modelId] = levels;
+          }
+        }
+        this._modelThoughtLevels = pruned;
+      }
+      if (this._controls.useConfigOptions && this._controls.currentModelId) {
+        this._modelThoughtLevels = {
+          ...this._modelThoughtLevels,
+          [this._controls.currentModelId]: this._controls.supportsThoughtLevel
+            ? [...this._controls.availableThoughtLevels]
+            : [],
+        };
+      }
     }
   }
 

@@ -917,7 +917,6 @@ describe('TranscriptStore & AppStore', () => {
   test('AppStore manages focus state machine, completion popup node IDs, dynamic configOptions, usage & toasts', () => {
     const app = new AppStore({ cwd: 'D:\\Projects\\oh-my-agy' });
 
-    // Initial state: editor focus, not ready yet (typeahead=true, sendable=false)
     expect(app.getState().isReady).toBe(false);
     expect(app.getState().focusMode).toBe('editor');
     expect(app.getState().desiredSurfaceFocus).toBe(EDITOR_NODE_ID);

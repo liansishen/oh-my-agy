@@ -48,6 +48,7 @@ import {
   isRequestPermissionRequest,
   type AcpIncomingRequest,
   type AuthMethod,
+  type AvailableCommand,
   type ContentBlock,
   type McpServerConfig,
   type SessionSummary,
@@ -84,6 +85,19 @@ import {
   type ToolDisplayMode,
 } from '../config/config';
 import {
+  buildModelCatalogCache,
+  buildSessionIndexCache,
+  clearModelCatalogCache,
+  clearSessionIndexCache,
+  extractBaselineControlDefaults,
+  loadModelCatalogCacheSync,
+  loadSessionIndexCache,
+  saveModelCatalogCache,
+  saveSessionIndexCache,
+  type BaselineControlDefaults,
+  type ModelCachePathOptions,
+} from '../config/model_cache';
+import {
   exportTranscriptMarkdown,
   fetchUsageQuota,
   listAgents,
@@ -102,6 +116,7 @@ import { EmbeddedTodoMcpServer, type TodoServerUpdateEvent } from '../mcp/todo_s
 import {
   getDataDir,
   PreviewStore,
+  resolveSessionRefSync,
   type PersistedSessionTodoState,
   type SessionAnchorRecord,
 } from '../preview/store';
@@ -585,6 +600,7 @@ interface InitialSessionOutcome {
   readonly todoProvider: TodoProvider;
   readonly sourceSessionId?: string;
   readonly anchorHint?: ResumeAnchorHint;
+  readonly preferSavedOverCli?: boolean;
 }
 
 interface CommittedSessionSnapshot {
@@ -624,6 +640,17 @@ type SessionLifecycle =
       readonly provider: TodoProvider;
     };
 
+interface PendingStartupControls {
+  modelId?: string;
+  thoughtLevel?: string;
+  modeId?: string;
+}
+
+interface PendingStartupResume {
+  readonly sessionId: string;
+  readonly meta?: ResumeSessionEntry;
+}
+
 export class AppController {
   readonly store: AppStore;
   readonly session: Session;
@@ -654,6 +681,7 @@ export class AppController {
   readonly #globalSkillsDir?: string;
   readonly #agentsGlobalSkillsDir?: string;
   readonly #dataDir?: string;
+  readonly #modelCacheDataDir: string;
   readonly #gitExec?: GitExecFn;
   readonly #backgroundDoneGraceMs: number;
   readonly #backgroundWakeupGraceMs: number;
@@ -714,6 +742,12 @@ export class AppController {
   #configWriteBlockedReason: string | null = null;
   #configVerifiedWritable = false;
   #configSaveChain: Promise<void> = Promise.resolve();
+  #modelCacheSaveChain: Promise<void> = Promise.resolve();
+  #sessionIndexSaveChain: Promise<void> = Promise.resolve();
+  #newSessionDefaults: BaselineControlDefaults | null = null;
+  #pendingStartupControls: PendingStartupControls | null = null;
+  #pendingStartupResume: PendingStartupResume | null = null;
+  #acpInitReady: { readonly client: AcpClient; readonly promise: Promise<void> } | null = null;
   #anchorSaveChains = new Map<string, Promise<void>>();
   #pickerLoadToken = 0;
   #usageQuotaLoadToken = 0;
@@ -770,6 +804,8 @@ export class AppController {
     this.#globalSkillsDir = options.globalSkillsDir;
     this.#agentsGlobalSkillsDir = options.agentsGlobalSkillsDir;
     this.#dataDir = options.dataDir;
+    this.#modelCacheDataDir =
+      options.dataDir ?? getDataDir(options.env ? { env: options.env } : {});
     this.#gitExec = options.gitExec;
     this.#backgroundDoneGraceMs = Math.max(
       0,
@@ -850,6 +886,7 @@ export class AppController {
       this.store.setBeeBlobs(initialBeeBlobs);
     }
     this.store.transcript.setPreferNativeSteps(this.#getEffectiveTodoProvider() === 'native');
+    this.#hydrateInitialModelCatalogCache();
 
     const ready = Promise.withResolvers<void>();
     this.readyPromise = ready.promise;
@@ -1032,7 +1069,6 @@ export class AppController {
       this.#registerSignals();
     }
 
-    // Initial render while ACP is initializing: editor has sendable=false, typeahead=true
     this.scheduler.renderNow();
     this.syncFocus(true);
     this.osc.reassertCursorHidden({ force: true });
@@ -1142,8 +1178,9 @@ export class AppController {
         if (this.#inFlightPrompts.size > 0) {
           await Promise.allSettled([...this.#inFlightPrompts.values()]);
         }
-        // Wait for any accepted serialized config and session anchor writes before exiting
         await this.#configSaveChain.catch(() => {});
+        await this.#modelCacheSaveChain.catch(() => {});
+        await this.#sessionIndexSaveChain.catch(() => {});
         await Promise.all([...this.#anchorSaveChains.values()]);
 
         // 4. Stop background schedulers/indexers
@@ -1187,7 +1224,13 @@ export class AppController {
       spawn: this.#acpSpawn,
       closeTimeoutMs: 500,
       onUpdate: params => {
-        if (this.#acpClient !== client) return;
+        if (
+          this.#acpClient !== client ||
+          this.#logoutInFlightClient === client ||
+          this.store.getState().connectionStatus === 'auth_required'
+        ) {
+          return;
+        }
         this.#handleAcpUpdate(params);
       },
       onServerRequest: req => {
@@ -1328,7 +1371,11 @@ export class AppController {
     this.#awaitingPromptSend = false;
     this.#drainingQueue = false;
     this.#turnCancelRequested = false;
-    const clearedQueueCount = this.store.getState().queuedMessages.length;
+    const prevState = this.store.getState();
+    const isInitializing = prevState.connectionStatus === 'initializing';
+    const clearedQueueCount = isInitializing ? 0 : prevState.queuedMessages.length;
+    const preserveStartupCompletion =
+      isInitializing && mode === 'creating' && prevState.completion.open;
 
     this.#lifecycle =
       mode === 'replaying'
@@ -1348,7 +1395,12 @@ export class AppController {
             snapshotApplied: false,
           };
 
-    this.store.resetSessionState({ keepCommands: true });
+    this.store.resetSessionState({
+      keepCommands: true,
+      keepQueuedMessages: isInitializing,
+      keepPendingAttachments: isInitializing,
+      keepCompletion: preserveStartupCompletion,
+    });
     if (clearedQueueCount > 0) {
       this.store.pushToast(
         `Cleared ${clearedQueueCount} queued message${clearedQueueCount === 1 ? '' : 's'} from previous session`,
@@ -1404,6 +1456,8 @@ export class AppController {
     const client = this.#createAcpClient();
     this.#acpClient = client;
     this.#acpClientAlive = true;
+    const initGate = Promise.withResolvers<void>();
+    this.#acpInitReady = { client, promise: initGate.promise };
     const bootstrapSeq = ++this.#bootstrapSeq;
     const isBootstrapActive = (): boolean =>
       !this.#shuttingDown &&
@@ -1423,6 +1477,7 @@ export class AppController {
           },
         },
       });
+      initGate.resolve();
       if (!isBootstrapActive()) return;
       this.#authMethods = initRes.authMethods ?? [];
       const prevAgentVersion = this.store.getState().agentVersion;
@@ -1449,22 +1504,122 @@ export class AppController {
         return;
       }
 
-      if (initialOutcome.kind === 'new') {
-        await this.#applyInitialPreferences(client, initialOutcome, Boolean(retrySessionId));
-        if (!isBootstrapActive() || initialOutcome.epoch !== this.#lifecycle.epoch) {
-          return;
+      let finalOutcome: InitialSessionOutcome = initialOutcome;
+      let resumedQueuedSession = false;
+
+      while (this.#pendingStartupResume) {
+        const pendingResume = this.#pendingStartupResume;
+        this.#pendingStartupResume = null;
+        if (this.store.getState().sessionId === pendingResume.sessionId) {
+          continue;
         }
-        const readySessionId = this.store.getState().sessionId;
-        if (!readySessionId) return;
-        this.#commitActiveTodoSessionRoute(
-          initialOutcome.epoch,
-          readySessionId,
-          client,
-          initialOutcome.todoProvider
-        );
-      } else if (!this.store.getState().sessionId) {
+
+        const throwawaySessionId = this.store.getState().sessionId;
+        if (throwawaySessionId) {
+          await client.closeSession(throwawaySessionId).catch(() => {});
+        }
+        if (!isBootstrapActive()) return;
+        if (throwawaySessionId) {
+          this.#todoServer?.clearSession(throwawaySessionId);
+        }
+
+        const targetCwd =
+          pendingResume.meta?.cwd && !sameDir(pendingResume.meta.cwd, this.store.getState().cwd)
+            ? normalizeDisplayPath(pendingResume.meta.cwd)
+            : this.store.getState().cwd;
+        const anchorHint: ResumeAnchorHint | undefined = pendingResume.meta
+          ? {
+              ...(pendingResume.meta.title ? { title: pendingResume.meta.title } : {}),
+              ...(pendingResume.meta.model ? { model: pendingResume.meta.model } : {}),
+              ...(pendingResume.meta.thoughtLevel
+                ? { thoughtLevel: pendingResume.meta.thoughtLevel }
+                : {}),
+              ...(pendingResume.meta.mode ? { mode: pendingResume.meta.mode } : {}),
+            }
+          : undefined;
+        const hasAnchorHint = anchorHint !== undefined && Object.keys(anchorHint).length > 0;
+
+        try {
+          const loadedProvider = await this.#loadSessionWithReplay(
+            client,
+            pendingResume.sessionId,
+            targetCwd,
+            pendingResume.meta?.title,
+            undefined,
+            {
+              ...(hasAnchorHint ? { anchorHint } : {}),
+              startupBootstrapActive: isBootstrapActive,
+            }
+          );
+          if (!isBootstrapActive() || !loadedProvider) {
+            return;
+          }
+          finalOutcome = {
+            kind: 'resumed',
+            epoch: this.#lifecycle.epoch,
+            todoProvider: loadedProvider,
+            preferSavedOverCli: true,
+            ...(hasAnchorHint ? { anchorHint } : {}),
+          };
+          resumedQueuedSession = true;
+          this.store.pushToast(
+            `Resumed session ${pendingResume.meta?.title || pendingResume.sessionId.slice(0, 8)}`,
+            'info',
+            { ttl: 2500 }
+          );
+        } catch (err) {
+          if (!isBootstrapActive()) return;
+          if (err instanceof AcpRpcError && err.isAuthRequired()) {
+            throw err;
+          }
+          const isNotFound = err instanceof AcpRpcError && err.isSessionNotFound();
+          if (isNotFound) {
+            void this.#deleteSessionAnchor(pendingResume.sessionId).catch(() => {});
+          }
+          const label = pendingResume.meta?.title || pendingResume.sessionId.slice(0, 8);
+          this.store.pushToast(
+            isNotFound
+              ? `Session ${label} not found (deleted or belongs to another Antigravity app); starting a new session.`
+              : `Failed to resume queued session ${label}; starting a new session.`,
+            'warning'
+          );
+          const fallbackOutcome = await this.#createInitialNewSession(client, isBootstrapActive);
+          if (
+            !fallbackOutcome ||
+            !isBootstrapActive() ||
+            fallbackOutcome.epoch !== this.#lifecycle.epoch
+          ) {
+            return;
+          }
+          finalOutcome = fallbackOutcome;
+          resumedQueuedSession = false;
+        }
+      }
+
+      if (!isBootstrapActive() || finalOutcome.epoch !== this.#lifecycle.epoch) {
         return;
       }
+      await this.#applyInitialPreferences(
+        client,
+        finalOutcome,
+        Boolean(finalOutcome.preferSavedOverCli)
+      );
+      if (!isBootstrapActive() || finalOutcome.epoch !== this.#lifecycle.epoch) {
+        return;
+      }
+      const readySessionId = this.store.getState().sessionId;
+      if (!readySessionId) {
+        return;
+      }
+      if (finalOutcome.kind === 'new') {
+        this.#commitActiveTodoSessionRoute(
+          finalOutcome.epoch,
+          readySessionId,
+          client,
+          finalOutcome.todoProvider
+        );
+      }
+      const activeEpoch = finalOutcome.epoch;
 
       this.store.markSessionReady();
       this.#restoreOscAfterBlock();
@@ -1474,20 +1629,27 @@ export class AppController {
         this.#shuttingDown ||
         bootstrapSeq !== this.#bootstrapSeq ||
         !this.#isAcpClientLive(client) ||
-        initialOutcome.epoch !== this.#lifecycle.epoch
+        activeEpoch !== this.#lifecycle.epoch
       ) {
         return;
       }
 
-      // Flush ready frame (`sendable={true} typeahead={false}`)
       this.scheduler.renderNow();
       this.syncFocus();
 
       if (!retrySessionId) {
-        if (this.#cli.sessions) {
+        if (this.#cli.sessions && !resumedQueuedSession) {
           await this.#openPicker('resume', '');
         } else if (this.#cli.initialPrompt) {
           await this.submitInput(this.#cli.initialPrompt);
+        }
+      }
+
+      if (this.store.getState().queuedMessages.length > 0) {
+        this.#turnCancelRequested = false;
+        const readySid = this.store.getState().sessionId;
+        if (readySid) {
+          void this.#drainNextQueuedMessage(activeEpoch, readySid);
         }
       }
     } catch (err) {
@@ -1505,6 +1667,9 @@ export class AppController {
       }
       this.#resetLifecycleToIdle();
       if (err instanceof AcpRpcError && err.isAuthRequired()) {
+        this.#pendingStartupControls = null;
+        this.#pendingStartupResume = null;
+        this.store.clearQueuedMessages();
         this.osc.setStatusBlocked('auth');
         this.store.setAuthRequired({
           message: err.message || 'Please log in to Antigravity before starting a session.',
@@ -1514,6 +1679,10 @@ export class AppController {
         return;
       }
 
+      const restoredOnCrash = this.store.clearQueuedMessages();
+      if (restoredOnCrash.length > 0) {
+        this.#restoreQueuedMessagesToEditor(restoredOnCrash);
+      }
       const msg = err instanceof Error ? err.message : String(err);
       this.osc.setStatusError();
       this.store.setCrashError({
@@ -1521,6 +1690,8 @@ export class AppController {
         stderrTail: client.getStderrTail(),
       });
       this.scheduler.renderNow();
+    } finally {
+      initGate.resolve();
     }
   }
 
@@ -1539,12 +1710,17 @@ export class AppController {
           cwd,
           undefined,
           undefined,
-          { startupPreferences: { preferSavedOverCli: true, isBootstrapActive } }
+          { startupBootstrapActive: isBootstrapActive }
         );
         if (!isBootstrapActive() || !loadedProvider) {
           return null;
         }
-        return { kind: 'resumed', epoch: this.#lifecycle.epoch, todoProvider: loadedProvider };
+        return {
+          kind: 'resumed',
+          epoch: this.#lifecycle.epoch,
+          todoProvider: loadedProvider,
+          preferSavedOverCli: true,
+        };
       } catch (err) {
         if (!isBootstrapActive()) return null;
         if (err instanceof AcpRpcError && err.isAuthRequired()) {
@@ -1603,6 +1779,7 @@ export class AppController {
                 modes: forked.modes,
                 ...(forkedTier ? { tier: forkedTier } : {}),
               });
+              this.#onAuthoritativeControlsUpdated();
               this.#drainPendingNewSessionUpdates(forked.sessionId, forkEpoch);
               this.#bindSessionMetrics(forked.sessionId);
 
@@ -1611,12 +1788,9 @@ export class AppController {
                 epoch: forkEpoch,
                 todoProvider: sessionTodoProvider,
                 sourceSessionId: target.sessionId,
+                preferSavedOverCli: false,
                 ...(Object.keys(anchorHint).length > 0 ? { anchorHint } : {}),
               };
-              await this.#applyInitialPreferences(client, forkOutcome, false);
-              if (!isBootstrapActive() || forkEpoch !== this.#lifecycle.epoch) {
-                return null;
-              }
               this.#commitActiveTodoSessionRoute(
                 forkEpoch,
                 forked.sessionId,
@@ -1677,7 +1851,7 @@ export class AppController {
               undefined,
               {
                 ...(Object.keys(anchorHint).length > 0 ? { anchorHint } : {}),
-                startupPreferences: { preferSavedOverCli: false, isBootstrapActive },
+                startupBootstrapActive: isBootstrapActive,
               }
             );
             if (!isBootstrapActive() || !loadedProvider) {
@@ -1687,6 +1861,7 @@ export class AppController {
               kind: 'resumed',
               epoch: this.#lifecycle.epoch,
               todoProvider: loadedProvider,
+              preferSavedOverCli: false,
               ...(Object.keys(anchorHint).length > 0 ? { anchorHint } : {}),
             };
           } catch (err) {
@@ -1725,12 +1900,17 @@ export class AppController {
             cwd,
             latest.title ?? undefined,
             undefined,
-            { startupPreferences: { preferSavedOverCli: false, isBootstrapActive } }
+            { startupBootstrapActive: isBootstrapActive }
           );
           if (!isBootstrapActive() || !loadedProvider) {
             return null;
           }
-          return { kind: 'resumed', epoch: this.#lifecycle.epoch, todoProvider: loadedProvider };
+          return {
+            kind: 'resumed',
+            epoch: this.#lifecycle.epoch,
+            todoProvider: loadedProvider,
+            preferSavedOverCli: false,
+          };
         }
       } catch (err) {
         if (!isBootstrapActive()) return null;
@@ -1741,7 +1921,15 @@ export class AppController {
       }
     }
 
+    return this.#createInitialNewSession(client, isBootstrapActive);
+  }
+
+  async #createInitialNewSession(
+    client: AcpClient,
+    isBootstrapActive: () => boolean
+  ): Promise<InitialSessionOutcome | null> {
     if (!isBootstrapActive()) return null;
+    const cwd = this.store.getState().cwd;
     const createEpoch = this.#beginSessionTransition('creating');
     const { todoProvider: sessionTodoProvider, ...bootstrapOptions } =
       this.#buildSessionBootstrapOptions(createEpoch, client);
@@ -1759,6 +1947,11 @@ export class AppController {
         return null;
       }
       const createdTier = client.currentTier ?? extractSessionTier(created._meta);
+      this.#newSessionDefaults = extractBaselineControlDefaults({
+        configOptions: created.configOptions,
+        models: created.models,
+        modes: created.modes,
+      });
       this.store.applySessionSnapshot({
         sessionId: created.sessionId,
         cwd,
@@ -1767,6 +1960,7 @@ export class AppController {
         modes: created.modes,
         ...(createdTier ? { tier: createdTier } : {}),
       });
+      this.#onAuthoritativeControlsUpdated();
       this.#drainPendingNewSessionUpdates(created.sessionId, createEpoch);
       this.#syncTerminalTitle();
       this.#bindSessionMetrics(created.sessionId);
@@ -1860,10 +2054,7 @@ export class AppController {
     options?: {
       readonly restoreSavedControls?: boolean;
       readonly anchorHint?: ResumeAnchorHint;
-      readonly startupPreferences?: {
-        readonly preferSavedOverCli: boolean;
-        readonly isBootstrapActive: () => boolean;
-      };
+      readonly startupBootstrapActive?: () => boolean;
       readonly todoProviderOverride?: TodoProvider;
     }
   ): Promise<TodoProvider | null> {
@@ -1880,8 +2071,7 @@ export class AppController {
     const isLoadAborted = (): boolean =>
       this.#shuttingDown ||
       loadEpoch !== this.#lifecycle.epoch ||
-      (options?.startupPreferences !== undefined &&
-        !options.startupPreferences.isBootstrapActive());
+      (options?.startupBootstrapActive !== undefined && !options.startupBootstrapActive());
     const abortLoadIfNeeded = (): boolean => {
       if (!isLoadAborted()) return false;
       if (loadEpoch === this.#lifecycle.epoch) {
@@ -1923,6 +2113,7 @@ export class AppController {
         modes: loaded.modes,
         ...(loadedTier ? { tier: loadedTier } : {}),
       });
+      this.#onAuthoritativeControlsUpdated();
 
       this.#bindSessionMetrics(loaded.sessionId, false);
       await this.#syncSessionMetricsFromTranscript();
@@ -1931,22 +2122,7 @@ export class AppController {
         throw new Error('ACP connection closed during session restore');
       }
 
-      if (options?.startupPreferences) {
-        await this.#applyInitialPreferences(
-          client,
-          {
-            kind: 'resumed',
-            epoch: loadEpoch,
-            todoProvider: sessionTodoProvider,
-            ...(options.anchorHint ? { anchorHint: options.anchorHint } : {}),
-          },
-          options.startupPreferences.preferSavedOverCli
-        );
-        if (abortLoadIfNeeded()) return null;
-        if (!this.#isAcpClientLive(client)) {
-          throw new Error('ACP connection closed during session restore');
-        }
-      } else if (options?.restoreSavedControls) {
+      if (options?.restoreSavedControls) {
         const savedControls = await this.#resolveResumedSessionControls(
           loaded.sessionId,
           options.anchorHint
@@ -1958,6 +2134,8 @@ export class AppController {
         if (savedControls) {
           await this.#applySessionControls(client, loaded.sessionId, savedControls, loadEpoch, {
             clampInvalidThought: true,
+            requireExactMode: true,
+            reportControlFailures: true,
             toastFailurePrefix: 'Failed to carry over',
           });
           if (abortLoadIfNeeded()) return null;
@@ -2101,89 +2279,259 @@ export class AppController {
     const sessionId = this.store.getState().sessionId;
     if (!sessionId) return;
 
-    if (outcome.kind === 'new') {
-      await this.#applySessionControls(
-        client,
-        sessionId,
-        {
-          modelId: this.#cli.model?.trim() || this.#config.default_model?.trim() || null,
-          thoughtLevel: this.#cli.thought?.trim() || this.#config.default_thought?.trim() || null,
-          modeId: this.#cli.mode?.trim() || this.#config.default_mode?.trim() || null,
-        },
-        outcome.epoch,
-        { allowFuzzyModel: true, toastFailurePrefix: 'Failed to apply initial' }
-      );
-      return;
-    }
+    const pending = this.#pendingStartupControls;
+    this.#pendingStartupControls = null;
 
-    const saved = await this.#resolveResumedSessionControls(
-      outcome.sourceSessionId ?? sessionId,
-      outcome.anchorHint
-    );
-    if (
+    const isStale = (): boolean =>
       this.#shuttingDown ||
       !this.#isAcpClientLive(client) ||
-      outcome.epoch !== this.#lifecycle.epoch
-    ) {
-      return;
-    }
+      outcome.epoch !== this.#lifecycle.epoch;
+
+    const resolveExactAuthoritativeModel = (rawModelId: string) => {
+      const s = this.store.getState();
+      if (s.controls.availableModels.length === 0) return null;
+      const resolved = resolveModelSelection(rawModelId, {
+        configOptions: [...s.configOptions],
+        models: s.models,
+        modes: s.modes,
+      });
+      if (
+        !resolved ||
+        resolved.matchKind === 'fuzzy_config_model' ||
+        resolved.matchKind === 'legacy_fuzzy'
+      ) {
+        return null;
+      }
+      return resolved;
+    };
+
+    const resolveExactAuthoritativeMode = (rawModeId: string) => {
+      const s = this.store.getState();
+      const lower = rawModeId.trim().toLowerCase();
+      if (
+        !lower ||
+        !s.controls.availableModes.some(
+          m => m.value.toLowerCase() === lower || m.name.toLowerCase() === lower
+        )
+      ) {
+        return null;
+      }
+      return resolveModeSelection(rawModeId, {
+        configOptions: [...s.configOptions],
+        models: s.models,
+        modes: s.modes,
+      });
+    };
+
+    const saved =
+      outcome.kind === 'resumed'
+        ? await this.#resolveResumedSessionControls(
+            outcome.sourceSessionId ?? sessionId,
+            outcome.anchorHint
+          )
+        : null;
+    if (isStale()) return;
 
     const cliModel = preferSavedOverCli ? '' : (this.#cli.model?.trim() || '');
     const cliThought = preferSavedOverCli ? '' : (this.#cli.thought?.trim() || '');
     const cliMode = preferSavedOverCli ? '' : (this.#cli.mode?.trim() || '');
 
-    if (cliModel) {
-      await this.#applySessionControls(
-        client,
-        sessionId,
-        {
-          modelId: cliModel,
-          thoughtLevel: cliThought || this.#config.default_thought?.trim() || null,
-        },
-        outcome.epoch,
-        { allowFuzzyModel: true, toastFailurePrefix: 'Failed to apply initial' }
-      );
-    } else if (saved?.modelId || saved?.thoughtLevel) {
-      await this.#applySessionControls(
-        client,
-        sessionId,
-        { modelId: saved.modelId, thoughtLevel: cliThought || saved.thoughtLevel },
-        outcome.epoch,
-        { clampInvalidThought: true, toastFailurePrefix: 'Failed to carry over' }
-      );
+    const applyStartupFallbackModelAndThought = async (
+      overrideThought?: string,
+      clampThought = false
+    ): Promise<void> => {
+      if (outcome.kind === 'new') {
+        await this.#applySessionControls(
+          client,
+          sessionId,
+          {
+            modelId: this.#cli.model?.trim() || this.#config.default_model?.trim() || null,
+            thoughtLevel:
+              overrideThought ||
+              this.#cli.thought?.trim() ||
+              this.#config.default_thought?.trim() ||
+              null,
+          },
+          outcome.epoch,
+          {
+            allowFuzzyModel: true,
+            ...(clampThought ? { clampInvalidThought: true } : {}),
+            toastFailurePrefix: 'Failed to apply initial',
+          }
+        );
+        return;
+      }
+
+      const effectiveThought = overrideThought || cliThought;
+      if (cliModel) {
+        await this.#applySessionControls(
+          client,
+          sessionId,
+          {
+            modelId: cliModel,
+            thoughtLevel: effectiveThought || this.#config.default_thought?.trim() || null,
+          },
+          outcome.epoch,
+          {
+            allowFuzzyModel: true,
+            ...(clampThought ? { clampInvalidThought: true } : {}),
+            toastFailurePrefix: 'Failed to apply initial',
+          }
+        );
+      } else if (saved?.modelId || saved?.thoughtLevel) {
+        await this.#applySessionControls(
+          client,
+          sessionId,
+          { modelId: saved.modelId, thoughtLevel: effectiveThought || saved.thoughtLevel },
+          outcome.epoch,
+          {
+            clampInvalidThought: true,
+            reportControlFailures: true,
+            toastFailurePrefix: 'Failed to carry over',
+          }
+        );
+      } else {
+        await this.#applySessionControls(
+          client,
+          sessionId,
+          {
+            modelId: this.#config.default_model?.trim() || null,
+            thoughtLevel: effectiveThought || this.#config.default_thought?.trim() || null,
+          },
+          outcome.epoch,
+          {
+            allowFuzzyModel: true,
+            ...(clampThought ? { clampInvalidThought: true } : {}),
+            toastFailurePrefix: 'Failed to apply initial',
+          }
+        );
+      }
+    };
+
+    const applyStartupFallbackMode = async (): Promise<void> => {
+      if (outcome.kind === 'new') {
+        const fallbackMode = this.#cli.mode?.trim() || this.#config.default_mode?.trim() || null;
+        if (fallbackMode) {
+          await this.#applySessionControls(
+            client,
+            sessionId,
+            { modeId: fallbackMode },
+            outcome.epoch,
+            { toastFailurePrefix: 'Failed to apply initial' }
+          );
+        }
+        return;
+      }
+
+      if (cliMode) {
+        await this.#applySessionControls(
+          client,
+          sessionId,
+          { modeId: cliMode },
+          outcome.epoch,
+          { toastFailurePrefix: 'Failed to apply initial' }
+        );
+      } else if (saved?.modeId) {
+        await this.#applySessionControls(
+          client,
+          sessionId,
+          { modeId: saved.modeId },
+          outcome.epoch,
+          {
+            requireExactMode: true,
+            reportControlFailures: true,
+            toastFailurePrefix: 'Failed to carry over',
+          }
+        );
+      } else if (this.#config.default_mode?.trim()) {
+        await this.#applySessionControls(
+          client,
+          sessionId,
+          { modeId: this.#config.default_mode.trim() },
+          outcome.epoch,
+          { toastFailurePrefix: 'Failed to apply initial' }
+        );
+      }
+    };
+
+    if (pending?.modelId) {
+      const exactPendingModel = resolveExactAuthoritativeModel(pending.modelId);
+      if (exactPendingModel) {
+        const res = await this.#applySessionControls(
+          client,
+          sessionId,
+          {
+            modelId: exactPendingModel.modelId,
+            thoughtLevel: pending.thoughtLevel || exactPendingModel.thoughtLevel || null,
+          },
+          outcome.epoch,
+          {
+            allowFuzzyModel: false,
+            clampInvalidThought: true,
+            reportControlFailures: true,
+            toastFailurePrefix: 'Failed to apply pre-selected',
+          }
+        );
+        if (isStale()) return;
+        if (res.modelApplied && res.appliedModelId) {
+          const updatedRecent = this.store.recordRecentModel(res.appliedModelId);
+          this.#config = {
+            ...this.#config,
+            recent_models: [...updatedRecent],
+          };
+          void this.#saveConfigSafe();
+        }
+      } else {
+        await applyStartupFallbackModelAndThought();
+        if (isStale()) return;
+        const fallbackLabel =
+          this.store.getState().controls.currentModelName ??
+          this.store.getState().controls.currentModelId ??
+          'server default';
+        this.store.pushToast(
+          `Pre-selected model "${pending.modelId}" is no longer available; using ${fallbackLabel}`,
+          'warning',
+          { ttl: 3500 }
+        );
+      }
     } else {
-      await this.#applySessionControls(
-        client,
-        sessionId,
-        {
-          modelId: this.#config.default_model?.trim() || null,
-          thoughtLevel: cliThought || this.#config.default_thought?.trim() || null,
-        },
-        outcome.epoch,
-        { allowFuzzyModel: true, toastFailurePrefix: 'Failed to apply initial' }
+      await applyStartupFallbackModelAndThought(
+        pending?.thoughtLevel,
+        Boolean(pending?.thoughtLevel)
       );
     }
 
-    if (
-      this.#shuttingDown ||
-      !this.#isAcpClientLive(client) ||
-      outcome.epoch !== this.#lifecycle.epoch
-    ) {
-      return;
-    }
+    if (isStale()) return;
 
-    if (cliMode) {
-      await this.#applyMode(cliMode, true);
-    } else if (saved?.modeId) {
-      await this.#applySessionControls(
-        client,
-        sessionId,
-        { modeId: saved.modeId },
-        outcome.epoch,
-        { clampInvalidThought: true, toastFailurePrefix: 'Failed to carry over' }
-      );
-    } else if (this.#config.default_mode?.trim()) {
-      await this.#applyMode(this.#config.default_mode.trim(), true);
+    if (pending?.modeId) {
+      const exactPendingMode = resolveExactAuthoritativeMode(pending.modeId);
+      if (exactPendingMode) {
+        await this.#applySessionControls(
+          client,
+          sessionId,
+          { modeId: exactPendingMode.modeId },
+          outcome.epoch,
+          {
+            requireExactMode: true,
+            reportControlFailures: true,
+            toastFailurePrefix: 'Failed to apply pre-selected',
+          }
+        );
+      } else {
+        await applyStartupFallbackMode();
+        if (isStale()) return;
+        const fallbackModeLabel =
+          this.store.getState().controls.currentModeName ??
+          this.store.getState().controls.currentModeId ??
+          'default';
+        this.store.pushToast(
+          `Pre-selected mode "${pending.modeId}" is no longer available; using ${fallbackModeLabel}`,
+          'warning',
+          { ttl: 3500 }
+        );
+      }
+    } else {
+      await applyStartupFallbackMode();
     }
   }
 
@@ -2273,6 +2621,19 @@ export class AppController {
     }
 
     const isReplaying = this.store.getState().isReplaying;
+    if (outcome.configOptions) {
+      this.#persistModelCatalogCache();
+      if (!isReplaying) {
+        this.#syncOpenControlUiAfterCatalogUpdate();
+      }
+    }
+    if (outcome.availableCommands) {
+      this.#persistModelCatalogCache();
+      if (this.store.getState().completion.open) {
+        this.#refreshCompletion();
+        this.scheduler.renderNow();
+      }
+    }
     const update = params.update;
 
     if (!isReplaying) {
@@ -4294,20 +4655,17 @@ export class AppController {
       dispatched.isCommand &&
       (pendingAttachments.length === 0 || dispatched.action.type === 'passthrough_prompt')
     ) {
+      const isPassthrough = dispatched.action.type === 'passthrough_prompt';
       const passthroughSuppressed = isolated
         ? new Set<string>()
         : new Set(this.#suppressedMentionPaths);
-      if (!isolated) {
-        this.store.draft.reset();
-        if (dispatched.action.type === 'passthrough_prompt') {
-          if (pendingAttachments.length > 0) {
-            this.store.clearAttachments();
-          }
-          this.#suppressedMentionPaths.clear();
+      if (!isPassthrough) {
+        if (!isolated) {
+          this.store.draft.reset();
         }
+        void this.store.history.push(text, this.store.getState().cwd);
+        this.scheduler.renderNow();
       }
-      void this.store.history.push(text, this.store.getState().cwd);
-      this.scheduler.renderNow();
       await executeCommandAction(
         dispatched.action,
         this.#commandExecutor({
@@ -4515,6 +4873,35 @@ export class AppController {
   ): Promise<void> {
     const client = this.#acpClient;
     const state = this.store.getState();
+    const preserveDraft = options.preserveDraft === true;
+    const requestedMode: PromptDeliveryMode = options.mode ?? 'auto';
+    const suppressedMentions = options.suppressedMentions
+      ? new Set(options.suppressedMentions)
+      : preserveDraft
+        ? new Set<string>()
+        : new Set(this.#suppressedMentionPaths);
+
+    if (state.connectionStatus === 'initializing') {
+      this.#turnCancelRequested = false;
+      this.store.enqueueMessage({
+        text,
+        attachments,
+        suppressedMentions: [...suppressedMentions],
+        mode: 'follow-up',
+        front: false,
+      });
+      if (!preserveDraft) {
+        this.store.draft.reset();
+        this.store.clearAttachments();
+        this.#suppressedMentionPaths.clear();
+      }
+      if (text.length > 0) {
+        void this.store.history.push(text, state.cwd);
+      }
+      this.#refreshTray(false);
+      this.scheduler.renderNow();
+      return;
+    }
 
     if (!client || !this.#isAcpClientLive(client) || !state.isReady || !state.sessionId) {
       this.store.pushToast(
@@ -4529,14 +4916,6 @@ export class AppController {
       this.scheduler.renderNow();
       return;
     }
-
-    const preserveDraft = options.preserveDraft === true;
-    const requestedMode: PromptDeliveryMode = options.mode ?? 'auto';
-    const suppressedMentions = options.suppressedMentions
-      ? new Set(options.suppressedMentions)
-      : preserveDraft
-        ? new Set<string>()
-        : new Set(this.#suppressedMentionPaths);
 
     const isTurnInFlight =
       state.isStreaming ||
@@ -5192,6 +5571,7 @@ export class AppController {
   }
 
   async #promoteQueuedMessage(id: string): Promise<void> {
+    if (!this.store.getState().isReady) return;
     const item = this.store.removeQueuedMessage(id);
     if (!item) return;
     this.#refreshTray(false);
@@ -6199,67 +6579,94 @@ export class AppController {
         });
 
       let previewMapReady: Map<string, SessionAnchorRecord> | null = null;
+      let initialCachedEntries: readonly ResumeSessionEntry[] = [];
+      let latestPartialRemote: readonly SessionSummary[] | null = null;
 
-      // Immediately capture rejection on the concurrent remote list request so a fast failure
-      // while local previews are still reading — or after the picker closes — never produces
-      // an `unhandledRejection`.
-      const remoteResultPromise = client
-        .listAllSessions({
-          onPage: partialRemote => {
-            if (isStale() || !previewMapReady) return;
-            const partialMerged = mergeWithPreviews(partialRemote, previewMapReady);
-            this.store.setResumeSessions(partialMerged, { loading: true });
-            const partialState = this.store.getState();
-            if (partialState.picker) {
-              const computed = computePickerData(
-                partialState,
-                partialState.picker,
-                this.store.traffic.list(),
-                this.#now()
+      const combinePartialWithCached = (
+        partialRemote: readonly SessionSummary[],
+        previewMap: ReadonlyMap<string, SessionAnchorRecord>,
+      ): ResumeSessionEntry[] => {
+        const partialMerged = mergeWithPreviews(partialRemote, previewMap);
+        if (initialCachedEntries.length === 0) {
+          return partialMerged;
+        }
+        const seenIds = new Set(partialMerged.map(entry => entry.sessionId));
+        const unseenCached = initialCachedEntries.filter(entry => !seenIds.has(entry.sessionId));
+        return unseenCached.length > 0 ? [...partialMerged, ...unseenCached] : partialMerged;
+      };
+
+      const initReadyPromise =
+        this.#acpInitReady?.client === client ? this.#acpInitReady.promise : Promise.resolve();
+
+      const remoteResultPromise = initReadyPromise
+        .then(async () => {
+          if (isStale()) {
+            return { ok: true as const, sessions: [] as SessionSummary[] };
+          }
+          if (!this.#isAcpClientLive(client) || !client.isRunning) {
+            return { ok: false as const, error: new Error('ACP client is not connected') };
+          }
+          const sessions = await client.listAllSessions({
+            onPage: partialRemote => {
+              if (isStale()) return;
+              latestPartialRemote = partialRemote;
+              if (!previewMapReady) return;
+              this.store.setResumeSessions(
+                combinePartialWithCached(partialRemote, previewMapReady),
+                { loading: true }
               );
-              this.store.setPickerSelected(computed.selectedId ?? null);
-            }
-            this.scheduler.markDirty();
-          },
-        })
-        .then(
-          sessions => ({ ok: true as const, sessions }),
-          error => ({ ok: false as const, error })
-        );
-      const previewMap = await this.#previewStore.loadMap();
-      if (isStale()) return;
-      previewMapReady = previewMap;
-
-      // Render locally cached sessions immediately as progressive first paint while ACP pages load
-      if (previewMap.size > 0) {
-        const cachedEntries: ResumeSessionEntry[] = [];
-        for (const cached of previewMap.values()) {
-          const rawCwd = cached.cwd || '';
-          cachedEntries.push({
-            sessionId: cached.sessionId,
-            cwd: rawCwd,
-            displayCwd: normalizeDisplayPath(rawCwd),
-            title: (cached.title ?? '').trim(),
-            updatedAt: cached.updatedAt || '',
-            ...(cached.model ? { model: cached.model } : {}),
-            ...(cached.thoughtLevel ? { thoughtLevel: cached.thoughtLevel } : {}),
-            ...(cached.mode ? { mode: cached.mode } : {}),
-            ...(cached.turnCount !== undefined ? { turnCount: cached.turnCount } : {}),
-            ...(cached.preview && cached.preview.length > 0 ? { preview: cached.preview } : {}),
+              this.#syncPickerSelectionAfterLoad({ render: 'dirty' });
+            },
           });
+          return { ok: true as const, sessions };
+        })
+        .catch(error => ({ ok: false as const, error }));
+      const [previewMap, cachedIndex] = await Promise.all([
+        this.#previewStore.loadMap(),
+        loadSessionIndexCache(this.#getModelCacheOptions()),
+      ]);
+      if (isStale()) return;
+
+      const initialCached: ResumeSessionEntry[] = cachedIndex
+        ? mergeWithPreviews(cachedIndex.sessions, previewMap)
+        : [];
+      const seenCachedIds = new Set(initialCached.map(entry => entry.sessionId));
+      const cachedIndexUpdatedMs = cachedIndex ? Date.parse(cachedIndex.updatedAt) : Number.NaN;
+      for (const cached of previewMap.values()) {
+        if (seenCachedIds.has(cached.sessionId)) continue;
+        if (cached.turnCount === 0 && cached.preview.length === 0) continue;
+        if (Number.isFinite(cachedIndexUpdatedMs)) {
+          const previewUpdatedMs = Date.parse(cached.updatedAt || '');
+          if (!Number.isFinite(previewUpdatedMs) || previewUpdatedMs <= cachedIndexUpdatedMs) {
+            continue;
+          }
         }
-        this.store.setResumeSessions(cachedEntries, { loading: true });
-        const partialState = this.store.getState();
-        if (partialState.picker) {
-          const computed = computePickerData(
-            partialState,
-            partialState.picker,
-            this.store.traffic.list(),
-            this.#now()
-          );
-          this.store.setPickerSelected(computed.selectedId ?? null);
-        }
-        this.scheduler.renderNow();
+        seenCachedIds.add(cached.sessionId);
+        const rawCwd = cached.cwd || '';
+        initialCached.push({
+          sessionId: cached.sessionId,
+          cwd: rawCwd,
+          displayCwd: normalizeDisplayPath(rawCwd),
+          title: (cached.title ?? '').trim(),
+          updatedAt: cached.updatedAt || '',
+          ...(cached.model ? { model: cached.model } : {}),
+          ...(cached.thoughtLevel ? { thoughtLevel: cached.thoughtLevel } : {}),
+          ...(cached.mode ? { mode: cached.mode } : {}),
+          ...(cached.turnCount !== undefined ? { turnCount: cached.turnCount } : {}),
+          ...(cached.preview && cached.preview.length > 0 ? { preview: cached.preview } : {}),
+        });
+      }
+      initialCachedEntries = initialCached;
+      previewMapReady = previewMap;
+      if (latestPartialRemote !== null) {
+        this.store.setResumeSessions(
+          combinePartialWithCached(latestPartialRemote, previewMap),
+          { loading: true }
+        );
+        this.#syncPickerSelectionAfterLoad();
+      } else if (initialCached.length > 0) {
+        this.store.setResumeSessions(initialCached, { loading: true });
+        this.#syncPickerSelectionAfterLoad();
       }
 
       const remoteResult = await remoteResultPromise;
@@ -6268,20 +6675,11 @@ export class AppController {
         throw remoteResult.error;
       }
       const remoteSessions = remoteResult.sessions;
+      this.#persistSessionIndexCache(remoteSessions);
       const merged = mergeWithPreviews(remoteSessions, previewMap);
 
       this.store.setResumeSessions(merged);
-      const state = this.store.getState();
-      if (state.picker) {
-        const computed = computePickerData(
-          state,
-          state.picker,
-          this.store.traffic.list(),
-          this.#now()
-        );
-        this.store.setPickerSelected(computed.selectedId ?? null);
-      }
-      this.scheduler.renderNow();
+      this.#syncPickerSelectionAfterLoad();
     } catch (err) {
       if (isStale()) return;
       this.store.setPickerLoading(
@@ -6518,7 +6916,7 @@ export class AppController {
     }
   }
 
-  #syncPickerSelectionAfterLoad(): void {
+  #syncPickerSelectionAfterLoad(options?: { readonly render?: 'now' | 'dirty' }): void {
     const state = this.store.getState();
     if (state.picker) {
       const computed = computePickerData(
@@ -6529,7 +6927,11 @@ export class AppController {
       );
       this.store.setPickerSelected(computed.selectedId ?? null);
     }
-    this.scheduler.renderNow();
+    if (options?.render === 'dirty') {
+      this.scheduler.markDirty();
+    } else {
+      this.scheduler.renderNow();
+    }
   }
 
   async #handleMcpCommand(args?: string): Promise<void> {
@@ -6772,9 +7174,15 @@ export class AppController {
     const client = this.#acpClient;
     const state = this.store.getState();
     if (state.connectionStatus === 'initializing') {
-      this.store.pushToast('Session is still initializing; please wait a moment.', 'info', {
-        ttl: 2000,
-      });
+      this.#pendingStartupResume = {
+        sessionId,
+        ...(meta ? { meta } : {}),
+      };
+      this.store.pushToast(
+        `Queued resume: ${meta?.title || sessionId.slice(0, 8)} (switching once connected)`,
+        'info',
+        { ttl: 2500 }
+      );
       this.scheduler.renderNow();
       this.syncFocus();
       return;
@@ -6973,9 +7381,11 @@ export class AppController {
     options: {
       readonly allowFuzzyModel?: boolean;
       readonly clampInvalidThought?: boolean;
+      readonly requireExactMode?: boolean;
+      readonly reportControlFailures?: boolean;
       readonly toastFailurePrefix?: string;
     } = {}
-  ): Promise<void> {
+  ): Promise<{ readonly modelApplied: boolean; readonly appliedModelId?: string }> {
     const isStale = (): boolean =>
       this.#shuttingDown || epoch !== this.#lifecycle.epoch || !this.#isAcpClientLive(client);
 
@@ -6991,17 +7401,24 @@ export class AppController {
     };
 
     let modelRestoreFailed = false;
+    let modelApplied = false;
+    let appliedModelId: string | undefined;
+    let ranApplyModelSelection = false;
     const desiredModel = desired.modelId?.trim() || '';
     const desiredThought = desired.thoughtLevel?.trim() || '';
     const desiredMode = desired.modeId?.trim() || '';
+    let effectiveThought = desiredThought;
+
+    const resultSummary = () => ({
+      modelApplied,
+      ...(appliedModelId !== undefined ? { appliedModelId } : {}),
+    });
 
     if (desiredModel) {
       const curState = this.store.getState();
-      const shouldApplyModel = options.allowFuzzyModel
-        ? true
-        : desiredModel !== curState.controls.currentModelId &&
-          curState.controls.availableModels.length > 0;
-      if (shouldApplyModel) {
+      const canResolveModel =
+        options.allowFuzzyModel || curState.controls.availableModels.length > 0;
+      if (canResolveModel) {
         const resolved = resolveModelSelection(desiredModel, {
           configOptions: [...curState.configOptions],
           models: curState.models,
@@ -7013,80 +7430,101 @@ export class AppController {
             (resolved.matchKind !== 'fuzzy_config_model' &&
               resolved.matchKind !== 'legacy_fuzzy'));
         if (matchAllowed && resolved) {
-          try {
-            const applied = await applyModelSelection(
-              client,
-              sessionId,
-              resolved,
-              options.allowFuzzyModel ? desiredThought || undefined : undefined
-            );
-            if (isStale()) return;
-            if (applied.configOptions) {
-              this.store.updateConfigOptions(applied.configOptions);
-            } else {
-              this.store.updateCurrentModelId(applied.appliedModelId);
+          if (resolved.modelId === curState.controls.currentModelId) {
+            modelApplied = true;
+            appliedModelId = resolved.modelId;
+            if (!effectiveThought && resolved.thoughtLevel) {
+              effectiveThought = resolved.thoughtLevel;
             }
-          } catch (err) {
-            modelRestoreFailed = true;
-            warnFailure('model', desiredModel, err);
+          } else {
+            try {
+              const applied = await applyModelSelection(
+                client,
+                sessionId,
+                resolved,
+                options.allowFuzzyModel ? desiredThought || undefined : undefined
+              );
+              if (isStale()) return { modelApplied: false };
+              ranApplyModelSelection = true;
+              modelApplied = true;
+              appliedModelId = applied.appliedModelId;
+              if (applied.configOptions) {
+                this.store.updateConfigOptions(applied.configOptions);
+              } else {
+                this.store.updateCurrentModelId(applied.appliedModelId);
+              }
+              this.#onAuthoritativeControlsUpdated();
+            } catch (err) {
+              modelRestoreFailed = true;
+              warnFailure('model', desiredModel, err);
+            }
           }
         }
       }
     }
 
-    if (!modelRestoreFailed && desiredThought && !(options.allowFuzzyModel && desiredModel)) {
-      if (options.clampInvalidThought) {
-        const curState = this.store.getState();
-        if (
-          curState.controls.supportsThoughtLevel &&
-          curState.controls.currentThoughtLevel !== desiredThought
-        ) {
-          const resolvedThought = resolveThoughtLevel(desiredThought, [
-            ...curState.configOptions,
-          ]);
-          const targetThought = resolvedThought.ok
-            ? resolvedThought.value
-            : resolvedThought.reason === 'invalid'
-              ? clampThoughtLevelForChoices(
-                  desiredThought,
-                  curState.controls.availableThoughtLevels
-                )
-              : undefined;
-          if (targetThought && targetThought !== curState.controls.currentThoughtLevel) {
+    const thoughtAlreadyHandled =
+      ranApplyModelSelection && Boolean(options.allowFuzzyModel);
+
+    if (!modelRestoreFailed && effectiveThought && !thoughtAlreadyHandled) {
+      const curState = this.store.getState();
+      if (curState.controls.supportsThoughtLevel) {
+        const resolvedThought = resolveThoughtLevel(effectiveThought, [
+          ...curState.configOptions,
+        ]);
+        const targetThought = resolvedThought.ok
+          ? resolvedThought.value
+          : options.clampInvalidThought && resolvedThought.reason === 'invalid'
+            ? clampThoughtLevelForChoices(
+                effectiveThought,
+                curState.controls.availableThoughtLevels
+              )
+            : undefined;
+        if (targetThought && targetThought !== curState.controls.currentThoughtLevel) {
+          if (options.reportControlFailures) {
             try {
               const res = await client.setConfigOption({
                 sessionId,
                 configId: 'thought_level',
                 value: targetThought,
               });
-              if (isStale()) return;
+              if (isStale()) return resultSummary();
               this.store.updateConfigOptions(res.configOptions);
+              this.#onAuthoritativeControlsUpdated();
             } catch (err) {
               warnFailure('thought level', targetThought, err);
             }
+          } else {
+            await this.#applyThoughtLevel(targetThought, true);
+            if (isStale()) return resultSummary();
           }
         }
-      } else {
-        await this.#applyThoughtLevel(desiredThought, true);
-        if (isStale()) return;
+      } else if (
+        !options.clampInvalidThought &&
+        isOrchestratorModelId(curState.controls.currentModelId)
+      ) {
+        await this.#applyThoughtLevel(effectiveThought, true);
+        if (isStale()) return resultSummary();
       }
     }
 
     if (desiredMode) {
-      if (options.clampInvalidThought) {
-        const curState = this.store.getState();
-        if (
-          desiredMode !== curState.controls.currentModeId &&
+      const curState = this.store.getState();
+      const resolvedMode = resolveModeSelection(desiredMode, {
+        configOptions: [...curState.configOptions],
+        models: curState.models,
+        modes: curState.modes,
+      });
+      if (resolvedMode && resolvedMode.modeId !== curState.controls.currentModeId) {
+        const modeAllowed =
+          !options.requireExactMode ||
           curState.controls.availableModes.some(
-            m => m.value.toLowerCase() === desiredMode.toLowerCase()
-          )
-        ) {
-          const resolvedMode = resolveModeSelection(desiredMode, {
-            configOptions: [...curState.configOptions],
-            models: curState.models,
-            modes: curState.modes,
-          });
-          if (resolvedMode) {
+            m =>
+              m.value.toLowerCase() === desiredMode.toLowerCase() ||
+              m.name.toLowerCase() === desiredMode.toLowerCase()
+          );
+        if (modeAllowed) {
+          if (options.reportControlFailures) {
             try {
               if (resolvedMode.strategy === 'config_option') {
                 const res = await client.setConfigOption({
@@ -7094,31 +7532,42 @@ export class AppController {
                   configId: 'mode',
                   value: resolvedMode.modeId,
                 });
-                if (isStale()) return;
+                if (isStale()) return resultSummary();
                 this.store.updateConfigOptions(res.configOptions);
+                this.#onAuthoritativeControlsUpdated();
               } else {
                 await client.setMode({ sessionId, modeId: resolvedMode.modeId });
-                if (isStale()) return;
+                if (isStale()) return resultSummary();
                 this.store.updateCurrentModeId(resolvedMode.modeId);
+                this.#onAuthoritativeControlsUpdated();
               }
             } catch (err) {
               warnFailure('mode', desiredMode, err);
             }
+          } else {
+            await this.#applyMode(resolvedMode.modeId, true);
           }
         }
-      } else {
-        await this.#applyMode(desiredMode, true);
       }
     }
+
+    return resultSummary();
   }
 
   async #startNewSession(): Promise<void> {
     const client = this.#acpClient;
     const state = this.store.getState();
     if (state.connectionStatus === 'initializing') {
-      this.store.pushToast('Session is still initializing; please wait a moment.', 'info', {
-        ttl: 2000,
-      });
+      if (this.#pendingStartupResume) {
+        this.#pendingStartupResume = null;
+        this.store.pushToast('Cleared queued resume; starting a new session…', 'info', {
+          ttl: 2200,
+        });
+      } else {
+        this.store.pushToast('Session is still initializing; please wait a moment.', 'info', {
+          ttl: 2000,
+        });
+      }
       this.scheduler.renderNow();
       this.syncFocus();
       return;
@@ -7192,6 +7641,11 @@ export class AppController {
         return;
       }
       const createdTier = client.currentTier ?? extractSessionTier(created._meta);
+      this.#newSessionDefaults = extractBaselineControlDefaults({
+        configOptions: created.configOptions,
+        models: created.models,
+        modes: created.modes,
+      });
       this.store.applySessionSnapshot({
         sessionId: created.sessionId,
         cwd: state.cwd,
@@ -7200,11 +7654,14 @@ export class AppController {
         modes: created.modes,
         ...(createdTier ? { tier: createdTier } : {}),
       });
+      this.#onAuthoritativeControlsUpdated();
       this.#drainPendingNewSessionUpdates(created.sessionId, createEpoch);
       this.#syncTerminalTitle();
       if (hasCarryOver) {
         await this.#applySessionControls(client, created.sessionId, carryOver, createEpoch, {
           clampInvalidThought: true,
+          requireExactMode: true,
+          reportControlFailures: true,
           toastFailurePrefix: 'Failed to carry over',
         });
         if (
@@ -7324,10 +7781,237 @@ export class AppController {
     return message;
   }
 
-  async #applyModelQuery(query: string, overrideThoughtLevel?: string): Promise<void> {
-    const client = this.#acpClient;
+  #getModelCacheOptions(): ModelCachePathOptions {
+    return { dataDir: this.#modelCacheDataDir };
+  }
+
+  #hydrateInitialModelCatalogCache(): void {
+    const cached = loadModelCatalogCacheSync(this.#getModelCacheOptions());
+    if (!cached) return;
+    this.#newSessionDefaults = extractBaselineControlDefaults(cached);
+
+    let resumeModel: string | undefined;
+    let resumeThought: string | undefined;
+    let resumeMode: string | undefined;
+    if (this.#cli.resume) {
+      const ref = resolveSessionRefSync(this.#cli.resume, {
+        sessionsDir: this.#previewStore.sessionsDir,
+      });
+      resumeModel = ref.anchor?.model?.trim() || undefined;
+      resumeThought = ref.anchor?.thoughtLevel?.trim() || undefined;
+      resumeMode = ref.anchor?.mode?.trim() || undefined;
+    }
+
+    const cliModel = this.#cli.model?.trim() || undefined;
+    const cliThought = this.#cli.thought?.trim() || undefined;
+    const cliMode = this.#cli.mode?.trim() || undefined;
+    const defaultModel = this.#config.default_model?.trim() || undefined;
+    const defaultThought = this.#config.default_thought?.trim() || undefined;
+    const defaultMode = this.#config.default_mode?.trim() || undefined;
+
+    const initialModel = cliModel ?? resumeModel ?? defaultModel;
+    const initialThought = cliModel
+      ? (cliThought ?? defaultThought)
+      : (cliThought ?? resumeThought ?? defaultThought);
+    const initialMode = cliMode ?? resumeMode ?? defaultMode;
+
+    this.store.hydrateCachedCatalog(cached, {
+      ...(initialModel ? { modelId: initialModel } : {}),
+      ...(initialThought ? { thoughtLevel: initialThought } : {}),
+      ...(initialMode ? { modeId: initialMode } : {}),
+    });
+  }
+
+  #canStageStartupControls(): boolean {
+    const s = this.store.getState();
+    return (
+      s.sessionId === null &&
+      s.connectionStatus === 'initializing' &&
+      s.controlsSource !== 'empty'
+    );
+  }
+
+  #isControlRpcContextStale(
+    client: AcpClient,
+    expectedSessionId: string,
+    expectedEpoch: number
+  ): boolean {
+    const latest = this.store.getState();
+    return (
+      this.#shuttingDown ||
+      !this.#isAcpClientLive(client) ||
+      expectedEpoch !== this.#lifecycle.epoch ||
+      latest.sessionId !== expectedSessionId ||
+      this.#logoutInFlightClient === client ||
+      latest.connectionStatus === 'auth_required'
+    );
+  }
+
+  #stageStartupModelSelection(
+    modelId: string,
+    desiredThought: string | undefined
+  ): string | undefined {
+    const nextPending: PendingStartupControls = {
+      ...(this.#pendingStartupControls ?? {}),
+      modelId,
+    };
+    if (desiredThought) {
+      nextPending.thoughtLevel = desiredThought;
+    } else {
+      delete nextPending.thoughtLevel;
+    }
+    this.#pendingStartupControls = nextPending;
+    this.store.applyProvisionalControlSelection({
+      modelId,
+      ...(desiredThought ? { thoughtLevel: desiredThought } : {}),
+    });
+    const updatedControls = this.store.getState().controls;
+    return desiredThought && updatedControls.supportsThoughtLevel
+      ? (updatedControls.currentThoughtLevel ?? undefined)
+      : undefined;
+  }
+
+  #persistModelCatalogCache(): void {
     const state = this.store.getState();
-    if (!client || !state.sessionId) return;
+    if (
+      this.#logoutInFlightClient !== null ||
+      state.connectionStatus === 'auth_required' ||
+      state.controlsSource !== 'authoritative'
+    ) {
+      return;
+    }
+    const availableCommands: AvailableCommand[] = this.store.commands
+      .getAcpCommands()
+      .map(cmd => ({
+        name: cmd.name,
+        description: cmd.description,
+        ...(cmd.argHint ? { input: { hint: cmd.argHint } } : {}),
+      }));
+    const cache = buildModelCatalogCache({
+      configOptions: state.configOptions,
+      models: state.models,
+      modes: state.modes,
+      modelThoughtLevels: state.modelThoughtLevels,
+      ...(availableCommands.length > 0 ? { availableCommands } : {}),
+      ...(this.#newSessionDefaults ? { baselineDefaults: this.#newSessionDefaults } : {}),
+      agentVersion: this.#getAgentVersion(),
+      updatedAt: new Date(this.#now()).toISOString(),
+    });
+    if (!cache) {
+      return;
+    }
+    const pathOpts = this.#getModelCacheOptions();
+    const writeStep = () => saveModelCatalogCache(cache, pathOpts).then(() => {});
+    this.#modelCacheSaveChain = this.#modelCacheSaveChain
+      .then(writeStep, writeStep)
+      .catch(() => {});
+  }
+
+  async #clearModelCatalogCache(): Promise<void> {
+    const pathOpts = this.#getModelCacheOptions();
+    const clearStep = () => clearModelCatalogCache(pathOpts);
+    const next = this.#modelCacheSaveChain.then(clearStep, clearStep);
+    this.#modelCacheSaveChain = next.catch(() => {});
+    await next.catch(() => {});
+  }
+
+  #persistSessionIndexCache(sessions: readonly SessionSummary[]): void {
+    if (
+      this.#logoutInFlightClient !== null ||
+      this.store.getState().connectionStatus === 'auth_required'
+    ) {
+      return;
+    }
+    const cache = buildSessionIndexCache(sessions, new Date(this.#now()).toISOString());
+    if (!cache) {
+      return;
+    }
+    const pathOpts = this.#getModelCacheOptions();
+    const writeStep = () => saveSessionIndexCache(cache, pathOpts).then(() => {});
+    this.#sessionIndexSaveChain = this.#sessionIndexSaveChain
+      .then(writeStep, writeStep)
+      .catch(() => {});
+  }
+
+  async #clearSessionIndexCache(): Promise<void> {
+    const pathOpts = this.#getModelCacheOptions();
+    const clearStep = () => clearSessionIndexCache(pathOpts);
+    const next = this.#sessionIndexSaveChain.then(clearStep, clearStep);
+    this.#sessionIndexSaveChain = next.catch(() => {});
+    await next.catch(() => {});
+  }
+
+  #syncOpenControlUiAfterCatalogUpdate(): void {
+    const state = this.store.getState();
+    const picker = state.picker;
+    if (
+      picker &&
+      (picker.kind === 'model' ||
+        picker.kind === 'thought' ||
+        picker.kind === 'mode' ||
+        picker.kind === 'planner' ||
+        picker.kind === 'executor')
+    ) {
+      const computed = computePickerData(
+        state,
+        picker,
+        this.store.traffic.list(),
+        this.#now()
+      );
+      if (
+        picker.scope &&
+        picker.scope !== 'all' &&
+        computed.scopes &&
+        computed.scopes.length > 0 &&
+        !computed.scopes.some(s => s.id === picker.scope)
+      ) {
+        this.store.setPickerScope('all');
+        this.#syncPickerSelectionAfterLoad();
+      } else {
+        this.store.setPickerSelected(computed.selectedId ?? null);
+        this.scheduler.renderNow();
+      }
+      return;
+    }
+    if (state.settings) {
+      this.scheduler.renderNow();
+    }
+  }
+
+  #onAuthoritativeControlsUpdated(): void {
+    this.#persistModelCatalogCache();
+    this.#syncOpenControlUiAfterCatalogUpdate();
+  }
+
+  async #applyModelQuery(query: string, overrideThoughtLevel?: string): Promise<void> {
+    const state = this.store.getState();
+
+    if (!state.sessionId) {
+      if (!this.#canStageStartupControls()) return;
+      const resolved = resolveModelSelection(query, {
+        configOptions: [...state.configOptions],
+        models: state.models,
+        modes: state.modes,
+      });
+      if (!resolved) {
+        this.store.pushToast(`No model matching "${query}"`, 'warning');
+        this.scheduler.renderNow();
+        return;
+      }
+      const desiredThought = overrideThoughtLevel ?? resolved.thoughtLevel;
+      const shownThought = this.#stageStartupModelSelection(resolved.modelId, desiredThought);
+      const label = shownThought
+        ? `${resolved.modelId} (${shownThought})`
+        : isOrchestratorModelId(resolved.modelId)
+          ? 'Orchestrator'
+          : resolved.modelId;
+      this.store.pushToast(`Selected ${label} (will apply once connected)`, 'info', { ttl: 2200 });
+      this.scheduler.renderNow();
+      return;
+    }
+
+    const client = this.#acpClient;
+    if (!client) return;
 
     const resolved = resolveModelSelection(query, {
       configOptions: [...state.configOptions],
@@ -7341,18 +8025,24 @@ export class AppController {
       return;
     }
 
+    const expectedSessionId = state.sessionId;
+    const expectedEpoch = this.#lifecycle.epoch;
     try {
       const applied = await applyModelSelection(
         client,
-        state.sessionId,
+        expectedSessionId,
         resolved,
         overrideThoughtLevel
       );
+      if (this.#isControlRpcContextStale(client, expectedSessionId, expectedEpoch)) {
+        return;
+      }
       if (applied.configOptions) {
         this.store.updateConfigOptions(applied.configOptions);
       } else {
         this.store.updateCurrentModelId(applied.appliedModelId);
       }
+      this.#onAuthoritativeControlsUpdated();
 
       // Record & persist `recent_models` to `config.toml`
       const updatedRecent = this.store.recordRecentModel(applied.appliedModelId);
@@ -7371,8 +8061,11 @@ export class AppController {
       await this.#persistSessionAnchorAndOsc();
       this.scheduler.renderNow();
     } catch (err) {
+      if (this.#isControlRpcContextStale(client, expectedSessionId, expectedEpoch)) {
+        return;
+      }
       if (err instanceof AcpRpcError && err.isSessionNotFound()) {
-        this.#handleActiveSessionNotFound(state.sessionId, 'switching model');
+        this.#handleActiveSessionNotFound(expectedSessionId, 'switching model');
       } else {
         this.store.pushToast(
           `Failed to switch model: ${err instanceof Error ? err.message : String(err)}`,
@@ -7444,8 +8137,7 @@ export class AppController {
     orchestratorSettings: { readonly planner?: string; readonly executor?: string }
   ): Promise<{ readonly modelName: string; readonly thoughtLevel?: string } | null> {
     const curState = this.store.getState();
-    const client = this.#acpClient;
-    if (!client || !curState.sessionId || !isOrchestratorModelId(curState.controls.currentModelId)) {
+    if (!isOrchestratorModelId(curState.controls.currentModelId)) {
       return null;
     }
     const singleAgent = resolveOrchestratorSingleAgentSelection(
@@ -7462,18 +8154,37 @@ export class AppController {
     });
     if (!resolved) return null;
 
+    if (!curState.sessionId) {
+      if (!this.#canStageStartupControls()) return null;
+      const desiredThought = singleAgent.thoughtLevel ?? resolved.thoughtLevel;
+      const appliedThought = this.#stageStartupModelSelection(resolved.modelId, desiredThought);
+      return {
+        modelName: singleAgent.modelName,
+        ...(appliedThought ? { thoughtLevel: appliedThought } : {}),
+      };
+    }
+
+    const client = this.#acpClient;
+    if (!client) return null;
+
+    const expectedSessionId = curState.sessionId;
+    const expectedEpoch = this.#lifecycle.epoch;
     try {
       const applied = await applyModelSelection(
         client,
-        curState.sessionId,
+        expectedSessionId,
         resolved,
         singleAgent.thoughtLevel
       );
+      if (this.#isControlRpcContextStale(client, expectedSessionId, expectedEpoch)) {
+        return null;
+      }
       if (applied.configOptions) {
         this.store.updateConfigOptions(applied.configOptions);
       } else {
         this.store.updateCurrentModelId(applied.appliedModelId);
       }
+      this.#onAuthoritativeControlsUpdated();
       const updatedRecent = this.store.recordRecentModel(applied.appliedModelId);
       this.#config = {
         ...this.#config,
@@ -7540,30 +8251,37 @@ export class AppController {
         return;
       }
 
-      // When updating Planner while currently in Orchestrator mode, keep the active ACP
-      // Orchestrator variant aligned (Neon / Carbon / Argon) whenever a matching variant exists.
-      if (
-        role === 'planner' &&
-        isOrchestratorModelId(state.controls.currentModelId) &&
-        this.#acpClient &&
-        state.sessionId
-      ) {
+      const latestState = this.store.getState();
+      if (role === 'planner' && isOrchestratorModelId(latestState.controls.currentModelId)) {
         const targetOrchId = resolveAcpOrchestratorModelIdForPlanner(
           modelId,
-          state.controls.availableModels,
-          state.controls.currentModelId
+          latestState.controls.availableModels,
+          latestState.controls.currentModelId
         );
-        if (targetOrchId && targetOrchId !== state.controls.currentModelId) {
-          try {
-            const res = await this.#acpClient.setConfigOption({
-              sessionId: state.sessionId,
-              configId: 'model',
-              value: targetOrchId,
-            });
-            this.store.updateConfigOptions(res.configOptions);
-            await this.#persistSessionAnchorAndOsc();
-          } catch {
-            // Non-fatal: settings.json is already updated
+        if (targetOrchId && targetOrchId !== latestState.controls.currentModelId) {
+          if (!latestState.sessionId && this.#canStageStartupControls()) {
+            this.#stageStartupModelSelection(targetOrchId, undefined);
+          } else if (this.#acpClient && latestState.sessionId) {
+            const client = this.#acpClient;
+            const expectedSessionId = latestState.sessionId;
+            const expectedEpoch = this.#lifecycle.epoch;
+            try {
+              const res = await client.setConfigOption({
+                sessionId: expectedSessionId,
+                configId: 'model',
+                value: targetOrchId,
+              });
+              if (this.#isControlRpcContextStale(client, expectedSessionId, expectedEpoch)) {
+                return;
+              }
+              this.store.updateConfigOptions(res.configOptions);
+              this.#onAuthoritativeControlsUpdated();
+              await this.#persistSessionAnchorAndOsc();
+            } catch {
+              if (this.#isControlRpcContextStale(client, expectedSessionId, expectedEpoch)) {
+                return;
+              }
+            }
           }
         }
       }
@@ -7702,9 +8420,7 @@ export class AppController {
   }
 
   async #applyThoughtLevel(level: string, silent: boolean): Promise<void> {
-    const client = this.#acpClient;
     const state = this.store.getState();
-    if (!client || !state.sessionId) return;
 
     if (
       !state.controls.supportsThoughtLevel &&
@@ -7713,6 +8429,39 @@ export class AppController {
       await this.#applyOrchestratorRoleThoughtLevel('planner', level, silent);
       return;
     }
+
+    if (!state.sessionId) {
+      if (!this.#canStageStartupControls()) return;
+      const resolved = resolveThoughtLevel(level, [...state.configOptions]);
+      if (!resolved.ok) {
+        if (!silent) {
+          const msg =
+            resolved.reason === 'unsupported'
+              ? 'Current model does not support thought_level'
+              : `Invalid thought level "${level}". Available: ${resolved.available.join(', ')}`;
+          this.store.pushToast(msg, 'warning');
+          this.scheduler.renderNow();
+        }
+        return;
+      }
+      this.#pendingStartupControls = {
+        ...(this.#pendingStartupControls ?? {}),
+        thoughtLevel: resolved.value,
+      };
+      this.store.applyProvisionalControlSelection({ thoughtLevel: resolved.value });
+      if (!silent) {
+        this.store.pushToast(
+          `Selected thought level ${resolved.name ?? resolved.value} (will apply once connected)`,
+          'info',
+          { ttl: 2000 }
+        );
+      }
+      this.scheduler.renderNow();
+      return;
+    }
+
+    const client = this.#acpClient;
+    if (!client) return;
 
     const resolved = resolveThoughtLevel(level, [...state.configOptions]);
     if (!resolved.ok) {
@@ -7727,13 +8476,19 @@ export class AppController {
       return;
     }
 
+    const expectedSessionId = state.sessionId;
+    const expectedEpoch = this.#lifecycle.epoch;
     try {
       const res = await client.setConfigOption({
-        sessionId: state.sessionId,
+        sessionId: expectedSessionId,
         configId: 'thought_level',
         value: resolved.value,
       });
+      if (this.#isControlRpcContextStale(client, expectedSessionId, expectedEpoch)) {
+        return;
+      }
       this.store.updateConfigOptions(res.configOptions);
+      this.#onAuthoritativeControlsUpdated();
       if (!silent) {
         this.store.pushToast(
           `Thought level set to ${resolved.name ?? resolved.value}`,
@@ -7744,9 +8499,12 @@ export class AppController {
       }
       this.scheduler.renderNow();
     } catch (err) {
+      if (this.#isControlRpcContextStale(client, expectedSessionId, expectedEpoch)) {
+        return;
+      }
       if (!silent) {
         if (err instanceof AcpRpcError && err.isSessionNotFound()) {
-          this.#handleActiveSessionNotFound(state.sessionId, 'updating thought level');
+          this.#handleActiveSessionNotFound(expectedSessionId, 'updating thought level');
         } else {
           this.store.pushToast(
             `Failed to set thought level: ${err instanceof Error ? err.message : String(err)}`,
@@ -7776,9 +8534,40 @@ export class AppController {
   }
 
   async #applyMode(modeInput: string, silent: boolean): Promise<void> {
-    const client = this.#acpClient;
     const state = this.store.getState();
-    if (!client || !state.sessionId) return;
+
+    if (!state.sessionId) {
+      if (!this.#canStageStartupControls()) return;
+      const resolved = resolveModeSelection(modeInput, {
+        configOptions: [...state.configOptions],
+        models: state.models,
+        modes: state.modes,
+      });
+      if (!resolved) {
+        if (!silent) {
+          this.store.pushToast(`Unknown mode "${modeInput}"`, 'warning');
+          this.scheduler.renderNow();
+        }
+        return;
+      }
+      this.#pendingStartupControls = {
+        ...(this.#pendingStartupControls ?? {}),
+        modeId: resolved.modeId,
+      };
+      this.store.applyProvisionalControlSelection({ modeId: resolved.modeId });
+      if (!silent) {
+        this.store.pushToast(
+          `Selected mode ${resolved.modeName ?? resolved.modeId} (will apply once connected)`,
+          'info',
+          { ttl: 2000 }
+        );
+      }
+      this.scheduler.renderNow();
+      return;
+    }
+
+    const client = this.#acpClient;
+    if (!client) return;
 
     const resolved = resolveModeSelection(modeInput, {
       configOptions: [...state.configOptions],
@@ -7793,18 +8582,27 @@ export class AppController {
       return;
     }
 
+    const expectedSessionId = state.sessionId;
+    const expectedEpoch = this.#lifecycle.epoch;
     try {
       if (resolved.strategy === 'config_option') {
         const res = await client.setConfigOption({
-          sessionId: state.sessionId,
+          sessionId: expectedSessionId,
           configId: 'mode',
           value: resolved.modeId,
         });
+        if (this.#isControlRpcContextStale(client, expectedSessionId, expectedEpoch)) {
+          return;
+        }
         this.store.updateConfigOptions(res.configOptions);
       } else {
-        await client.setMode({ sessionId: state.sessionId, modeId: resolved.modeId });
+        await client.setMode({ sessionId: expectedSessionId, modeId: resolved.modeId });
+        if (this.#isControlRpcContextStale(client, expectedSessionId, expectedEpoch)) {
+          return;
+        }
         this.store.updateCurrentModeId(resolved.modeId);
       }
+      this.#onAuthoritativeControlsUpdated();
       if (!silent) {
         this.store.pushToast(`Mode: ${resolved.modeName ?? resolved.modeId}`, 'info', {
           ttl: 2000,
@@ -7813,9 +8611,12 @@ export class AppController {
       }
       this.scheduler.renderNow();
     } catch (err) {
+      if (this.#isControlRpcContextStale(client, expectedSessionId, expectedEpoch)) {
+        return;
+      }
       if (!silent) {
         if (err instanceof AcpRpcError && err.isSessionNotFound()) {
-          this.#handleActiveSessionNotFound(state.sessionId, 'switching mode');
+          this.#handleActiveSessionNotFound(expectedSessionId, 'switching mode');
         } else {
           this.store.pushToast(
             `Failed to switch mode: ${err instanceof Error ? err.message : String(err)}`,
@@ -8560,17 +9361,27 @@ export class AppController {
       this.#stopSwarmWatcher();
       this.#preservedAnchorTodoState = null;
       this.#hasRestoredUserAnchor = false;
+      this.#newSessionDefaults = null;
+      this.#pendingStartupControls = null;
+      this.#pendingStartupResume = null;
       this.#resetLifecycleToIdle({
         advanceEpoch: true,
         abortError: new Error('Signed out'),
         resetStore: true,
       });
+      this.store.clearQueuedMessages();
+      this.store.clearControlsCatalog();
       this.store.clearUsageQuota();
       this.osc.setStatusBlocked('auth');
       this.store.setAuthRequired({
         message: 'Signed out of Antigravity. Run /login or click Sign in to reconnect.',
         authMethods: this.#authMethods,
       });
+      await this.#clearModelCatalogCache();
+      await this.#clearSessionIndexCache();
+      if (this.#shuttingDown || this.#acpClient !== client) {
+        return;
+      }
       this.store.pushToast('Signed out of Antigravity', 'success', { ttl: 2500 });
     } catch (err) {
       const isSameClient = !this.#shuttingDown && this.#acpClient === client;

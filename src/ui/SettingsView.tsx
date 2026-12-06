@@ -182,7 +182,10 @@ function buildPageSections(
       {
         id: 'session.model',
         label: 'Model',
-        hint: 'Active model for this ACP session (Alt+P for compact switcher)',
+        hint:
+          state.controlsSource === 'cached'
+            ? 'Active model for this ACP session (Alt+P for compact switcher) (cached · connecting…)'
+            : 'Active model for this ACP session (Alt+P for compact switcher)',
         disabled: modelOptions.length === 0 ? 'Waiting for session models' : undefined,
         control: {
           k: 'choice',
