@@ -191,7 +191,9 @@ import {
   type SwarmPathOptions,
 } from '../swarm/board';
 import {
+  imageExtensionForMime,
   isRemoteSshWithoutDisplay,
+  MAX_CLIPBOARD_IMAGE_BYTES,
   readClipboardImage,
   readClipboardText,
   writeClipboardText,
@@ -718,6 +720,7 @@ export class AppController {
   #pickerLoadToken = 0;
   #usageQuotaLoadToken = 0;
   #attachmentSeq = 0;
+  #pasteInFlight = false;
   #shutdownPromise: Promise<void> | null = null;
   #shuttingDown = false;
   #exitCode = 0;
@@ -1348,7 +1351,11 @@ export class AppController {
             snapshotApplied: false,
           };
 
-    this.store.resetSessionState({ keepCommands: true });
+    const isInitializing = this.store.getState().connectionStatus === 'initializing';
+    this.store.resetSessionState({
+      keepCommands: true,
+      keepPendingAttachments: isInitializing,
+    });
     if (clearedQueueCount > 0) {
       this.store.pushToast(
         `Cleared ${clearedQueueCount} queued message${clearedQueueCount === 1 ? '' : 's'} from previous session`,
@@ -3276,8 +3283,18 @@ export class AppController {
       return;
     }
 
-    if (name === 'v' && key.ctrl && !key.alt && !key.meta) {
-      await this.#handleCtrlV();
+    const isPasteShortcut =
+      name === 'v' &&
+      ((key.ctrl && !key.alt && !key.meta) ||
+        (key.meta && !key.ctrl && !key.alt) ||
+        (key.alt && !key.ctrl && !key.meta));
+    if (isPasteShortcut) {
+      await this.#handleClipboardPaste();
+      return;
+    }
+
+    if (name === 'paste' && (key.text ?? '').length === 0) {
+      await this.#handleClipboardPaste({ imageOnly: true });
       return;
     }
 
@@ -4185,44 +4202,103 @@ export class AppController {
     });
   }
 
-  async #handleCtrlV(): Promise<void> {
-    if (this.#clipboard.isRemoteSshWithoutDisplay()) {
-      this.store.pushToast(
-        'Remote SSH session: local clipboard image is unavailable. Use @path/to/image.png instead.',
-        'warning'
-      );
-      this.scheduler.renderNow();
+  async #handleClipboardPaste(options?: { readonly imageOnly?: boolean }): Promise<void> {
+    if (this.#pasteInFlight) {
       return;
     }
+    this.#pasteInFlight = true;
+    try {
+      if (this.#clipboard.isRemoteSshWithoutDisplay()) {
+        this.store.pushToast(
+          'Remote SSH session: local clipboard image is unavailable. Use @path/to/image.png instead.',
+          'warning'
+        );
+        this.scheduler.renderNow();
+        return;
+      }
 
-    const img = await this.#clipboard.readImage();
-    if (img) {
-      const blobId = this.session.blob(img.data, img.mimeType);
-      const id = `img-${++this.#attachmentSeq}`;
-      const att: AttachmentItem = {
-        id,
-        kind: 'image',
-        name: `clipboard-${this.#attachmentSeq}.png`,
-        mime: img.mimeType,
-        ext: 'png',
-        size: img.data.byteLength,
-        blobId,
-        base64Data: Buffer.from(img.data).toString('base64'),
-      };
-      this.store.addAttachment(att);
-      this.store.pushToast(`Attached ${att.name}`, 'info', { ttl: 2000 });
-      this.scheduler.renderNow();
-      return;
-    }
+      let img: ClipboardImage | null = null;
+      try {
+        img = await this.#clipboard.readImage();
+      } catch {
+        img = null;
+      }
 
-    const text = await this.#clipboard.readText();
-    if (text && text.length > 0) {
-      this.store.draft.insertText(text, { coalesce: false, recordUndo: true });
-      this.#refreshCompletion();
-      this.scheduler.renderNow();
-    } else {
-      this.store.pushToast('Clipboard is empty or unavailable', 'info', { ttl: 2000 });
-      this.scheduler.renderNow();
+      if (img) {
+        if (img.kind === 'oversize' || img.data.byteLength > MAX_CLIPBOARD_IMAGE_BYTES) {
+          const oversizeBytes = img.kind === 'oversize' ? img.byteLength : img.data.byteLength;
+          const sizeMiB = (oversizeBytes / (1024 * 1024)).toFixed(1);
+          const limitMiB = Math.round(MAX_CLIPBOARD_IMAGE_BYTES / (1024 * 1024));
+          this.store.pushToast(
+            `Image too large (${sizeMiB} MiB > ${limitMiB} MiB limit)`,
+            'warning',
+            { ttl: 4000 }
+          );
+          this.scheduler.renderNow();
+          return;
+        }
+        if (img.data.byteLength === 0) {
+          return;
+        }
+
+        let blobId: string | undefined;
+        if (this.session.caps.features.includes('blobs')) {
+          try {
+            blobId = this.session.blob(img.data, img.mimeType);
+          } catch (err) {
+            this.store.pushToast(
+              `Image preview unavailable: ${err instanceof Error ? err.message : String(err)}`,
+              'warning',
+              { ttl: 3000 }
+            );
+          }
+        }
+
+        const nextSeq = this.#attachmentSeq + 1;
+        const ext = imageExtensionForMime(img.mimeType);
+        const att: AttachmentItem = {
+          id: `img-${nextSeq}`,
+          kind: 'image',
+          name: `clipboard-${nextSeq}.${ext}`,
+          mime: img.mimeType,
+          ext,
+          size: img.data.byteLength,
+          ...(blobId ? { blobId } : {}),
+          base64Data: Buffer.from(img.data).toString('base64'),
+        };
+        const added = this.store.addAttachment(att);
+        if (!added) {
+          this.store.pushToast('Image already attached', 'info', { ttl: 2000 });
+          this.scheduler.renderNow();
+          return;
+        }
+        this.#attachmentSeq = nextSeq;
+        this.store.pushToast(`Attached ${att.name}`, 'info', { ttl: 2000 });
+        this.scheduler.renderNow();
+        return;
+      }
+
+      if (options?.imageOnly) {
+        return;
+      }
+
+      let text: string | null = null;
+      try {
+        text = await this.#clipboard.readText();
+      } catch {
+        text = null;
+      }
+
+      if (text && text.length > 0) {
+        this.store.draft.insertText(text, { coalesce: false, recordUndo: true });
+        this.#refreshCompletion();
+        this.scheduler.renderNow();
+      } else {
+        this.store.pushToast('Clipboard is empty or unavailable', 'info', { ttl: 2000 });
+        this.scheduler.renderNow();
+      }
+    } finally {
+      this.#pasteInFlight = false;
     }
   }
 

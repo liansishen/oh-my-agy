@@ -2266,7 +2266,7 @@ export function HelpOverlayView(props: HelpOverlayViewProps): JSX.Element {
     },
     {
       id: 'paste',
-      cells: { keys: keycapSpans(['ctrl+v']), action: 'Paste image or text' },
+      cells: { keys: keycapSpans(['ctrl+v', 'cmd+v']), action: 'Paste image or text' },
     },
     { id: 'undo', cells: { keys: keycapSpans(['ctrl+z']), action: 'Undo edit' } },
     {
