@@ -1631,7 +1631,9 @@ export class AppStore {
   /**
    * Reset session-scoped state for `/new` or switching to another session.
    */
-  resetSessionState(options: { keepCommands?: boolean } = {}): void {
+  resetSessionState(
+    options: { keepCommands?: boolean; keepPendingAttachments?: boolean } = {},
+  ): void {
     this._sessionId = null;
     if (this._sessionPhase === 'ready') {
       this._sessionPhase = 'none';
@@ -1644,7 +1646,9 @@ export class AppStore {
     this._sessionTitle = null;
     this._sessionTitleSource = null;
     this._isStreaming = false;
-    this._pendingAttachments = [];
+    if (!options.keepPendingAttachments) {
+      this._pendingAttachments = [];
+    }
     this._queuedMessages = [];
     this._completion = EMPTY_COMPLETION;
     this._swarmSnapshot = null;
@@ -3385,15 +3389,20 @@ export class AppStore {
   // Pending Attachments & Toast Queue
   // -------------------------------------------------------------------------
 
-  addAttachment(attachment: AttachmentItem): void {
+  addAttachment(attachment: AttachmentItem): boolean {
     const exists = this._pendingAttachments.some(
       (a) =>
         (attachment.blobId && a.blobId === attachment.blobId) ||
+        (attachment.kind === 'image' &&
+          a.kind === 'image' &&
+          attachment.base64Data &&
+          a.base64Data === attachment.base64Data) ||
         (attachment.path && a.path === attachment.path && a.kind === attachment.kind),
     );
-    if (exists) return;
+    if (exists) return false;
     this._pendingAttachments = [...this._pendingAttachments, attachment];
     this.emit();
+    return true;
   }
 
   removeAttachment(id: string): boolean {

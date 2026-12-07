@@ -604,11 +604,10 @@ export class DraftEngine {
   handleKey(key: DraftKeyEvent): KeyHandleResult {
     const name = normalizedKeyName(key);
 
-    // Bracketed paste
     if (name === 'paste') {
       const pasted = key.text ?? key.paste ?? key.char ?? '';
       if (pasted.length === 0) {
-        return { handled: true, changed: false };
+        return { handled: false, changed: false };
       }
       const changed = this.insertText(pasted, { coalesce: false, recordUndo: true });
       return { handled: true, changed };

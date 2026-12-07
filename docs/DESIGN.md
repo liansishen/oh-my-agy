@@ -466,14 +466,19 @@ Tern 的 `<overlay>`、`<picker>`、`<tool status="ask">` 与 `<questions>` 本�
       - `Up` / `Down`（到达首行/末行时 Tern 会放行给 `oma`）：翻阅输入历史（`<dataDir>/history.jsonl`）；
       - `Shift+Tab`：循环切换 ACP `mode`（按服务端 `configOptions[mode]` 的选项顺序）；
       - `Esc`：若有未决审批/问答先回传 cancelled，若正在生成则发送 `session/cancel`；
-      - `Ctrl+V`：见 4.3.3。
+      - `Ctrl+V` / `Cmd+V`：见 4.3.3。
 
 #### 4.3.3 剪贴板图片粘贴与运行环境边界
 
-- 在 Windows / PC 键盘上，当编辑器**无选区**时，`Ctrl+V` 作为 `Key({ name: 'v', ctrl: true })` 到达 `oma`：`src/termio/clipboard.ts` 先检测系统剪贴板是否含图片（Windows 通过 PowerShell `System.Windows.Forms.Clipboard` / 轻量 PNG 导出；macOS `pngpaste`/AppleScript；Linux `wl-paste`/`xclip`），有图则调 `session.blob(pngBytes, 'image/png')` 挂载 `<attachment>` 芯片并在发送时转为 ACP `image` 块；无图则读取文本插入草稿。
+- 无论处于启动期还是稳定期，当编辑器**无选区**时，`Ctrl+V`、`Cmd+V`（经 Kitty `CSI u` 转发为 `meta+v`）、`Alt+V`（Linux/Windows 或开启 Option-as-Meta 的终端，默认 macOS `Option+V` 输出 `√`）统一复用 `#handleClipboardPaste()`；此外当宿主终端拦截 `Cmd+V` 并在纯图片剪贴板下发来空 bracketed paste（`\x1b[200~\x1b[201~`）时，路由至只读图片分支（不回退插入文本）：
+  - `src/termio/clipboard.ts` 支持 `image/png`、`image/jpeg`、`image/gif`、`image/webp` magic bytes 校验：
+    - **macOS**：通过内置 JXA（`osascript -l JavaScript` + AppKit `NSPasteboard`）读取 `public.png` / `public.jpeg` / `com.compuserve.gif` / `org.webmproject.webp`、`public.tiff`（经 `NSBitmapImageRep` 转 PNG）以及 Finder `Cmd+C` 复制的单个本地图片文件（`public.file-url`）；
+    - **Windows**：通过 PowerShell `System.Windows.Forms.Clipboard` 支持剪贴板位图（转 PNG）与资源管理器复制的单个图片文件（`GetFileDropList`）；
+    - **Linux**：通过 `wl-paste`（Wayland）或 `xclip`（X11）按可用类型协商读取 PNG / JPEG / WebP / GIF。
+  - 读图成功后：校验单图 `16 MiB` 硬上限（匹配 Tern `MAX_BLOB`，超限拒收并弹 warning toast）；仅在 `session.caps.features.includes('blobs')` 时调用 `session.blob(bytes, mimeType)`；挂载既有附件芯片并在提交时转为 ACP `ImageContentBlock`；相同图片去重并提示 `Image already attached`（不自增序号），并发触发防重入。
 - **已知边界限制（明确行为）**：
-  1. 当编辑器存在 Tern 原生选区时，`Ctrl+V` 由 Tern 本地拦截并走文本粘贴 `EditEvent`，此时无法触发本地图片读取（取消选区后按 `Ctrl+V` 即可粘贴图片）。
-  2. 在纯 SSH 远端服务器上运行 `oma` 时，远端进程无法直接读取用户本地桌面剪贴板（`clipboard.ts` 检测无图形会话或读图失败时自动回退并给出 `<toast>` 提示，远端场景可通过 `@path/to/image.png` 或后续终端扩展承载图片）。
+  1. 当编辑器存在 Tern 原生选区，或宿主终端在 `<editor>` 原生聚焦态完全拦截无文本 `Cmd+V` 且不向 PTY 发任何事件时，取消选区后按 `Ctrl+V` 即可主动读图粘贴。
+  2. 在纯 SSH 远端服务器上运行 `oma` 时，远端进程无法直接读取用户本地桌面剪贴板（`clipboard.ts` 检测无图形会话时给出 `<toast>` 提示）。
 
 ---
 
