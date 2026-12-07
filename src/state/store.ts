@@ -3386,14 +3386,50 @@ export class AppStore {
   // -------------------------------------------------------------------------
 
   addAttachment(attachment: AttachmentItem): void {
-    const exists = this._pendingAttachments.some(
-      (a) =>
-        (attachment.blobId && a.blobId === attachment.blobId) ||
-        (attachment.path && a.path === attachment.path && a.kind === attachment.kind),
-    );
+    const dedupe = attachment.state !== 'loading' && attachment.kind !== 'paste';
+    const exists =
+      dedupe &&
+      this._pendingAttachments.some(
+        (a) =>
+          a.state !== 'loading' &&
+          ((attachment.blobId && a.blobId === attachment.blobId) ||
+            (attachment.path && a.path === attachment.path && a.kind === attachment.kind)),
+      );
     if (exists) return;
     this._pendingAttachments = [...this._pendingAttachments, attachment];
     this.emit();
+  }
+
+  updateAttachment(id: string, patch: Partial<Omit<AttachmentItem, 'id'>>): boolean {
+    const idx = this._pendingAttachments.findIndex((a) => a.id === id);
+    if (idx === -1) return false;
+    const current = this._pendingAttachments[idx]!;
+    const updated: AttachmentItem = { ...current, ...patch, id };
+
+    if (updated.state !== 'loading' && updated.kind !== 'paste') {
+      const duplicate = this._pendingAttachments.some(
+        (a, i) =>
+          i !== idx &&
+          a.state !== 'loading' &&
+          ((updated.blobId && a.blobId === updated.blobId) ||
+            (updated.path && a.path === updated.path && a.kind === updated.kind)),
+      );
+      if (duplicate) {
+        this._pendingAttachments = this._pendingAttachments.filter((_, i) => i !== idx);
+        this.emit();
+        return true;
+      }
+    }
+
+    const next = [...this._pendingAttachments];
+    next[idx] = updated;
+    this._pendingAttachments = next;
+    this.emit();
+    return true;
+  }
+
+  hasLoadingAttachments(): boolean {
+    return this._pendingAttachments.some((a) => a.state === 'loading');
   }
 
   removeAttachment(id: string): boolean {

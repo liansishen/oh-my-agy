@@ -90,6 +90,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
     cwd,
     session: connected.session,
     output: connected.output,
+    osc5522: connected.osc5522,
   });
 
   if (warnings.length > 0) {

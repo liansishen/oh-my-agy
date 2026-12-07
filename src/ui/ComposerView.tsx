@@ -19,6 +19,7 @@ import {
 import type { SlashCommandDef } from '../commands/registry';
 import { parseOrchestratorModelSpec } from '../config/agy_settings';
 import type { DraftState } from '../editor/draft';
+import { buildPasteChipPreview } from '../editor/paste';
 import type { GitStatusSnapshot } from '../state/git_status';
 import {
   formatTpsText,
@@ -136,6 +137,33 @@ const STREAMING_TOOL_LABELS: Readonly<Record<string, string>> = {
   todo: 'Updating todos…',
   task: 'Running agent…',
 };
+
+function formatAttachmentBytes(bytes?: number): string | null {
+  if (bytes === undefined || !Number.isFinite(bytes) || bytes < 0) return null;
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function buildComposerAttachmentCaption(att: AppState['pendingAttachments'][number]): string | null {
+  if (att.kind === 'image') {
+    const parts: string[] = [];
+    if (att.width && att.height) {
+      parts.push(`${att.width}x${att.height}`);
+    }
+    const sizeText = formatAttachmentBytes(att.size);
+    if (sizeText) parts.push(sizeText);
+    return parts.length > 0 ? parts.join(' · ') : null;
+  }
+  if (att.kind === 'file') {
+    const parts: string[] = [];
+    if (att.ext) parts.push(att.ext.toUpperCase());
+    const sizeText = formatAttachmentBytes(att.size);
+    if (sizeText) parts.push(sizeText);
+    return parts.length > 0 ? parts.join(' · ') : null;
+  }
+  return null;
+}
 
 /**
  * Resolve the current streaming phase label and phase-scoped start timestamp so
@@ -877,25 +905,74 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
 
         {state.pendingAttachments.length > 0 ? (
           <row key="chips" gap="sm" wrap role="omp.composer.chips">
-            {state.pendingAttachments.map(att => (
-              <card
-                key={att.id}
-                role="omp.composer.chip"
-                tone="accent"
-                head={att.name}
-                icon={att.kind === 'image' ? 'image' : 'file'}
-                end={
-                  <icon
-                    key="rm"
-                    name="x"
-                    title="Remove attachment"
-                    aria={`Remove ${att.name}`}
-                    actions={{ click: 'remove' }}
-                    onClick={() => callbacks.onRemoveAttachment(att.id)}
-                  />
-                }
-              />
-            ))}
+            {state.pendingAttachments.map(att => {
+              const iconName =
+                att.kind === 'image' ? 'image' : att.kind === 'paste' ? 'clipboard' : 'file';
+              const isLoading = att.state === 'loading';
+              const pasteInfo =
+                att.kind === 'paste' && att.pastedText
+                  ? buildPasteChipPreview(att.pastedText, 3)
+                  : null;
+              const caption = buildComposerAttachmentCaption(att);
+
+              return (
+                <card
+                  key={att.id}
+                  role="omp.composer.chip"
+                  tone="accent"
+                  head={att.name}
+                  icon={iconName}
+                  end={
+                    <icon
+                      key="rm"
+                      name="x"
+                      title="Remove attachment"
+                      aria={`Remove ${att.name}`}
+                      actions={{ click: 'remove' }}
+                      onClick={() => callbacks.onRemoveAttachment(att.id)}
+                    />
+                  }
+                >
+                  {isLoading ? (
+                    <>
+                      <spinner key="sp" />
+                      <text key="cap" spans={[{ t: 'Loading…', s: 'dim' }]} wrap="none" />
+                      <progress key="prog" value={att.progress} />
+                    </>
+                  ) : att.kind === 'image' && att.blobId ? (
+                    <>
+                      <image
+                        key="thumb"
+                        blob={att.blobId}
+                        w={att.width}
+                        h={att.height}
+                        alt={att.name}
+                        path={att.path}
+                      />
+                      {caption ? (
+                        <text key="cap" spans={[{ t: caption, s: 'dim mono' }]} wrap="none" />
+                      ) : null}
+                    </>
+                  ) : pasteInfo ? (
+                    <>
+                      <text
+                        key="preview"
+                        spans={[{ t: pasteInfo.preview, s: 'muted' }]}
+                        wrap="none"
+                        lines={3}
+                      />
+                      <text
+                        key="cap"
+                        spans={[{ t: pasteInfo.caption, s: 'dim mono' }]}
+                        wrap="none"
+                      />
+                    </>
+                  ) : caption ? (
+                    <text key="cap" spans={[{ t: caption, s: 'dim mono' }]} wrap="none" />
+                  ) : null}
+                </card>
+              );
+            })}
           </row>
         ) : null}
 

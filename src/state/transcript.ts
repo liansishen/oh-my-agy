@@ -142,11 +142,13 @@ function mergeDistinctDiagnosticText(primary: string, secondary: string): string
 
 export interface AttachmentItem {
   readonly id: string;
-  readonly kind: 'image' | 'file';
+  readonly kind: 'image' | 'file' | 'paste';
   readonly name: string;
   readonly mime?: string;
   readonly ext?: string;
   readonly size?: number;
+  readonly width?: number;
+  readonly height?: number;
   /** TSP blob id returned by `session.blob(...)` for images. */
   readonly blobId?: string;
   /** Base64 payload for ACP image content block. */
@@ -155,6 +157,11 @@ export interface AttachmentItem {
   readonly path?: string;
   /** RFC 8089 `file:///` URI for ACP `resource` / `resource_link`. */
   readonly uri?: string;
+  /** Full normalized text for collapsed `paste` chips. */
+  readonly pastedText?: string;
+  readonly lineCount?: number;
+  readonly state?: 'loading' | 'ready' | 'error';
+  readonly progress?: number;
 }
 
 export interface UserMessageItem {

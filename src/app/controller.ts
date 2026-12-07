@@ -1,5 +1,5 @@
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import {
   connect,
@@ -12,6 +12,7 @@ import {
   type SendEvent,
   type Session,
   type Surface,
+  type TermInput,
   type TspEvent,
   type UndoEvent,
 } from '@stencil-hq/tern';
@@ -191,12 +192,30 @@ import {
   type SwarmPathOptions,
 } from '../swarm/board';
 import {
+  detectImageMimeFromBytes,
+  extensionForImageMime,
+  isClipboardTerminalLocal,
   isRemoteSshWithoutDisplay,
+  probeImageDimensions,
+  readClipboardFileUrls,
   readClipboardImage,
   readClipboardText,
   writeClipboardText,
   type ClipboardImage,
+  type SupportedImageMimeType,
 } from '../termio/clipboard';
+import {
+  createOsc5522InputSplitter,
+  EnhancedPasteController,
+  type Osc5522InputSplitter,
+} from '../termio/enhanced_paste';
+import {
+  extractCandidateFilePathsFromText,
+  extractImagePastePathsFromText,
+  isImageFilePath,
+  normalizePasteText,
+  shouldCollapsePaste,
+} from '../editor/paste';
 import { createOscWriter, type OscWriter } from '../termio/osc';
 import { SafeTermOutput } from '../termio/output';
 import { buildAppView } from '../ui/AppView';
@@ -218,6 +237,7 @@ import {
 } from './fallback';
 
 const MAX_EMBEDDED_FILE_BYTES = 256 * 1024;
+const MAX_IMAGE_FILE_BYTES = 16 * 1024 * 1024;
 const DONE_TO_IDLE_DELAY_MS = 1500;
 const DEFAULT_BACKGROUND_DONE_GRACE_MS = 2000;
 const DEFAULT_BACKGROUND_WAKEUP_GRACE_MS = 10_000;
@@ -248,6 +268,8 @@ export interface ClipboardService {
   readText(): Promise<string | null>;
   writeText(text: string): Promise<boolean>;
   isRemoteSshWithoutDisplay(): boolean;
+  isTerminalLocal?(): boolean;
+  readFileUrls?(): Promise<string[]>;
 }
 
 const DEFAULT_CLIPBOARD: ClipboardService = {
@@ -255,34 +277,42 @@ const DEFAULT_CLIPBOARD: ClipboardService = {
   readText: () => readClipboardText(),
   writeText: text => writeClipboardText(text),
   isRemoteSshWithoutDisplay: () => isRemoteSshWithoutDisplay(),
+  isTerminalLocal: () => isClipboardTerminalLocal(),
+  readFileUrls: () => readClipboardFileUrls(),
 };
 
 export interface ConnectTernOptions {
+  readonly input?: TermInput;
   readonly output?: SafeTermOutput;
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly timeout?: number;
 }
 
 /**
- * Connects to Tern with `features: ['edit', 'undo', 'send']`, custom
- * `SafeTermOutput`, and explicit `exitHooks: false` so signal cleanup
+ * Connects to Tern with `features: ['edit', 'undo', 'send']`, OSC 5522 input splitting,
+ * custom `SafeTermOutput`, and explicit `exitHooks: false` so signal cleanup
  * always runs `session/close` before `session.close()`.
  */
 export async function connectTernSession(
   options: ConnectTernOptions = {}
-): Promise<{ session: Session; output: SafeTermOutput } | null> {
+): Promise<{ session: Session; output: SafeTermOutput; osc5522: Osc5522InputSplitter } | null> {
   const output = options.output ?? new SafeTermOutput(process.stdout);
+  const osc5522 = createOsc5522InputSplitter(options.input ?? process.stdin);
   const session = await connect({
     app: 'oma',
     version: OMA_VERSION,
     features: ['edit', 'undo', 'send'],
+    input: osc5522.input,
     output,
     exitHooks: false,
     env: options.env,
     timeout: options.timeout,
   });
-  if (!session) return null;
-  return { session, output };
+  if (!session) {
+    osc5522.dispose();
+    return null;
+  }
+  return { session, output, osc5522 };
 }
 
 export interface AppControllerOptions {
@@ -339,6 +369,8 @@ export interface AppControllerOptions {
   readonly todoAutoClearDelayMs?: number;
   /** Enable embedded HTTP MCP `todo` tool server injection (default: true). */
   readonly enableTodoMcp?: boolean;
+  /** Optional OSC 5522 input splitter from `connectTernSession`. */
+  readonly osc5522?: Osc5522InputSplitter;
   /** Optional external editor hook override for `/todo edit` in offline tests. */
   readonly editTodoExternal?: (initialMarkdown: string) => Promise<string | null>;
 }
@@ -467,6 +499,23 @@ function guessMimeType(filePath: string): string {
     default:
       return 'text/plain';
   }
+}
+
+function isImageMimeType(mimeType: string | undefined): boolean {
+  return Boolean(mimeType && mimeType.toLowerCase().startsWith('image/'));
+}
+
+function combinePromptWithPasteChips(
+  text: string,
+  attachments: readonly AttachmentItem[]
+): string {
+  const pasteBlocks = attachments
+    .filter((att): att is AttachmentItem & { pastedText: string } =>
+      att.kind === 'paste' && typeof att.pastedText === 'string' && att.pastedText.length > 0
+    )
+    .map(att => att.pastedText);
+  if (pasteBlocks.length === 0) return text;
+  return text.length > 0 ? `${text}\n\n${pasteBlocks.join('\n\n')}` : pasteBlocks.join('\n\n');
 }
 
 interface TodoShellToken {
@@ -718,6 +767,13 @@ export class AppController {
   #pickerLoadToken = 0;
   #usageQuotaLoadToken = 0;
   #attachmentSeq = 0;
+  #pasteChipSeq = 0;
+  readonly #osc5522?: Osc5522InputSplitter;
+  readonly #enhancedPaste: EnhancedPasteController;
+  readonly #pendingAttachmentLoads = new Map<
+    string,
+    { readonly promise: Promise<void>; readonly cancel: () => void }
+  >();
   #shutdownPromise: Promise<void> | null = null;
   #shuttingDown = false;
   #exitCode = 0;
@@ -751,6 +807,7 @@ export class AppController {
     this.#config = cloneConfig(options.config);
     this.#env = options.env;
     this.#output = options.output;
+    this.#osc5522 = options.osc5522;
     this.#acpSpawn = options.acpSpawn;
     this.#previewStore = options.previewStore ?? new PreviewStore();
     this.#clipboard = options.clipboard ?? DEFAULT_CLIPBOARD;
@@ -850,6 +907,33 @@ export class AppController {
       this.store.setBeeBlobs(initialBeeBlobs);
     }
     this.store.transcript.setPreferNativeSteps(this.#getEffectiveTodoProvider() === 'native');
+
+    this.#enhancedPaste = new EnhancedPasteController({
+      write: data => {
+        this.#output.write(data);
+      },
+      onText: text => {
+        void this.#handleEnhancedPasteText(text);
+      },
+      onImageStart: mimeType => this.#startEnhancedPasteImageLoad(mimeType),
+      onUnsupported: loc => {
+        if (loc !== 'primary' && !this.#isRemoteClipboardBlocked()) {
+          void this.#handleCtrlV();
+          return;
+        }
+        this.store.pushToast('Clipboard paste has no supported text or image', 'info', {
+          ttl: 2000,
+        });
+        this.scheduler.renderNow();
+      },
+      onError: status => {
+        this.store.pushToast(`Enhanced paste failed: ${status}`, 'warning', { ttl: 2500 });
+        this.scheduler.renderNow();
+      },
+    });
+    this.#osc5522?.setPacketHandler(pkt => {
+      this.#enhancedPaste.handlePacket(pkt);
+    });
 
     const ready = Promise.withResolvers<void>();
     this.readyPromise = ready.promise;
@@ -1036,6 +1120,9 @@ export class AppController {
     this.scheduler.renderNow();
     this.syncFocus(true);
     this.osc.reassertCursorHidden({ force: true });
+    if (this.#osc5522) {
+      this.#enhancedPaste.enable();
+    }
 
     // Background warm-ups
     void this.store.history.load().catch(() => {});
@@ -1146,7 +1233,12 @@ export class AppController {
         await this.#configSaveChain.catch(() => {});
         await Promise.all([...this.#anchorSaveChains.values()]);
 
-        // 4. Stop background schedulers/indexers
+        // 4. Stop background schedulers/indexers and enhanced paste
+        this.#cancelPendingAttachmentLoads();
+        if (this.#osc5522) {
+          this.#enhancedPaste.disable();
+          this.#osc5522.dispose();
+        }
         this.scheduler.dispose();
         this.#fileIndexer.dispose();
 
@@ -3272,13 +3364,46 @@ export class AppController {
         this.#closeSettings();
         return;
       }
+      if (
+        this.#pendingAttachmentLoads.size > 0 &&
+        !state.isBusy &&
+        !this.store.approvals.hasPending() &&
+        !state.activeQuestion
+      ) {
+        this.#cancelPendingAttachmentLoads();
+        this.store.pushToast('Cancelled attachment upload', 'info', { ttl: 1500 });
+        this.scheduler.renderNow();
+        return;
+      }
       await this.cancelPendingAndTurn();
+      return;
+    }
+
+    if (
+      name === 'v' &&
+      ((key.ctrl && key.shift && !key.alt && !key.meta) ||
+        (key.alt && !key.ctrl && !key.meta))
+    ) {
+      await this.#handleRawTextPaste();
       return;
     }
 
     if (name === 'v' && key.ctrl && !key.alt && !key.meta) {
       await this.#handleCtrlV();
       return;
+    }
+
+    if (name === 'paste') {
+      const handled = await this.#handlePastedText(key.text ?? '', {
+        allowEmptyClipboardTrigger: true,
+      });
+      if (handled) {
+        this.store.clearCtrlCArm();
+        this.store.history.resetNavigation();
+        this.#refreshCompletion();
+        this.scheduler.renderNow();
+        return;
+      }
     }
 
     const res = this.store.draft.handleKey(key);
@@ -4154,6 +4279,441 @@ export class AppController {
   // Editor EditEvent / UndoEvent / SendEvent / Clipboard / Completion
   // -------------------------------------------------------------------------
 
+  /** Processes an incoming OSC 5522 packet directly (used by stream splitter and tests). */
+  handleOsc5522Packet(raw: string): boolean {
+    return this.#enhancedPaste.handlePacket(raw);
+  }
+
+  #isRemoteClipboardBlocked(): boolean {
+    if (this.#clipboard.isRemoteSshWithoutDisplay()) return true;
+    return this.#clipboard.isTerminalLocal ? !this.#clipboard.isTerminalLocal() : false;
+  }
+
+  #resolveUserPath(rawPath: string): string {
+    const trimmed = rawPath.trim();
+    if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
+      return path.join(homedir(), trimmed.slice(2));
+    }
+    if (trimmed === '~') {
+      return homedir();
+    }
+    return path.isAbsolute(trimmed)
+      ? path.resolve(trimmed)
+      : path.resolve(this.store.getState().cwd, trimmed);
+  }
+
+  #toDisplayAttachmentPath(absPath: string): string {
+    const cwd = this.store.getState().cwd;
+    const rel = path.relative(cwd, absPath);
+    if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+      return rel.replace(/\\/g, '/');
+    }
+    return absPath;
+  }
+
+  #cancelPendingAttachmentLoads(targetId?: string): void {
+    if (targetId !== undefined) {
+      const entry = this.#pendingAttachmentLoads.get(targetId);
+      if (entry) {
+        this.#pendingAttachmentLoads.delete(targetId);
+        entry.cancel();
+      }
+      return;
+    }
+    for (const [id, entry] of [...this.#pendingAttachmentLoads.entries()]) {
+      this.#pendingAttachmentLoads.delete(id);
+      entry.cancel();
+    }
+  }
+
+  #startEnhancedPasteImageLoad(mimeType: SupportedImageMimeType) {
+    const ext = extensionForImageMime(mimeType);
+    const id = `img-${++this.#attachmentSeq}`;
+    const name = `clipboard-${this.#attachmentSeq}.${ext}`;
+    const deferred = Promise.withResolvers<void>();
+    let settled = false;
+
+    this.store.addAttachment({
+      id,
+      kind: 'image',
+      name,
+      mime: mimeType,
+      ext,
+      state: 'loading',
+      progress: 0,
+    });
+    this.scheduler.renderNow();
+
+    const finish = (): void => {
+      if (settled) return;
+      settled = true;
+      this.#pendingAttachmentLoads.delete(id);
+      deferred.resolve();
+    };
+
+    const cancel = (): void => {
+      this.store.removeAttachment(id);
+      finish();
+    };
+
+    this.#pendingAttachmentLoads.set(id, { promise: deferred.promise, cancel });
+
+    return {
+      progress: (fraction: number) => {
+        if (settled) return;
+        this.store.updateAttachment(id, {
+          progress: Math.max(0, Math.min(1, fraction)),
+        });
+        this.scheduler.renderNow();
+      },
+      resolve: (bytes: Uint8Array) => {
+        if (settled) return;
+        const attached = this.#attachImageBytes(bytes, { name, existingId: id });
+        if (!attached) {
+          this.store.removeAttachment(id);
+          this.store.pushToast('Unsupported or oversized pasted image', 'warning', { ttl: 2500 });
+        } else {
+          this.store.pushToast(`Attached ${attached.name}`, 'info', { ttl: 2000 });
+        }
+        this.scheduler.renderNow();
+        finish();
+      },
+      reject: (reason?: string) => {
+        if (settled) return;
+        this.store.removeAttachment(id);
+        if (reason && reason !== 'session closed') {
+          this.store.pushToast('Clipboard image paste failed', 'warning', { ttl: 2000 });
+        }
+        this.scheduler.renderNow();
+        finish();
+      },
+    };
+  }
+
+  async #handleEnhancedPasteText(text: string): Promise<void> {
+    const handled = await this.#handlePastedText(text);
+    if (!handled && text.length > 0) {
+      this.store.draft.insertText(text, { coalesce: false, recordUndo: true });
+    }
+    this.store.clearCtrlCArm();
+    this.store.history.resetNavigation();
+    this.#refreshCompletion();
+    this.scheduler.renderNow();
+  }
+
+  #attachImageBytes(
+    bytes: Uint8Array,
+    options: {
+      readonly name?: string;
+      readonly path?: string;
+      readonly uri?: string;
+      readonly existingId?: string;
+    } = {},
+  ): AttachmentItem | null {
+    if (bytes.byteLength === 0 || bytes.byteLength > MAX_IMAGE_FILE_BYTES) {
+      return null;
+    }
+    const mime = detectImageMimeFromBytes(bytes);
+    if (!mime) return null;
+
+    const ext = extensionForImageMime(mime);
+    const dims = probeImageDimensions(bytes);
+    const blobId = this.session.blob(bytes, mime);
+    const base64Data = Buffer.from(bytes).toString('base64');
+
+    if (options.existingId) {
+      const patch: Partial<Omit<AttachmentItem, 'id'>> = {
+        kind: 'image',
+        ...(options.name ? { name: options.name } : {}),
+        mime,
+        ext,
+        size: bytes.byteLength,
+        ...(dims ? { width: dims.width, height: dims.height } : {}),
+        blobId,
+        base64Data,
+        ...(options.path ? { path: options.path } : {}),
+        ...(options.uri ? { uri: options.uri } : {}),
+        state: 'ready',
+        progress: undefined,
+      };
+      this.store.updateAttachment(options.existingId, patch);
+      return (
+        this.store.getState().pendingAttachments.find(a => a.id === options.existingId) ?? {
+          id: options.existingId,
+          kind: 'image',
+          name: options.name ?? `clipboard.${ext}`,
+          mime,
+          ext,
+          size: bytes.byteLength,
+          ...(dims ? { width: dims.width, height: dims.height } : {}),
+          blobId,
+          base64Data,
+          state: 'ready',
+        }
+      );
+    }
+
+    const id = `img-${++this.#attachmentSeq}`;
+    const att: AttachmentItem = {
+      id,
+      kind: 'image',
+      name: options.name ?? `clipboard-${this.#attachmentSeq}.${ext}`,
+      mime,
+      ext,
+      size: bytes.byteLength,
+      ...(dims ? { width: dims.width, height: dims.height } : {}),
+      blobId,
+      base64Data,
+      ...(options.path ? { path: options.path } : {}),
+      ...(options.uri ? { uri: options.uri } : {}),
+      state: 'ready',
+    };
+    this.store.addAttachment(att);
+    return att;
+  }
+
+  async #attachLocalImageFile(
+    rawPath: string,
+    options: { readonly fallbackClipboard?: boolean; readonly silentToast?: boolean } = {},
+  ): Promise<'attached' | 'enoent' | 'failed'> {
+    const absPath = this.#resolveUserPath(rawPath);
+    let fileStat;
+    try {
+      fileStat = await stat(absPath);
+    } catch (err) {
+      const code = (err as { code?: string }).code;
+      if (code === 'ENOENT' && options.fallbackClipboard && !this.#isRemoteClipboardBlocked()) {
+        const clipImg = await this.#clipboard.readImage();
+        if (clipImg) {
+          const att = this.#attachImageBytes(clipImg.data);
+          if (att) {
+            if (!options.silentToast) {
+              this.store.pushToast(`Attached ${att.name}`, 'info', { ttl: 2000 });
+            }
+            return 'attached';
+          }
+        }
+      }
+      if (!options.silentToast) {
+        const msg = this.#isRemoteClipboardBlocked()
+          ? `Image not found at ${rawPath}. Over SSH this path is local to your client — paste image directly via terminal paste.`
+          : `Image not found: ${rawPath}`;
+        this.store.pushToast(msg, 'warning', { ttl: 3000 });
+      }
+      return code === 'ENOENT' ? 'enoent' : 'failed';
+    }
+
+    if (!fileStat.isFile()) return 'failed';
+
+    const displayPath = this.#toDisplayAttachmentPath(absPath);
+    const name = path.basename(absPath);
+    const uri = toFileUri(absPath);
+
+    if (fileStat.size > MAX_IMAGE_FILE_BYTES) {
+      const ext = path.extname(absPath).replace(/^\./, '') || undefined;
+      this.store.addAttachment({
+        id: `file-${++this.#attachmentSeq}`,
+        kind: 'file',
+        name,
+        ext,
+        mime: guessMimeType(absPath),
+        size: fileStat.size,
+        path: displayPath,
+        uri,
+        state: 'ready',
+      });
+      if (!options.silentToast) {
+        this.store.pushToast(`${name} exceeds 16 MiB; attached as resource_link`, 'warning', {
+          ttl: 3000,
+        });
+      }
+      return 'attached';
+    }
+
+    try {
+      const bytes = new Uint8Array(await readFile(absPath));
+      const att = this.#attachImageBytes(bytes, {
+        name,
+        path: displayPath,
+        uri,
+      });
+      if (!att) {
+        if (options.fallbackClipboard && !this.#isRemoteClipboardBlocked()) {
+          const clipImg = await this.#clipboard.readImage();
+          if (clipImg) {
+            const clipAtt = this.#attachImageBytes(clipImg.data);
+            if (clipAtt) {
+              if (!options.silentToast) {
+                this.store.pushToast(`Attached ${clipAtt.name}`, 'info', { ttl: 2000 });
+              }
+              return 'attached';
+            }
+          }
+        }
+        return 'failed';
+      }
+      if (!options.silentToast) {
+        this.store.pushToast(`Attached ${att.name}`, 'info', { ttl: 2000 });
+      }
+      return 'attached';
+    } catch {
+      return 'failed';
+    }
+  }
+
+  async #attachLocalFile(
+    rawPath: string,
+    options: { readonly silentToast?: boolean } = {},
+  ): Promise<boolean> {
+    const absPath = this.#resolveUserPath(rawPath);
+    let fileStat;
+    try {
+      fileStat = await stat(absPath);
+    } catch {
+      return false;
+    }
+    if (!fileStat.isFile()) return false;
+
+    const mime = guessMimeType(absPath);
+    if (isImageFilePath(absPath) || isImageMimeType(mime)) {
+      const outcome = await this.#attachLocalImageFile(absPath, {
+        fallbackClipboard: false,
+        silentToast: options.silentToast,
+      });
+      return outcome === 'attached';
+    }
+
+    const displayPath = this.#toDisplayAttachmentPath(absPath);
+    const name = path.basename(absPath);
+    const ext = path.extname(absPath).replace(/^\./, '') || undefined;
+    this.store.addAttachment({
+      id: `file-${++this.#attachmentSeq}`,
+      kind: 'file',
+      name,
+      ext,
+      mime,
+      size: fileStat.size,
+      path: displayPath,
+      uri: toFileUri(absPath),
+      state: 'ready',
+    });
+    if (!options.silentToast) {
+      this.store.pushToast(`Attached ${name}`, 'info', { ttl: 2000 });
+    }
+    return true;
+  }
+
+  #collapseLargePaste(rawText: string): AttachmentItem {
+    const normalized = normalizePasteText(rawText);
+    const lineCount = normalized.split('\n').length;
+    const id = `paste-${++this.#attachmentSeq}`;
+    const name = `Pasted text #${++this.#pasteChipSeq}`;
+    const att: AttachmentItem = {
+      id,
+      kind: 'paste',
+      name,
+      mime: 'text/plain',
+      size: Buffer.byteLength(normalized, 'utf8'),
+      pastedText: normalized,
+      lineCount,
+      state: 'ready',
+    };
+    this.store.addAttachment(att);
+    return att;
+  }
+
+  async #handlePastedText(
+    rawText: string,
+    options: { readonly allowEmptyClipboardTrigger?: boolean } = {},
+  ): Promise<boolean> {
+    if (rawText.length === 0) {
+      if (options.allowEmptyClipboardTrigger) {
+        await this.#handleCtrlV();
+        return true;
+      }
+      return false;
+    }
+
+    const imgPaths = extractImagePastePathsFromText(rawText);
+    if (imgPaths && imgPaths.length > 0) {
+      let attachedCount = 0;
+      let hadEnoent = false;
+      for (const p of imgPaths) {
+        const res = await this.#attachLocalImageFile(p, {
+          fallbackClipboard: imgPaths.length === 1,
+          silentToast: imgPaths.length > 1,
+        });
+        if (res === 'attached') attachedCount += 1;
+        else if (res === 'enoent') hadEnoent = true;
+      }
+      if (attachedCount > 0) {
+        if (imgPaths.length > 1) {
+          this.store.pushToast(`Attached ${attachedCount} images`, 'info', { ttl: 2000 });
+        }
+        return true;
+      }
+      // Single missing image path displays diagnostic toast instead of leaking raw path text
+      return hadEnoent;
+    }
+
+    const candidateFiles = extractCandidateFilePathsFromText(rawText);
+    if (candidateFiles && candidateFiles.length > 0) {
+      const checks = await Promise.all(
+        candidateFiles.map(async candidate => {
+          try {
+            const st = await stat(this.#resolveUserPath(candidate));
+            return st.isFile();
+          } catch {
+            return false;
+          }
+        }),
+      );
+      if (checks.every(Boolean)) {
+        let attachedCount = 0;
+        for (const p of candidateFiles) {
+          if (await this.#attachLocalFile(p, { silentToast: candidateFiles.length > 1 })) {
+            attachedCount += 1;
+          }
+        }
+        if (attachedCount > 0) {
+          if (candidateFiles.length > 1) {
+            this.store.pushToast(`Attached ${attachedCount} files`, 'info', { ttl: 2000 });
+          }
+          return true;
+        }
+      }
+    }
+
+    if (shouldCollapsePaste(rawText)) {
+      const att = this.#collapseLargePaste(rawText);
+      const label =
+        (att.lineCount ?? 1) > 1
+          ? `Collapsed ${att.lineCount} pasted lines into chip`
+          : `Collapsed ${att.pastedText?.length ?? 0} pasted chars into chip`;
+      this.store.pushToast(label, 'info', { ttl: 2000 });
+      return true;
+    }
+
+    return false;
+  }
+
+  async #promotePastedEditSlice(insertStart: number, insertedText: string): Promise<void> {
+    const handled = await this.#handlePastedText(insertedText);
+    if (!handled) return;
+
+    const currentText = this.store.draft.text;
+    const insertEnd = insertStart + insertedText.length;
+    if (
+      insertStart >= 0 &&
+      insertEnd <= currentText.length &&
+      currentText.slice(insertStart, insertEnd) === insertedText
+    ) {
+      this.store.draft.removeRangesPreservingSelection([[insertStart, insertEnd]], false);
+    }
+    this.#refreshCompletion();
+    this.scheduler.renderNow();
+  }
+
   #handleEditorEdit(event: EditEvent): void {
     const accepted = this.store.draft.applyEdit(event);
     if (!accepted) return;
@@ -4161,6 +4721,17 @@ export class AppController {
     this.store.history.resetNavigation();
     this.#refreshCompletion();
     this.scheduler.renderNow();
+
+    if (event.text.length > 1) {
+      const looksSpecial =
+        shouldCollapsePaste(event.text) ||
+        Boolean(extractImagePastePathsFromText(event.text)) ||
+        Boolean(extractCandidateFilePathsFromText(event.text));
+      if (looksSpecial) {
+        const normalized = normalizePasteText(event.text);
+        void this.#promotePastedEditSlice(event.from, normalized);
+      }
+    }
   }
 
   #handleEditorUndo(_event: UndoEvent): void {
@@ -4185,39 +4756,74 @@ export class AppController {
     });
   }
 
-  async #handleCtrlV(): Promise<void> {
-    if (this.#clipboard.isRemoteSshWithoutDisplay()) {
+  async #handleRawTextPaste(): Promise<void> {
+    if (this.#isRemoteClipboardBlocked()) {
       this.store.pushToast(
-        'Remote SSH session: local clipboard image is unavailable. Use @path/to/image.png instead.',
+        'Remote SSH session: local clipboard is unavailable.',
+        'warning'
+      );
+      this.scheduler.renderNow();
+      return;
+    }
+    const text = await this.#clipboard.readText();
+    if (text && text.length > 0) {
+      this.store.draft.insertText(text, { coalesce: false, recordUndo: true });
+      this.#refreshCompletion();
+      this.scheduler.renderNow();
+    } else {
+      this.store.pushToast('Clipboard text is empty or unavailable', 'info', { ttl: 2000 });
+      this.scheduler.renderNow();
+    }
+  }
+
+  async #handleCtrlV(): Promise<void> {
+    if (this.#isRemoteClipboardBlocked()) {
+      this.store.pushToast(
+        'Remote SSH session: local clipboard image is unavailable. Use terminal paste or @path/to/image.png instead.',
         'warning'
       );
       this.scheduler.renderNow();
       return;
     }
 
-    const img = await this.#clipboard.readImage();
-    if (img) {
-      const blobId = this.session.blob(img.data, img.mimeType);
-      const id = `img-${++this.#attachmentSeq}`;
-      const att: AttachmentItem = {
-        id,
-        kind: 'image',
-        name: `clipboard-${this.#attachmentSeq}.png`,
-        mime: img.mimeType,
-        ext: 'png',
-        size: img.data.byteLength,
-        blobId,
-        base64Data: Buffer.from(img.data).toString('base64'),
-      };
-      this.store.addAttachment(att);
-      this.store.pushToast(`Attached ${att.name}`, 'info', { ttl: 2000 });
-      this.scheduler.renderNow();
-      return;
+    const fileUrls = (await this.#clipboard.readFileUrls?.()) ?? [];
+    if (fileUrls.length > 0) {
+      let attachedCount = 0;
+      for (const filePath of fileUrls) {
+        if (await this.#attachLocalFile(filePath, { silentToast: fileUrls.length > 1 })) {
+          attachedCount += 1;
+        }
+      }
+      if (attachedCount > 0) {
+        if (fileUrls.length > 1) {
+          this.store.pushToast(`Attached ${attachedCount} files from Finder`, 'info', {
+            ttl: 2000,
+          });
+        }
+        this.scheduler.renderNow();
+        return;
+      }
     }
 
-    const text = await this.#clipboard.readText();
+    const textPromise = this.#clipboard.readText().catch(() => null);
+    const img = await this.#clipboard.readImage();
+    if (img) {
+      const att = this.#attachImageBytes(img.data);
+      if (att) {
+        this.store.pushToast(`Attached ${att.name}`, 'info', { ttl: 2000 });
+        this.scheduler.renderNow();
+        return;
+      }
+    }
+
+    const text = await textPromise;
     if (text && text.length > 0) {
-      this.store.draft.insertText(text, { coalesce: false, recordUndo: true });
+      const handled = await this.#handlePastedText(text);
+      if (!handled) {
+        this.store.draft.insertText(text, { coalesce: false, recordUndo: true });
+      }
+      this.store.clearCtrlCArm();
+      this.store.history.resetNavigation();
       this.#refreshCompletion();
       this.scheduler.renderNow();
     } else {
@@ -4244,16 +4850,19 @@ export class AppController {
       const relPath = accepted.item.value;
       const absPath = path.resolve(this.store.getState().cwd, relPath);
       this.#suppressedMentionPaths.delete(this.#normalizeMentionPathKey(relPath));
-      const ext = path.extname(relPath).replace(/^\./, '') || undefined;
-      this.store.addAttachment({
-        id: `file-${++this.#attachmentSeq}`,
-        kind: 'file',
-        name: path.basename(relPath),
-        ext,
-        mime: guessMimeType(absPath),
-        path: relPath,
-        uri: toFileUri(absPath),
-      });
+      const attached = await this.#attachLocalFile(absPath, { silentToast: true });
+      if (!attached) {
+        const ext = path.extname(relPath).replace(/^\./, '') || undefined;
+        this.store.addAttachment({
+          id: `file-${++this.#attachmentSeq}`,
+          kind: 'file',
+          name: path.basename(relPath),
+          ext,
+          mime: guessMimeType(absPath),
+          path: relPath,
+          uri: toFileUri(absPath),
+        });
+      }
     }
 
     this.scheduler.renderNow();
@@ -4276,10 +4885,15 @@ export class AppController {
   ): Promise<void> {
     const isolated = options.isolated === true;
     const deliveryMode: PromptDeliveryMode = options.mode ?? 'auto';
-    const text = rawText.trim();
+    if (!isolated && this.#pendingAttachmentLoads.size > 0) {
+      await Promise.allSettled([...this.#pendingAttachmentLoads.values()].map(l => l.promise));
+    }
+
+    const baseText = rawText.trim();
     const pendingAttachments = isolated
       ? []
-      : [...this.store.getState().pendingAttachments];
+      : this.store.getState().pendingAttachments.filter(att => att.state !== 'loading');
+    const text = combinePromptWithPasteChips(baseText, pendingAttachments);
 
     if (text.length === 0 && pendingAttachments.length === 0) {
       return;
@@ -5275,6 +5889,58 @@ export class AppController {
       const mimeType = guessMimeType(absPath);
       const name = path.basename(absPath);
 
+      if (isImageFilePath(absPath) || isImageMimeType(mimeType)) {
+        if (caps.image === false) {
+          blocks.push({
+            type: 'resource_link',
+            uri,
+            name,
+            mimeType,
+            size: fileStat.size,
+          });
+          this.store.pushToast('Current backend does not support image attachments', 'warning', {
+            ttl: 3000,
+          });
+          return;
+        }
+        if (fileStat.size > MAX_IMAGE_FILE_BYTES) {
+          blocks.push({
+            type: 'resource_link',
+            uri,
+            name,
+            mimeType,
+            size: fileStat.size,
+          });
+          this.store.pushToast(`${name} exceeds 16 MiB; attached as resource_link`, 'info', {
+            ttl: 3000,
+          });
+          return;
+        }
+        try {
+          const bytes = new Uint8Array(await readFile(absPath));
+          const detectedMime = detectImageMimeFromBytes(bytes);
+          if (detectedMime) {
+            blocks.push({
+              type: 'image',
+              mimeType: detectedMime,
+              data: Buffer.from(bytes).toString('base64'),
+              uri,
+            });
+            return;
+          }
+        } catch {
+          // Fall through to resource_link fallback on read failure
+        }
+        blocks.push({
+          type: 'resource_link',
+          uri,
+          name,
+          mimeType,
+          size: fileStat.size,
+        });
+        return;
+      }
+
       if (caps.embeddedContext === false || fileStat.size > MAX_EMBEDDED_FILE_BYTES) {
         blocks.push({
           type: 'resource_link',
@@ -5331,6 +5997,7 @@ export class AppController {
 
     for (const att of attachments) {
       if (att.kind === 'image') {
+        if (att.state === 'loading' || att.state === 'error') continue;
         if (caps.image === false) {
           this.store.pushToast('Current backend does not support image attachments', 'warning');
           continue;
@@ -5340,7 +6007,15 @@ export class AppController {
             type: 'image',
             mimeType: att.mime ?? 'image/png',
             data: att.base64Data,
+            ...(att.uri ? { uri: att.uri } : {}),
           });
+          if (att.path) {
+            const absPath = this.#resolveUserPath(att.path);
+            const normKey = process.platform === 'win32' ? absPath.toLowerCase() : absPath;
+            includedFiles.add(normKey);
+          }
+        } else if (att.path) {
+          await appendFilePath(att.path);
         }
       } else if (att.kind === 'file' && att.path) {
         await appendFilePath(att.path);
@@ -10574,11 +11249,17 @@ export class AppController {
             void this.#promoteQueuedMessage(id);
           },
           onRemoveAttachment: id => {
+            if (this.#pendingAttachmentLoads.has(id)) {
+              this.#cancelPendingAttachmentLoads(id);
+              this.#refreshCompletion();
+              this.scheduler.renderNow();
+              return;
+            }
             const removed = this.store
               .getState()
               .pendingAttachments.find(att => att.id === id);
             this.store.removeAttachment(id);
-            if (removed?.kind === 'file' && removed.path) {
+            if ((removed?.kind === 'file' || removed?.kind === 'image') && removed.path) {
               this.#suppressedMentionPaths.add(this.#normalizeMentionPathKey(removed.path));
               this.#removeMentionTokenFromDraft(removed.path);
             }
