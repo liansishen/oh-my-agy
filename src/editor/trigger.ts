@@ -174,21 +174,22 @@ export function detectCompletionTrigger(text: string, cursor: number): Completio
   const end = clampUtf16Offset(text, cursor, 'left');
   const before = text.slice(0, end);
 
-  // 1. Check leading `/` slash command trigger:
-  //    Valid only on the first line, optional leading spaces/tabs, and no whitespace after `/`.
   if (!before.includes('\n')) {
-    const slashMatch = /^([ \t]*)(\/[^\s]*)$/.exec(before);
+    const slashMatch = /^([ \t]*)(\/[^\s/\\]*)$/.exec(before);
     if (slashMatch) {
-      const leading = slashMatch[1] ?? '';
-      const raw = slashMatch[2] ?? '/';
-      const start = leading.length;
-      return {
-        kind: 'slash',
-        start,
-        end,
-        query: raw.slice(1),
-        raw,
-      };
+      const afterToken = /^[^\s]*/.exec(text.slice(end))?.[0] ?? '';
+      if (!/[/\\]/.test(afterToken)) {
+        const leading = slashMatch[1] ?? '';
+        const raw = slashMatch[2] ?? '/';
+        const start = leading.length;
+        return {
+          kind: 'slash',
+          start,
+          end,
+          query: raw.slice(1),
+          raw,
+        };
+      }
     }
   }
 

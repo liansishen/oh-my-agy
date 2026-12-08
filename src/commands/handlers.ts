@@ -195,28 +195,91 @@ export function parseCopyReverseIndex(raw: string): number {
   return Number.isSafeInteger(parsed) && parsed >= 1 ? parsed : 1;
 }
 
-/**
- * Parse a raw input string into a slash command if it starts with `/`.
- * Returns null for ordinary chat messages (including `/` alone or `/ foo`).
- */
-export function parseSlashInput(raw: string): ParsedSlashInput | null {
+const SLASH_COMMAND_NAME_RE = /^(?:\?|[A-Za-z][A-Za-z0-9_-]*(?::[A-Za-z0-9_-]+)*)$/;
+
+export interface DispatchSlashCommandOptions {
+  /**
+   * Optional filesystem existence check used to treat existing top-level paths
+   * (such as `/tmp`, `/etc`, `/Users`, `/Applications`) as ordinary chat input
+   * rather than unknown slash commands. Omit for pure syntactic dispatch.
+   */
+  readonly pathExists?: (candidate: string) => boolean;
+}
+
+interface RawSlashParts {
+  readonly name: string;
+  readonly argsText: string;
+  readonly trimmed: string;
+}
+
+export function isSlashCommandName(name: string): boolean {
+  return SLASH_COMMAND_NAME_RE.test(name);
+}
+
+function resolveRegisteredCommand(
+  name: string,
+  registry: CommandRegistry,
+): SlashCommandDef | undefined {
+  const direct = registry.resolve(name);
+  if (direct) return direct;
+  if (name.toLowerCase().startsWith('skill:')) {
+    const skillName = name.slice('skill:'.length).trim();
+    if (skillName.length > 0) {
+      return registry.resolve(skillName);
+    }
+  }
+  return undefined;
+}
+
+function isExistingRootPath(
+  parts: RawSlashParts,
+  pathExists: ((candidate: string) => boolean) | undefined,
+): boolean {
+  if (!pathExists || parts.name === '?' || parts.name.includes(':')) {
+    return false;
+  }
+  if (pathExists(`/${parts.name}`)) {
+    return true;
+  }
+  return parts.argsText.length > 0 && !parts.trimmed.includes('\n') && pathExists(parts.trimmed);
+}
+
+function extractRawSlashParts(raw: string): RawSlashParts | null {
   const trimmed = raw.trim();
   if (!trimmed.startsWith('/')) return null;
 
-  // Match `/<cmd>` followed by optional whitespace + rest (may span multiple lines for passthrough commands)
   const match = /^\/([^\s]+)([\s\S]*)$/.exec(trimmed);
   if (!match) return null;
 
   const name = match[1] ?? '';
   if (!name) return null;
 
-  const argsText = (match[2] ?? '').trim();
   return {
     name,
-    argsText,
-    args: argsText.length > 0 ? splitArgs(argsText) : [],
-    raw: trimmed,
+    argsText: (match[2] ?? '').trim(),
+    trimmed,
   };
+}
+
+function buildParsedSlashInput(parts: RawSlashParts): ParsedSlashInput {
+  return {
+    name: parts.name,
+    argsText: parts.argsText,
+    args: parts.argsText.length > 0 ? splitArgs(parts.argsText) : [],
+    raw: parts.trimmed,
+  };
+}
+
+/**
+ * Parse a raw input string into a slash command if it starts with `/` and has a
+ * valid slash command token. Returns null for ordinary chat messages (including
+ * `/` alone, `/ foo`, file paths like `/Users/...`, `/etc/hosts`, `/README.md`,
+ * `/D:/...`, or comments like `// ...`).
+ */
+export function parseSlashInput(raw: string): ParsedSlashInput | null {
+  const parts = extractRawSlashParts(raw);
+  if (!parts || !isSlashCommandName(parts.name)) return null;
+  return buildParsedSlashInput(parts);
 }
 
 /**
@@ -225,16 +288,18 @@ export function parseSlashInput(raw: string): ParsedSlashInput | null {
 export function dispatchSlashCommand(
   rawInput: string,
   registry: CommandRegistry,
+  options: DispatchSlashCommandOptions = {},
 ): CommandDispatchResult {
-  const parsed = parseSlashInput(rawInput);
-  if (!parsed) {
+  const parts = extractRawSlashParts(rawInput);
+  if (!parts) {
     return { isCommand: false };
   }
 
   // Precise `/swarm` routing:
   // - `/swarm board [query]` -> local `open_swarm_board` action
   // - `/swarm` or `/swarm <anything else>` -> ALWAYS passthrough untouched to `agy acp`
-  if (parsed.name.toLowerCase() === 'swarm') {
+  if (parts.name.toLowerCase() === 'swarm') {
+    const parsed = buildParsedSlashInput(parts);
     const boardMatch = /^board(?:\s+([\s\S]*))?$/i.exec(parsed.argsText);
     if (boardMatch) {
       const query = (boardMatch[1] ?? '').trim();
@@ -266,16 +331,14 @@ export function dispatchSlashCommand(
     };
   }
 
-  // Support `/skill:<name>` invocation syntax by unwrapping to the underlying ACP skill command
-  let command = registry.resolve(parsed.name);
-  if (!command && parsed.name.toLowerCase().startsWith('skill:')) {
-    const skillName = parsed.name.slice('skill:'.length).trim();
-    if (skillName.length > 0) {
-      command = registry.resolve(skillName);
-    }
-  }
+  const command = resolveRegisteredCommand(parts.name, registry);
 
   if (!command) {
+    if (!isSlashCommandName(parts.name) || isExistingRootPath(parts, options.pathExists)) {
+      return { isCommand: false };
+    }
+
+    const parsed = buildParsedSlashInput(parts);
     const suggestions = registry
       .search(parsed.name, 3)
       .map((m) => `/${m.command.name}`);
@@ -290,6 +353,8 @@ export function dispatchSlashCommand(
       },
     };
   }
+
+  const parsed = buildParsedSlashInput(parts);
 
   // Dynamic ACP command or built-in passthrough (`/compact`)
   if (command.passthrough || !command.builtinId) {

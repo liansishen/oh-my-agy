@@ -16,6 +16,7 @@ import {
   inferOrchestratorDefaultPlannerModel,
   isOrchestratorModelId,
 } from '../acp/model';
+import { isSlashCommandName } from '../commands/handlers';
 import type { SlashCommandDef } from '../commands/registry';
 import { parseOrchestratorModelSpec } from '../config/agy_settings';
 import type { DraftState } from '../editor/draft';
@@ -318,9 +319,8 @@ export function computeEditorDecor(text: string): readonly Decor[] | undefined {
   if (!text) return undefined;
   const decor: Decor[] = [];
 
-  // 1. Leading `/command` (including `/skill:<name>` or `/swarm board`)
-  const slashMatch = /^\/([A-Za-z0-9_:-]+)/.exec(text);
-  if (slashMatch) {
+  const slashMatch = /^\/([^\s]+)/.exec(text);
+  if (slashMatch && isSlashCommandName(slashMatch[1]!)) {
     decor.push({
       from: 0,
       to: slashMatch[0].length,
