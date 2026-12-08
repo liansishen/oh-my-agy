@@ -345,6 +345,27 @@ describe('Completion trigger detection & replacement', () => {
     expect(detectCompletionTrigger('/model gemini', 13)).toBeNull();
     // Second line starting with '/' should not trigger slash completion
     expect(detectCompletionTrigger('line1\n/etc/hosts', 16)).toBeNull();
+    expect(detectCompletionTrigger('/Users/alice/file.ts', 20)).toBeNull();
+    expect(detectCompletionTrigger('/Users/alice/file.ts', 1)).toBeNull();
+    expect(detectCompletionTrigger('/log/app.txt', 4)).toBeNull();
+    expect(detectCompletionTrigger('/tmp/shot.png', 2)).toBeNull();
+    expect(detectCompletionTrigger('/Users/alice/My\\ Folder/a.png', 29)).toBeNull();
+    expect(detectCompletionTrigger('//comment', 9)).toBeNull();
+    expect(detectCompletionTrigger('/D:/Projects/foo', 16)).toBeNull();
+    expect(detectCompletionTrigger('/model', 3)).toEqual({
+      kind: 'slash',
+      start: 0,
+      end: 3,
+      query: 'mo',
+      raw: '/mo',
+    });
+    expect(detectCompletionTrigger('/skill:', 7)).toEqual({
+      kind: 'slash',
+      start: 0,
+      end: 7,
+      query: 'skill:',
+      raw: '/skill:',
+    });
 
     // `@file` trigger at start, after whitespace, after punctuation, and after slash command
     expect(detectCompletionTrigger('@src/app', 8)).toEqual({
@@ -711,6 +732,96 @@ describe('CommandRegistry & Handlers', () => {
       'thinking:off',
       'thought:high',
     ]);
+  });
+
+  test('treats dragged file paths, routes, comments, and existing root paths as ordinary chat prompts', () => {
+    const registry = new CommandRegistry();
+    registry.setAcpCommands([
+      { name: 'plan', description: 'Create plan' },
+      { name: 'next.js', description: 'Custom dotted ACP skill' },
+    ]);
+
+    const nonCommandInputs = [
+      '/Users/alice/Desktop/screenshot.png',
+      '/Users/alice/Desktop/screenshot.png 帮我看下这个报错',
+      '/Users/alice/My\\ Folder/file.txt',
+      '/Users/alice/My Folder/file.txt',
+      '/etc/hosts',
+      '/D:/Projects/oh-my-agy/README.md',
+      '/D:',
+      '/C:\\Users\\alice\\file.txt',
+      '/README.md',
+      '/.env',
+      '/image.png 请分析',
+      '/api/v1/users 为什么返回 500',
+      '// this is a comment',
+      '/* block comment */',
+      '/中文提示词',
+      '/123',
+      '/skill:',
+    ];
+
+    for (const input of nonCommandInputs) {
+      expect(parseSlashInput(input)).toBeNull();
+      expect(dispatchSlashCommand(input, registry, { pathExists: () => false }).isCommand).toBe(
+        false,
+      );
+    }
+
+    const probedPaths: string[] = [];
+    const existing = new Set(['/tmp', '/Applications', '/My Folder', '/export']);
+    const pathExists = (p: string) => {
+      probedPaths.push(p);
+      return existing.has(p);
+    };
+    expect(dispatchSlashCommand('/tmp', registry, { pathExists }).isCommand).toBe(false);
+    expect(dispatchSlashCommand('/Applications 里面有哪些应用', registry, { pathExists }).isCommand).toBe(
+      false,
+    );
+    expect(dispatchSlashCommand('/My Folder', registry, { pathExists }).isCommand).toBe(false);
+    expect(dispatchSlashCommand('/tmp', registry).isCommand).toBe(true);
+
+    const exportCmd = dispatchSlashCommand('/export', registry, { pathExists });
+    expect(exportCmd.isCommand).toBe(true);
+    if (exportCmd.isCommand) {
+      expect(exportCmd.action).toEqual({ type: 'export_transcript' });
+    }
+    expect(dispatchSlashCommand('/export/file.txt', registry, { pathExists }).isCommand).toBe(
+      false,
+    );
+
+    probedPaths.length = 0;
+    for (const unknownNamespaced of ['/skill:nonexistent', '/plugin:nonexistent']) {
+      const res = dispatchSlashCommand(unknownNamespaced, registry, { pathExists });
+      expect(res.isCommand).toBe(true);
+      if (res.isCommand) {
+        expect(res.action.type).toBe('unknown_command');
+      }
+    }
+    expect(probedPaths).toEqual([]);
+
+    const unknownRes = dispatchSlashCommand('/modl', registry, { pathExists });
+    expect(unknownRes.isCommand).toBe(true);
+    if (unknownRes.isCommand) {
+      expect(unknownRes.action.type).toBe('unknown_command');
+      if (unknownRes.action.type === 'unknown_command') {
+        expect(unknownRes.action.commandName).toBe('modl');
+        expect(unknownRes.action.suggestions).toContain('/model');
+      }
+    }
+
+    for (const dottedInput of ['/next.js upgrade router', '/skill:next.js upgrade router']) {
+      const dottedCmd = dispatchSlashCommand(dottedInput, registry, { pathExists });
+      expect(dottedCmd.isCommand).toBe(true);
+      if (dottedCmd.isCommand) {
+        expect(dottedCmd.action).toEqual({
+          type: 'passthrough_prompt',
+          text: '/next.js upgrade router',
+          commandName: 'next.js',
+          source: 'agy',
+        });
+      }
+    }
   });
 });
 

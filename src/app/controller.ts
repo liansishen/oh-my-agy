@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -341,6 +342,8 @@ export interface AppControllerOptions {
   readonly enableTodoMcp?: boolean;
   /** Optional external editor hook override for `/todo edit` in offline tests. */
   readonly editTodoExternal?: (initialMarkdown: string) => Promise<string | null>;
+  /** Optional filesystem existence probe used to treat dragged root paths as normal prompts. */
+  readonly pathExists?: (candidate: string) => boolean;
 }
 
 function cloneConfig(config: OmaConfig): OmaConfig {
@@ -663,6 +666,7 @@ export class AppController {
   readonly #todoAutoClearDelayMs: number;
   readonly #enableTodoMcpOverride?: boolean;
   readonly #editTodoExternal?: (initialMarkdown: string) => Promise<string | null>;
+  readonly #pathExists: (candidate: string) => boolean;
   readonly #metricsTracker: SessionMetricsTracker;
 
   #acpClient: AcpClient | null = null;
@@ -794,6 +798,15 @@ export class AppController {
         : TODO_AUTO_CLEAR_DELAY_MS;
     this.#enableTodoMcpOverride = options.enableTodoMcp;
     this.#editTodoExternal = options.editTodoExternal;
+    this.#pathExists =
+      options.pathExists ??
+      ((candidate: string) => {
+        try {
+          return existsSync(candidate);
+        } catch {
+          return false;
+        }
+      });
     this.#metricsTracker = new SessionMetricsTracker({
       ...(this.#baseBrainDir ? { baseBrainDir: this.#baseBrainDir } : {}),
       now: this.#now,
@@ -4289,25 +4302,30 @@ export class AppController {
     this.store.dismissCompletion();
 
     // Check slash commands; passthrough commands retain pending attachments (agy >= 1.5.15)
-    const dispatched = dispatchSlashCommand(text, this.store.commands);
+    const dispatched = dispatchSlashCommand(text, this.store.commands, {
+      pathExists: this.#pathExists,
+    });
     if (
       dispatched.isCommand &&
       (pendingAttachments.length === 0 || dispatched.action.type === 'passthrough_prompt')
     ) {
+      const isUnknownCommand = dispatched.action.type === 'unknown_command';
       const passthroughSuppressed = isolated
         ? new Set<string>()
         : new Set(this.#suppressedMentionPaths);
-      if (!isolated) {
-        this.store.draft.reset();
-        if (dispatched.action.type === 'passthrough_prompt') {
-          if (pendingAttachments.length > 0) {
-            this.store.clearAttachments();
+      if (!isUnknownCommand) {
+        if (!isolated) {
+          this.store.draft.reset();
+          if (dispatched.action.type === 'passthrough_prompt') {
+            if (pendingAttachments.length > 0) {
+              this.store.clearAttachments();
+            }
+            this.#suppressedMentionPaths.clear();
           }
-          this.#suppressedMentionPaths.clear();
         }
+        void this.store.history.push(text, this.store.getState().cwd);
+        this.scheduler.renderNow();
       }
-      void this.store.history.push(text, this.store.getState().cwd);
-      this.scheduler.renderNow();
       await executeCommandAction(
         dispatched.action,
         this.#commandExecutor({
