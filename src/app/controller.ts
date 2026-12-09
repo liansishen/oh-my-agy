@@ -239,6 +239,9 @@ import {
 
 const MAX_EMBEDDED_FILE_BYTES = 256 * 1024;
 const MAX_IMAGE_FILE_BYTES = 16 * 1024 * 1024;
+const MAX_AUDIO_FILE_BYTES = 20 * 1024 * 1024;
+const MAX_VIDEO_FILE_BYTES = 20 * 1024 * 1024;
+const MAX_PDF_FILE_BYTES = 20 * 1024 * 1024;
 const DONE_TO_IDLE_DELAY_MS = 1500;
 const DEFAULT_BACKGROUND_DONE_GRACE_MS = 2000;
 const DEFAULT_BACKGROUND_WAKEUP_GRACE_MS = 10_000;
@@ -497,6 +500,43 @@ function guessMimeType(filePath: string): string {
       return 'image/gif';
     case '.webp':
       return 'image/webp';
+    case '.pdf':
+      return 'application/pdf';
+    case '.mp3':
+      return 'audio/mpeg';
+    case '.wav':
+      return 'audio/wav';
+    case '.ogg':
+    case '.oga':
+      return 'audio/ogg';
+    case '.flac':
+      return 'audio/flac';
+    case '.aac':
+      return 'audio/aac';
+    case '.m4a':
+      return 'audio/mp4';
+    case '.opus':
+      return 'audio/opus';
+    case '.weba':
+      return 'audio/webm';
+    case '.mp4':
+    case '.m4v':
+      return 'video/mp4';
+    case '.webm':
+      return 'video/webm';
+    case '.mov':
+      return 'video/quicktime';
+    case '.mpeg':
+    case '.mpg':
+      return 'video/mpeg';
+    case '.avi':
+      return 'video/x-msvideo';
+    case '.mkv':
+      return 'video/x-matroska';
+    case '.3gp':
+      return 'video/3gpp';
+    case '.wmv':
+      return 'video/x-ms-wmv';
     default:
       return 'text/plain';
   }
@@ -504,6 +544,22 @@ function guessMimeType(filePath: string): string {
 
 function isImageMimeType(mimeType: string | undefined): boolean {
   return Boolean(mimeType && mimeType.toLowerCase().startsWith('image/'));
+}
+
+function isAudioMimeType(mimeType: string | undefined): boolean {
+  return Boolean(mimeType && mimeType.toLowerCase().startsWith('audio/'));
+}
+
+function isVideoMimeType(mimeType: string | undefined): boolean {
+  return Boolean(mimeType && mimeType.toLowerCase().startsWith('video/'));
+}
+
+function isPdfMimeType(mimeType: string | undefined): boolean {
+  return Boolean(mimeType && mimeType.toLowerCase() === 'application/pdf');
+}
+
+function formatMiBLimit(bytes: number): string {
+  return `${Math.round(bytes / (1024 * 1024))} MiB`;
 }
 
 function combinePromptWithPasteChips(
@@ -5932,6 +5988,118 @@ export class AppController {
               mimeType: detectedMime,
               data: Buffer.from(bytes).toString('base64'),
               uri,
+            });
+            return;
+          }
+        } catch {
+          // Fall through to resource_link fallback on read failure
+        }
+        blocks.push({
+          type: 'resource_link',
+          uri,
+          name,
+          mimeType,
+          size: fileStat.size,
+        });
+        return;
+      }
+
+      if (isAudioMimeType(mimeType)) {
+        if (caps.audio !== true) {
+          blocks.push({
+            type: 'resource_link',
+            uri,
+            name,
+            mimeType,
+            size: fileStat.size,
+          });
+          this.store.pushToast('Current backend does not support audio attachments', 'warning', {
+            ttl: 3000,
+          });
+          return;
+        }
+        if (fileStat.size === 0 || fileStat.size > MAX_AUDIO_FILE_BYTES) {
+          blocks.push({
+            type: 'resource_link',
+            uri,
+            name,
+            mimeType,
+            size: fileStat.size,
+          });
+          if (fileStat.size > MAX_AUDIO_FILE_BYTES) {
+            this.store.pushToast(
+              `${name} exceeds ${formatMiBLimit(MAX_AUDIO_FILE_BYTES)}; attached as resource_link`,
+              'info',
+              { ttl: 3000 }
+            );
+          }
+          return;
+        }
+        try {
+          const bytes = new Uint8Array(await readFile(absPath));
+          if (bytes.byteLength > 0 && bytes.byteLength <= MAX_AUDIO_FILE_BYTES) {
+            blocks.push({
+              type: 'audio',
+              mimeType,
+              data: Buffer.from(bytes).toString('base64'),
+            });
+            return;
+          }
+        } catch {
+          // Fall through to resource_link fallback on read failure
+        }
+        blocks.push({
+          type: 'resource_link',
+          uri,
+          name,
+          mimeType,
+          size: fileStat.size,
+        });
+        return;
+      }
+
+      if (isVideoMimeType(mimeType) || isPdfMimeType(mimeType)) {
+        const supportsEmbeddedMedia =
+          caps.embeddedContext !== false &&
+          (caps.audio === true || isSemverAtLeast(this.#getAgentVersion(), 1, 5, 27));
+        if (!supportsEmbeddedMedia) {
+          blocks.push({
+            type: 'resource_link',
+            uri,
+            name,
+            mimeType,
+            size: fileStat.size,
+          });
+          return;
+        }
+        const maxBytes = isPdfMimeType(mimeType) ? MAX_PDF_FILE_BYTES : MAX_VIDEO_FILE_BYTES;
+        if (fileStat.size === 0 || fileStat.size > maxBytes) {
+          blocks.push({
+            type: 'resource_link',
+            uri,
+            name,
+            mimeType,
+            size: fileStat.size,
+          });
+          if (fileStat.size > maxBytes) {
+            this.store.pushToast(
+              `${name} exceeds ${formatMiBLimit(maxBytes)}; attached as resource_link`,
+              'info',
+              { ttl: 3000 }
+            );
+          }
+          return;
+        }
+        try {
+          const bytes = new Uint8Array(await readFile(absPath));
+          if (bytes.byteLength > 0 && bytes.byteLength <= maxBytes) {
+            blocks.push({
+              type: 'resource',
+              resource: {
+                uri,
+                mimeType,
+                blob: Buffer.from(bytes).toString('base64'),
+              },
             });
             return;
           }

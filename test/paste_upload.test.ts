@@ -1,5 +1,7 @@
-import { describe, expect, test } from 'bun:test';
+import { afterEach, describe, expect, test } from 'bun:test';
 import { EventEmitter } from 'node:events';
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import type { TermInput } from '@stencil-hq/tern';
 
 import {
@@ -10,6 +12,12 @@ import {
   normalizePastedPath,
   shouldCollapsePaste,
 } from '../src/editor/paste.ts';
+import {
+  cleanupHarnessTempDirs,
+  createTestController,
+  makeHarnessTempDir,
+  waitFor,
+} from './helpers/controller_harness.ts';
 import { AppStore } from '../src/state/store.ts';
 import {
   detectImageMimeFromBytes,
@@ -320,5 +328,107 @@ describe('OSC 5522 splitter, controller & AppStore attachment updates', () => {
     });
     expect(store.hasLoadingAttachments()).toBe(false);
     expect(store.getState().pendingAttachments).toHaveLength(1);
+  });
+});
+
+describe('multimodal audio, video & PDF prompt blocks (agy 1.5.27)', () => {
+  afterEach(() => cleanupHarnessTempDirs());
+
+  test('encodes audio, PDF, and video attachments on agy 1.5.27 and degrades cleanly on empty files or legacy backends', async () => {
+    const tmp1527 = makeHarnessTempDir('oma-media-1527-');
+    const wavBytes = Buffer.from('RIFFdemoWAVEfmt data', 'ascii');
+    const pdfBytes = Buffer.from('%PDF-1.4\n%%EOF\n', 'ascii');
+    const mp4Bytes = Buffer.from([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70]);
+
+    writeFileSync(join(tmp1527, 'voice.wav'), wavBytes);
+    writeFileSync(join(tmp1527, 'doc.pdf'), pdfBytes);
+    writeFileSync(join(tmp1527, 'clip.mp4'), mp4Bytes);
+    writeFileSync(join(tmp1527, 'empty.wav'), Buffer.alloc(0));
+    writeFileSync(join(tmp1527, 'empty.pdf'), Buffer.alloc(0));
+
+    const ctx1527 = await createTestController({
+      tmp: tmp1527,
+      cwd: tmp1527,
+      agentVersion: '1.5.27',
+      promptCapabilities: { image: true, audio: true, embeddedContext: true },
+    });
+    await ctx1527.boot();
+
+    await ctx1527.controller.submitInput('@voice.wav @doc.pdf @clip.mp4 @empty.wav @empty.pdf inspect');
+    await waitFor(() => ctx1527.acp.sentPrompts.length === 1);
+    const blocks1527 = ctx1527.acp.sentPrompts[0]!.blocks as unknown as Array<Record<string, unknown>>;
+
+    expect(blocks1527[0]).toEqual({
+      type: 'audio',
+      mimeType: 'audio/wav',
+      data: wavBytes.toString('base64'),
+    });
+    expect(blocks1527[1]).toMatchObject({
+      type: 'resource',
+      resource: {
+        mimeType: 'application/pdf',
+        blob: pdfBytes.toString('base64'),
+      },
+    });
+    expect(blocks1527[2]).toMatchObject({
+      type: 'resource',
+      resource: {
+        mimeType: 'video/mp4',
+        blob: mp4Bytes.toString('base64'),
+      },
+    });
+    expect(blocks1527[3]).toMatchObject({
+      type: 'resource_link',
+      name: 'empty.wav',
+      mimeType: 'audio/wav',
+      size: 0,
+    });
+    expect(blocks1527[4]).toMatchObject({
+      type: 'resource_link',
+      name: 'empty.pdf',
+      mimeType: 'application/pdf',
+      size: 0,
+    });
+    expect(blocks1527[5]).toEqual({
+      type: 'text',
+      text: '@voice.wav @doc.pdf @clip.mp4 @empty.wav @empty.pdf inspect',
+    });
+    await ctx1527.shutdown();
+
+    // Legacy agy 1.5.26 (audio: false) falls back to resource_link with real MIME types
+    const tmp1526 = makeHarnessTempDir('oma-media-1526-');
+    writeFileSync(join(tmp1526, 'voice.wav'), wavBytes);
+    writeFileSync(join(tmp1526, 'doc.pdf'), pdfBytes);
+    writeFileSync(join(tmp1526, 'clip.mp4'), mp4Bytes);
+
+    const ctx1526 = await createTestController({
+      tmp: tmp1526,
+      cwd: tmp1526,
+      agentVersion: '1.5.26',
+      promptCapabilities: { image: true, audio: false, embeddedContext: true },
+    });
+    await ctx1526.boot();
+
+    await ctx1526.controller.submitInput('@voice.wav @doc.pdf @clip.mp4 check');
+    await waitFor(() => ctx1526.acp.sentPrompts.length === 1);
+    const blocks1526 = ctx1526.acp.sentPrompts[0]!.blocks as unknown as Array<Record<string, unknown>>;
+
+    expect(blocks1526[0]).toMatchObject({
+      type: 'resource_link',
+      name: 'voice.wav',
+      mimeType: 'audio/wav',
+    });
+    expect(blocks1526[1]).toMatchObject({
+      type: 'resource_link',
+      name: 'doc.pdf',
+      mimeType: 'application/pdf',
+    });
+    expect(blocks1526[2]).toMatchObject({
+      type: 'resource_link',
+      name: 'clip.mp4',
+      mimeType: 'video/mp4',
+    });
+    expect(blocks1526.some(b => b.type === 'audio' || b.type === 'resource')).toBe(false);
+    await ctx1526.shutdown();
   });
 });
