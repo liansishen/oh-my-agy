@@ -845,4 +845,32 @@ describe('git_tui repository snapshot, diff, and actions', () => {
       expect(d256.unifiedDiff).toContain('+sha256 line');
     }
   });
+
+  test('countUnifiedDiffStats counts deleted -- lines and added ++ lines inside hunks without counting file headers', async () => {
+    const sampleDiff = [
+      'diff --git a/query.sql b/query.sql',
+      'index 1111111..2222222 100644',
+      '--- a/query.sql',
+      '+++ b/query.sql',
+      '@@ -1,4 +1,4 @@',
+      ' SELECT 1;',
+      '--- SQL comment removed',
+      '---flag-removed',
+      '+++counter',
+      '+++header-added',
+      ' SELECT 2;',
+    ].join('\n');
+
+    const res = await loadGitFileDiff('/tmp/mock-repo', {
+      path: 'query.sql',
+      kind: 'modified',
+      area: 'unstaged',
+    }, {
+      exec: async () => ({ exitCode: 0, stdout: sampleDiff, stderr: '' }),
+    });
+
+    expect(res.kind).toBe('diff');
+    expect(res.deletions).toBe(2);
+    expect(res.additions).toBe(2);
+  });
 });
