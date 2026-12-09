@@ -3,12 +3,18 @@ import type { SlashCommandDef } from '../commands/registry';
 import { DEFAULT_CONFIG, type OmaConfig } from '../config/config';
 import type { DraftState } from '../editor/draft';
 import type { AppState } from '../state/store';
+import { buildPlanReviewChoices } from '../state/plan_review';
 import type { TrafficEntry } from '../state/traffic';
 import type { BackgroundJobsSnapshot, PlanState, TranscriptTurn } from '../state/transcript';
 import { ComposerView, type ComposerCallbacks } from './ComposerView';
 import { GitOverlayView, type GitOverlayCallbacks } from './GitOverlayView';
 import { InfoOverlayView, type InfoOverlayCallbacks } from './InfoOverlayView';
 import { HelpOverlayView, PickerView, type PickerCallbacks } from './PickerView';
+import {
+  PlanReviewView,
+  type PlanReviewCallbacks,
+  type PlanReviewModelOption,
+} from './PlanReviewView';
 import { PopupView, type PopupCallbacks } from './PopupView';
 import { SettingsView, type SettingsCallbacks } from './SettingsView';
 import { SwarmBoardView, type SwarmBoardCallbacks } from './SwarmBoardView';
@@ -20,6 +26,7 @@ export interface AppViewCallbacks {
   readonly composer: ComposerCallbacks;
   readonly popup: PopupCallbacks;
   readonly picker: PickerCallbacks;
+  readonly planReview?: PlanReviewCallbacks;
   readonly swarm?: SwarmBoardCallbacks;
   readonly git?: GitOverlayCallbacks;
   readonly settings?: SettingsCallbacks;
@@ -49,6 +56,7 @@ export interface AppViewProps {
   readonly agySettingsPath?: string;
   readonly workingStartedAt?: number;
   readonly hasPendingApproval?: boolean;
+  readonly supportsDoc?: boolean;
   readonly now?: number;
   readonly callbacks: AppViewCallbacks;
 }
@@ -64,6 +72,25 @@ const NOOP_SETTINGS_CALLBACKS: SettingsCallbacks = {
 
 const NOOP_INFO_CALLBACKS: InfoOverlayCallbacks = {
   onClose: () => {},
+};
+
+const NOOP_PLAN_REVIEW_CALLBACKS: PlanReviewCallbacks = {
+  onDocChange: () => {},
+  onAddComment: () => {},
+  onUpdateComment: () => {},
+  onRemoveComment: () => {},
+  onDocEditingChange: () => {},
+  onSelectToc: () => {},
+  onSwitchArtifact: () => {},
+  onApprove: () => {},
+  onRefine: () => {},
+  onSelectModel: () => {},
+  onOpenSave: () => {},
+  onSaveEdit: () => {},
+  onSaveUndo: () => {},
+  onConfirmSave: () => {},
+  onCancelSave: () => {},
+  onCancel: () => {},
 };
 
 const NOOP_SWARM_CALLBACKS: SwarmBoardCallbacks = {
@@ -138,6 +165,7 @@ export function buildAppView(props: AppViewProps): ViewInput {
     agySettingsPath,
     workingStartedAt,
     hasPendingApproval,
+    supportsDoc,
     now,
     callbacks,
   } = props;
@@ -180,6 +208,7 @@ export function buildAppView(props: AppViewProps): ViewInput {
   const layerChildren: Array<JSX.Element | null> = [];
   const hasBlockingModal = Boolean(
     state.picker ||
+      state.planReview ||
       state.tapeOpen ||
       state.swarmBoardOpen ||
       state.gitOverlay ||
@@ -195,6 +224,25 @@ export function buildAppView(props: AppViewProps): ViewInput {
         trafficEntries={trafficEntries}
         callbacks={callbacks.picker}
         nowMs={now}
+      />
+    );
+  } else if (state.planReview) {
+    const approvalChoices = buildPlanReviewChoices(
+      state.controls.availableModes,
+      state.planReview.returnModeId,
+    );
+    const modelOptions: PlanReviewModelOption[] = state.controls.availableModels.map(m => ({
+      id: m.value,
+      label: m.name,
+      ...(m.description ? { detail: m.description } : {}),
+    }));
+    layerChildren.push(
+      <PlanReviewView
+        planReview={state.planReview}
+        approvalChoices={approvalChoices}
+        modelOptions={modelOptions}
+        supportsDoc={supportsDoc ?? true}
+        callbacks={callbacks.planReview ?? NOOP_PLAN_REVIEW_CALLBACKS}
       />
     );
   } else if (state.tapeOpen && state.tapeView) {

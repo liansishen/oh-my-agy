@@ -58,6 +58,7 @@ import type { SessionTitleSource } from '../preview/store';
 import type { SwarmBoardMessage, SwarmBoardSnapshot } from '../swarm/board';
 import { ApprovalQueue } from './approval';
 import { areGitStatusEqual, type GitStatusSnapshot } from './git_status';
+import type { PlanReviewOverlayState } from './plan_review';
 import {
   getAllVisibleGitFiles,
   gitFileKey,
@@ -104,6 +105,7 @@ export function normalizeSessionTitle(raw: string | null | undefined): string | 
 export type FocusMode =
   | 'editor'
   | 'picker'
+  | 'plan_review'
   | 'tape'
   | 'swarm'
   | 'git'
@@ -114,6 +116,8 @@ export type FocusMode =
 
 export const GIT_SUMMARY_NODE_ID = 'layer.git.app.side.commit.summary.input';
 export const GIT_BODY_NODE_ID = 'layer.git.app.side.commit.body';
+export const PLAN_REVIEW_SAVE_INPUT_ID = 'layer.planReview.root.save.input';
+export const PLAN_REVIEW_TOC_PREFIX = 'layer.planReview.root.split.sidebar.toc.';
 
 export interface BeeMemberBlobPair {
   readonly active: string;
@@ -570,6 +574,7 @@ export interface AppState {
   readonly settingsFocused: boolean;
   readonly infoOverlay: InfoOverlayState | null;
   readonly gitOverlay: GitOverlayState | null;
+  readonly planReview: PlanReviewOverlayState | null;
   readonly helpOpen: boolean;
   readonly activeQuestion: ActiveQuestionCard | null;
   readonly queuedQuestionCount: number;
@@ -741,6 +746,7 @@ export class AppStore {
   private _settingsFocused = false;
   private _infoOverlay: InfoOverlayState | null = null;
   private _gitOverlay: GitOverlayState | null = null;
+  private _planReview: PlanReviewOverlayState | null = null;
   private _helpOpen = false;
   private _activeQuestion: ActiveQuestionCard | null = null;
   private readonly _questionQueue: ActiveQuestionCard[] = [];
@@ -914,6 +920,7 @@ export class AppStore {
 
   openTape(view: TapeView): void {
     this._picker = null;
+    this._planReview = null;
     this._swarmBoardOpen = false;
     this._gitOverlay = null;
     this._helpOpen = false;
@@ -1122,6 +1129,7 @@ export class AppStore {
    */
   getFocusMode(): FocusMode {
     if (this._picker !== null) return 'picker';
+    if (this._planReview !== null) return 'plan_review';
     if (this._tapeOpen) return 'tape';
     if (this._swarmBoardOpen) return 'swarm';
     if (this._gitOverlay !== null) return 'git';
@@ -1138,12 +1146,16 @@ export class AppStore {
    * Compute the target node ID for `surface.focus(...)` (DESIGN.md 4.3.2):
    * - `EDITOR_NODE_ID` (`'dock.composer.line.input'`) when editor owns focus
    * - `GIT_SUMMARY_NODE_ID` / `GIT_BODY_NODE_ID` when editing the commit form inside `/git`
-   * - `null` while any modal overlay (`picker` / `swarm` / `git` / `info` / `help`) or focused `settings` owns focus
+   * - `PLAN_REVIEW_SAVE_INPUT_ID` when editing the Save-as path inside Plan Review
+   * - `null` while any modal overlay (`picker` / `plan_review` / `swarm` / `git` / `info` / `help`) or focused `settings` owns focus
    * - `'<qId>.other'` input node id when focusing a `<questions>` Other input, else `null`
    */
   getDesiredSurfaceFocus(questionNodePrefix = 'main.questions'): string | null {
     const mode = this.getFocusMode();
     if (mode === 'editor') return EDITOR_NODE_ID;
+    if (mode === 'plan_review') {
+      return this._planReview?.saving !== null ? PLAN_REVIEW_SAVE_INPUT_ID : null;
+    }
     if (mode === 'git') {
       if (this._gitOverlay?.focusedField === 'summary') return GIT_SUMMARY_NODE_ID;
       if (this._gitOverlay?.focusedField === 'description') return GIT_BODY_NODE_ID;
@@ -1167,12 +1179,17 @@ export class AppStore {
 
   /**
    * Handle a Tern `FocusEvent` (user clicked an editable field or aside panel).
-   * Ignored while a blocking modal overlay (`picker` / `swarm` / `info` / `help`) is active.
+   * Ignored while a blocking modal overlay (`picker` / `plan_review` / `swarm` / `info` / `help`) is active.
    * When `/settings` is docked as an aside (`supportsAside === true`), allows
    * seamlessly switching focus between the right-side `<prefs>` and the Composer.
    */
   handleSurfaceFocusEvent(nodeId: string): string | null {
     const mode = this.getFocusMode();
+    if (mode === 'plan_review') {
+      return this._planReview?.saving !== null && nodeId === PLAN_REVIEW_SAVE_INPUT_ID
+        ? PLAN_REVIEW_SAVE_INPUT_ID
+        : null;
+    }
     if (mode === 'git') {
       if (nodeId === GIT_SUMMARY_NODE_ID) {
         this.setGitFocusedField('summary');
@@ -1310,6 +1327,7 @@ export class AppStore {
       settingsFocused: this._settingsFocused,
       infoOverlay: this._infoOverlay,
       gitOverlay: this._gitOverlay,
+      planReview: this._planReview,
       helpOpen: this._helpOpen,
       activeQuestion: this._activeQuestion,
       queuedQuestionCount: this._questionQueue.length,
@@ -1456,7 +1474,12 @@ export class AppStore {
   }
 
   applySessionSnapshot(snapshot: SessionSnapshotInput): void {
+    const switchedSession =
+      this._sessionId !== null && this._sessionId !== snapshot.sessionId;
     this._sessionId = snapshot.sessionId;
+    if (switchedSession) {
+      this._planReview = null;
+    }
     if (this._sessionPhase === 'none') {
       this._sessionPhase = 'ready';
     }
@@ -1659,6 +1682,7 @@ export class AppStore {
     this._traySnapshot = null;
     this._tapeOpen = false;
     this._tapeView = null;
+    this._planReview = null;
     if (!options.keepCommands) {
       this.commands.setAcpCommands([]);
     }
@@ -1691,6 +1715,7 @@ export class AppStore {
     dirtyCount?: number;
   } = {}): SettingsPanelState {
     this._picker = null;
+    this._planReview = this._supportsAside ? this._planReview : null;
     this._tapeOpen = false;
     this._tapeView = null;
     this._swarmBoardOpen = false;
@@ -1784,6 +1809,7 @@ export class AppStore {
     } = {},
   ): InfoOverlayState {
     this._picker = null;
+    this._planReview = null;
     this._tapeOpen = false;
     this._tapeView = null;
     this._swarmBoardOpen = false;
@@ -1938,6 +1964,7 @@ export class AppStore {
       : undefined;
 
     this._tapeOpen = false;
+    this._planReview = null;
     this._tapeView = null;
     this._swarmBoardOpen = false;
     this._gitOverlay = null;
@@ -2279,6 +2306,7 @@ export class AppStore {
     snapshot?: SwarmBoardSnapshot | null;
   } = {}): void {
     this._picker = null;
+    this._planReview = null;
     this._tapeOpen = false;
     this._tapeView = null;
     this._gitOverlay = null;
@@ -2563,6 +2591,7 @@ export class AppStore {
 
   openHelp(): void {
     this._picker = null;
+    this._planReview = null;
     this._tapeOpen = false;
     this._tapeView = null;
     this._swarmBoardOpen = false;
@@ -2574,11 +2603,47 @@ export class AppStore {
   }
 
   // -------------------------------------------------------------------------
+  // Native Plan Review Overlay (`omp.overlay.planReview`)
+  // -------------------------------------------------------------------------
+
+  openPlanReview(state: PlanReviewOverlayState): void {
+    this._picker = null;
+    this._tapeOpen = false;
+    this._tapeView = null;
+    this._swarmBoardOpen = false;
+    this._gitOverlay = null;
+    this._infoOverlay = null;
+    this._helpOpen = false;
+    this._completion = EMPTY_COMPLETION;
+    this._planReview = state;
+    this.emit();
+  }
+
+  updatePlanReview(
+    updater: (prev: PlanReviewOverlayState) => PlanReviewOverlayState,
+  ): boolean {
+    if (!this._planReview) return false;
+    const next = updater(this._planReview);
+    if (next === this._planReview) return false;
+    this._planReview = next;
+    this.emit();
+    return true;
+  }
+
+  closePlanReview(): boolean {
+    if (!this._planReview) return false;
+    this._planReview = null;
+    this.emit();
+    return true;
+  }
+
+  // -------------------------------------------------------------------------
   // Fullscreen Git UI Overlay (`omp.app.git`)
   // -------------------------------------------------------------------------
 
   openGitOverlay(): void {
     this._picker = null;
+    this._planReview = null;
     this._tapeOpen = false;
     this._tapeView = null;
     this._swarmBoardOpen = false;

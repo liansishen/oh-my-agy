@@ -34,7 +34,8 @@ export type BuiltinCommandId =
   | 'jobs'
   | 'git'
   | 'todo'
-  | 'rename';
+  | 'rename'
+  | 'artifact';
 
 export interface AcpAvailableCommandLike {
   readonly name: string;
@@ -412,6 +413,17 @@ export const EXTRA_BUILTIN_COMMANDS: readonly SlashCommandDef[] = [
     takesArgs: true,
     autoExecuteOnEnter: false,
     builtinId: 'rename',
+  },
+  {
+    name: 'artifact',
+    aliases: ['artifacts', 'review'],
+    description: 'Open Plan Review & session artifacts panel',
+    source: 'oma',
+    icon: 'file',
+    argHint: '[name]',
+    takesArgs: true,
+    autoExecuteOnEnter: true,
+    builtinId: 'artifact',
   },
 ];
 

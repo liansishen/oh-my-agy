@@ -125,6 +125,32 @@ import {
   type GitDiffViewMode,
 } from '../state/git_tui';
 import {
+  addPlanComment,
+  applyPlanDocChange,
+  buildPlanApprovePrompt,
+  buildPlanRefinePrompt,
+  buildPlanReviewChoices,
+  createPlanReviewState,
+  deletePlanTocSection,
+  extractArtifactWriteFromToolUpdate,
+  extractPlanReviewDraftCache,
+  getPlanReviewContent,
+  getPlanReviewSource,
+  hasPlanReviewFeedback,
+  isPlanReviewSidebarShown,
+  listSessionArtifacts,
+  movePlanTocCursor,
+  readArtifactWithMetadata,
+  removePlanComment,
+  selectPlanTocIndex,
+  undoPlanReviewChange,
+  updatePlanComment,
+  writeArtifactContentAtomic,
+  type ArtifactWriteCandidate,
+  type PlanArtifactSummary,
+  type PlanReviewDraftCacheEntry,
+} from '../state/plan_review';
+import {
   areSessionMetricsEqual,
   readTranscriptModelCandidates,
   SessionMetricsTracker,
@@ -133,6 +159,7 @@ import {
 import {
   AppStore,
   EDITOR_NODE_ID,
+  PLAN_REVIEW_TOC_PREFIX,
   normalizeSessionTitle,
   type AgentItem,
   type BeeMemberBlobPair,
@@ -791,6 +818,10 @@ export class AppController {
   #gitLastProbedCwd = '';
   #gitOverlayLoadSeq = 0;
   #gitOverlayDiffSeq = 0;
+  #pendingPlanReviewCandidate: ArtifactWriteCandidate | null = null;
+  #prePlanModeId: string | null = null;
+  #planReviewDrafts = new Map<string, PlanReviewDraftCacheEntry>();
+  #planReviewWriteChains = new Map<string, Promise<void>>();
   #authMethods: AuthMethod[] = [];
   #lastFocusedId: string | null | undefined = undefined;
   #workingStartedAt: number | undefined = undefined;
@@ -1423,6 +1454,9 @@ export class AppController {
       this.#subagentWatcher.reset();
       this.store.resetSessionState({ keepCommands: true });
       this.#lastAutoSessionTitle = null;
+      this.#pendingPlanReviewCandidate = null;
+      this.#prePlanModeId = null;
+      this.#planReviewDrafts.clear();
       this.#syncTerminalTitle();
     }
     this.store.setSessionPhase('none');
@@ -1469,6 +1503,9 @@ export class AppController {
     this.#awaitingSwarmCoordinatorReply = false;
     this.#swarmCoordinatorReplied = false;
     this.#deferredSettleTurnIndex = null;
+    this.#pendingPlanReviewCandidate = null;
+    this.#prePlanModeId = null;
+    this.#planReviewDrafts.clear();
     this.#deferredPromptResult = null;
     this.#unsettledSteerTurnIndices = [];
     this.#workingStartedAt = undefined;
@@ -2408,6 +2445,9 @@ export class AppController {
         ? (this.store.getState().usage?.used ?? 0)
         : 0;
     const prevPlanRef = !isReplayingBefore ? this.store.transcript.plan : null;
+    const prevModeId = !isReplayingBefore
+      ? this.store.getState().controls.currentModeId
+      : undefined;
     const prevTodoRevision = !isReplayingBefore ? this.store.transcript.todoRevision : 0;
     const prevTodoToolCallCount = !isReplayingBefore
       ? this.store.transcript.todoToolCallCount
@@ -2425,6 +2465,10 @@ export class AppController {
     const update = params.update;
 
     if (!isReplaying) {
+      const nextModeId = this.store.getState().controls.currentModeId;
+      if (nextModeId === 'plan' && prevModeId && prevModeId !== 'plan') {
+        this.#prePlanModeId = prevModeId;
+      }
       if (this.store.getState().sessionTitle !== prevSessionTitle) {
         this.#syncTerminalTitle();
         void this.#persistSessionAnchorAndOsc().catch(() => {});
@@ -2544,6 +2588,17 @@ export class AppController {
           toolFinishedInThisUpdate = true;
           void this.#syncSessionMetricsFromTranscript();
           void this.#refreshGitStatus();
+        }
+        const activeSidForArtifact = this.store.getState().sessionId;
+        if (activeSidForArtifact) {
+          const artifactCandidate = extractArtifactWriteFromToolUpdate(
+            update,
+            activeSidForArtifact,
+            { ...(this.#baseBrainDir ? { baseBrainDir: this.#baseBrainDir } : {}) },
+          );
+          if (artifactCandidate) {
+            this.#pendingPlanReviewCandidate = artifactCandidate;
+          }
         }
         if (
           this.store.hasActiveBackgroundTasks() ||
@@ -2909,6 +2964,9 @@ export class AppController {
     this.#awaitingSwarmCoordinatorReply = false;
     this.#swarmCoordinatorReplied = false;
     this.#deferredSettleTurnIndex = null;
+    this.#pendingPlanReviewCandidate = null;
+    this.#prePlanModeId = null;
+    this.#planReviewDrafts.clear();
     this.#deferredPromptResult = null;
     this.#workingStartedAt = undefined;
     this.store.transcript.cancelActiveBackgroundTasks('cancelled');
@@ -3099,6 +3157,7 @@ export class AppController {
       !key.meta &&
       !state.isBusy &&
       !state.picker &&
+      !state.planReview &&
       !state.tapeOpen &&
       !state.swarmBoardOpen &&
       !state.gitOverlay &&
@@ -3115,6 +3174,12 @@ export class AppController {
     // Priority 2a: Modal <picker>
     if (state.picker) {
       await this.#handlePickerKey(key);
+      return;
+    }
+
+    // Priority 2a+: Native Plan Review overlay (`omp.overlay.planReview`)
+    if (state.planReview) {
+      await this.#handlePlanReviewKey(key);
       return;
     }
 
@@ -5065,6 +5130,9 @@ export class AppController {
       openGit: async () => {
         await this.#openGitOverlay();
       },
+      openArtifact: async (query?: string) => {
+        await this.#openArtifactCommand(query);
+      },
       openMcp: async (args?: string) => {
         await this.#handleMcpCommand(args);
       },
@@ -5295,6 +5363,7 @@ export class AppController {
       this.#awaitingSwarmCoordinatorReply = false;
       this.#swarmCoordinatorReplied = false;
       this.#deferredPromptResult = null;
+      this.#pendingPlanReviewCandidate = null;
       this.#activateSwarmIfNeeded(text);
       if (this.#deferredSettleTurnIndex !== null) {
         this.scheduler.settleTurn(this.#deferredSettleTurnIndex);
@@ -5802,6 +5871,25 @@ export class AppController {
 
     if (hasQueuedNext) {
       void this.#drainNextQueuedMessage(promptEpoch, sessionId);
+    } else if (effectiveResult.stopReason === 'end_turn' && !wasCancelled && !stillBusy) {
+      const candidate = this.#pendingPlanReviewCandidate;
+      this.#pendingPlanReviewCandidate = null;
+      if (candidate && candidate.sessionId === sessionId) {
+        const st = this.store.getState();
+        const clearOfModals =
+          !st.picker &&
+          !st.planReview &&
+          !st.gitOverlay &&
+          !st.swarmBoardOpen &&
+          !st.tapeOpen &&
+          !st.infoOverlay &&
+          !st.helpOpen &&
+          !st.activeQuestion &&
+          !this.store.approvals.hasPending();
+        if (clearOfModals) {
+          void this.#maybeAutoOpenPlanReview(candidate);
+        }
+      }
     }
   }
 
@@ -8643,6 +8731,14 @@ export class AppController {
       return;
     }
 
+    if (
+      resolved.modeId === 'plan' &&
+      state.controls.currentModeId &&
+      state.controls.currentModeId !== 'plan'
+    ) {
+      this.#prePlanModeId = state.controls.currentModeId;
+    }
+
     try {
       if (resolved.strategy === 'config_option') {
         const res = await client.setConfigOption({
@@ -10349,6 +10445,9 @@ export class AppController {
       this.store.setAuthRequired(null);
       if (previousSessionId === undefined) {
         this.store.resetSessionState({ keepCommands: true });
+        this.#pendingPlanReviewCandidate = null;
+        this.#prePlanModeId = null;
+        this.#planReviewDrafts.clear();
       }
       await this.#bootstrapAcp(previousSessionId);
     })();
@@ -11272,6 +11371,385 @@ export class AppController {
   }
 
   // -------------------------------------------------------------------------
+  // Native Plan Review & `/artifact` Overlay
+  // -------------------------------------------------------------------------
+
+  async #maybeAutoOpenPlanReview(candidate: ArtifactWriteCandidate): Promise<void> {
+    const loaded = await readArtifactWithMetadata(candidate.path);
+    if (!loaded || this.#shuttingDown) return;
+    if (!candidate.requestFeedbackConfirmed && !loaded.metadata.requestFeedback) {
+      return;
+    }
+    const st = this.store.getState();
+    if (st.sessionId !== candidate.sessionId || st.planReview || st.isBusy) return;
+    await this.#openPlanReviewForArtifact(candidate.path, {
+      kind: 'plan_review',
+      summary: candidate.summary ?? loaded.metadata.summary,
+    });
+  }
+
+  async #openArtifactCommand(query?: string): Promise<void> {
+    const st = this.store.getState();
+    const sessionId = st.sessionId;
+    if (!sessionId) {
+      this.store.pushToast('No active session.', 'warning');
+      this.scheduler.renderNow();
+      return;
+    }
+    const artifacts = await listSessionArtifacts(sessionId, {
+      ...(this.#baseBrainDir ? { baseBrainDir: this.#baseBrainDir } : {}),
+    });
+    if (artifacts.length === 0) {
+      this.store.pushToast('No artifacts found in this session.', 'info');
+      this.scheduler.renderNow();
+      return;
+    }
+    let target = artifacts[0]!;
+    const q = query?.trim().toLowerCase();
+    if (q) {
+      const matched =
+        artifacts.find(a => a.name.toLowerCase() === q) ??
+        artifacts.find(a => path.basename(a.name, '.md').toLowerCase() === q) ??
+        artifacts.find(a => a.name.toLowerCase().includes(q));
+      if (!matched) {
+        this.store.pushToast(`Artifact "${query}" not found.`, 'warning');
+        this.scheduler.renderNow();
+        return;
+      }
+      target = matched;
+    }
+    const kind =
+      target.requestFeedback || target.name.toLowerCase() === 'implementation_plan.md'
+        ? 'plan_review'
+        : 'artifact_view';
+    await this.#openPlanReviewForArtifact(target.path, {
+      kind,
+      summary: target.summary,
+      artifacts,
+    });
+  }
+
+  async #openPlanReviewForArtifact(
+    artifactPath: string,
+    opts: {
+      readonly kind: 'plan_review' | 'artifact_view';
+      readonly summary?: string;
+      readonly artifacts?: readonly PlanArtifactSummary[];
+    },
+  ): Promise<void> {
+    const initialSessionId = this.store.getState().sessionId;
+    if (!initialSessionId || this.#shuttingDown) return;
+
+    const loaded = await readArtifactWithMetadata(artifactPath);
+    if (!loaded || this.#shuttingDown) return;
+
+    const artifacts =
+      opts.artifacts ??
+      (await listSessionArtifacts(initialSessionId, {
+        ...(this.#baseBrainDir ? { baseBrainDir: this.#baseBrainDir } : {}),
+      }));
+    if (this.#shuttingDown) return;
+
+    const curState = this.store.getState();
+    if (curState.sessionId !== initialSessionId) return;
+
+    const artifactName = path.basename(artifactPath);
+    const cachedDraft = this.#planReviewDrafts.get(artifactPath);
+    const fallbackArtifacts: readonly PlanArtifactSummary[] =
+      artifacts.length > 0
+        ? artifacts
+        : [
+            {
+              name: artifactName,
+              path: artifactPath,
+              updatedAtMs: Date.now(),
+              ...(opts.summary ? { summary: opts.summary } : {}),
+              requestFeedback: opts.kind === 'plan_review',
+              userFacing: true,
+            },
+          ];
+
+    const reviewState = createPlanReviewState({
+      artifactPath,
+      artifactName,
+      summary: opts.summary ?? loaded.metadata.summary,
+      kind: opts.kind,
+      artifacts: fallbackArtifacts,
+      content: loaded.content,
+      selectedModelId: curState.controls.currentModelId ?? null,
+      returnModeId: this.#prePlanModeId ?? 'default',
+      ...(cachedDraft ? { draft: cachedDraft } : {}),
+    });
+
+    this.store.openPlanReview(reviewState);
+    this.scheduler.renderNow();
+    this.syncFocus();
+  }
+
+  #closePlanReview(options: { readonly keepDraft?: boolean } = {}): void {
+    const cur = this.store.getState().planReview;
+    if (cur) {
+      if (options.keepDraft !== false) {
+        const cached = extractPlanReviewDraftCache(cur);
+        if (cached) this.#planReviewDrafts.set(cur.artifactPath, cached);
+        else this.#planReviewDrafts.delete(cur.artifactPath);
+      } else {
+        this.#planReviewDrafts.delete(cur.artifactPath);
+      }
+    }
+    if (!this.store.closePlanReview()) return;
+    this.scheduler.renderNow();
+    this.syncFocus();
+  }
+
+  #persistPlanReviewArtifact(artifactPath: string, content: string): Promise<void> {
+    const prev = this.#planReviewWriteChains.get(artifactPath) ?? Promise.resolve();
+    const next = prev
+      .catch(() => {})
+      .then(async () => {
+        try {
+          await writeArtifactContentAtomic(artifactPath, content);
+        } catch (err) {
+          this.store.pushToast(
+            `Failed to save ${path.basename(artifactPath)}: ${err instanceof Error ? err.message : String(err)}`,
+            'error',
+          );
+          this.scheduler.renderNow();
+        }
+      });
+    this.#planReviewWriteChains.set(artifactPath, next);
+    return next;
+  }
+
+  async #approvePlanReview(choiceId: string): Promise<void> {
+    const state = this.store.getState();
+    const cur = state.planReview;
+    if (!cur || cur.committed) return;
+
+    const choices = buildPlanReviewChoices(state.controls.availableModes, cur.returnModeId);
+    const choice = choices.find(c => c.id === choiceId) ?? choices[0];
+    if (!choice) return;
+
+    const approvePrompt = buildPlanApprovePrompt(cur);
+    const editedContent = cur.edited ? getPlanReviewContent(cur) : null;
+    const selectedModelId = cur.selectedModelId;
+
+    this.store.updatePlanReview(prev => ({
+      ...prev,
+      committed: true,
+      committedLabel: choice.label,
+    }));
+    this.scheduler.renderNow();
+
+    if (editedContent !== null) {
+      await this.#persistPlanReviewArtifact(cur.artifactPath, editedContent);
+    }
+    this.#planReviewDrafts.delete(cur.artifactPath);
+
+    if (choice.modeId && choice.modeId !== this.store.getState().controls.currentModeId) {
+      await this.#applyMode(choice.modeId, true);
+    }
+    if (selectedModelId && selectedModelId !== this.store.getState().controls.currentModelId) {
+      await this.#applyModelQuery(selectedModelId);
+    }
+
+    this.#closePlanReview({ keepDraft: false });
+    await this.#sendPromptToAcp(approvePrompt, [], { preserveDraft: true });
+  }
+
+  async #refinePlanReview(): Promise<void> {
+    const cur = this.store.getState().planReview;
+    if (!cur || cur.committed || !hasPlanReviewFeedback(cur)) return;
+
+    const refinePrompt = buildPlanRefinePrompt(cur);
+    const editedContent = cur.edited ? getPlanReviewContent(cur) : null;
+
+    this.store.updatePlanReview(prev => ({
+      ...prev,
+      committed: true,
+      committedLabel: 'Refine',
+    }));
+    this.scheduler.renderNow();
+
+    if (editedContent !== null) {
+      await this.#persistPlanReviewArtifact(cur.artifactPath, editedContent);
+    }
+    this.#planReviewDrafts.delete(cur.artifactPath);
+
+    this.#closePlanReview({ keepDraft: false });
+    await this.#sendPromptToAcp(refinePrompt, [], { preserveDraft: true });
+  }
+
+  async #confirmPlanReviewSave(): Promise<void> {
+    const state = this.store.getState();
+    const cur = state.planReview;
+    if (!cur || cur.saving === null || cur.committed) return;
+    const rawTarget = cur.saving.pathDraft.trim();
+    if (!rawTarget) {
+      this.store.updatePlanReview(prev =>
+        prev.saving ? { ...prev, saving: { ...prev.saving, error: 'Enter a target file path' } } : prev,
+      );
+      this.scheduler.renderNow();
+      return;
+    }
+    const targetPath = path.resolve(state.cwd, rawTarget);
+    const content = getPlanReviewContent(cur);
+    try {
+      await writeArtifactContentAtomic(targetPath, content);
+      const rel = path.relative(state.cwd, targetPath) || targetPath;
+      this.store.updatePlanReview(prev => ({
+        ...prev,
+        saving: null,
+        statusMessage: `Saved to ${rel}`,
+      }));
+      this.store.pushToast(`Saved artifact to ${rel}`, 'success', { ttl: 2500 });
+      this.scheduler.renderNow();
+      this.syncFocus();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.store.updatePlanReview(prev =>
+        prev.saving ? { ...prev, saving: { ...prev.saving, error: msg } } : prev,
+      );
+      this.scheduler.renderNow();
+    }
+  }
+
+  async #handlePlanReviewKey(key: Key): Promise<void> {
+    const state = this.store.getState();
+    const cur = state.planReview;
+    if (!cur || cur.committed) return;
+    if (cur.docEditing) return;
+
+    const name = key.name.toLowerCase();
+    if (cur.saving !== null) {
+      if (name === 'escape') {
+        this.store.updatePlanReview(prev => ({ ...prev, saving: null }));
+        this.scheduler.renderNow();
+        this.syncFocus();
+        return;
+      }
+      if (name === 'enter') {
+        await this.#confirmPlanReviewSave();
+        return;
+      }
+      if (name === 'backspace') {
+        const draft = cur.saving.pathDraft;
+        if (draft.length > 0) {
+          const prevCp = prevCodePointOffset(draft, draft.length);
+          this.store.updatePlanReview(prev =>
+            prev.saving
+              ? { ...prev, saving: { pathDraft: draft.slice(0, prevCp) } }
+              : prev,
+          );
+          this.scheduler.renderNow();
+        }
+        return;
+      }
+      const insertText = key.text;
+      if (insertText && !key.ctrl && !key.alt && !key.meta) {
+        this.store.updatePlanReview(prev =>
+          prev.saving
+            ? {
+                ...prev,
+                saving: {
+                  pathDraft: prev.saving.pathDraft + insertText.replace(/[\r\n]/g, ''),
+                },
+              }
+            : prev,
+        );
+        this.scheduler.renderNow();
+      }
+      return;
+    }
+
+    if (name === 'escape') {
+      this.#closePlanReview({ keepDraft: true });
+      return;
+    }
+
+    if (name === 'enter') {
+      if (hasPlanReviewFeedback(cur)) {
+        await this.#refinePlanReview();
+      } else if (cur.kind === 'plan_review') {
+        const choices = buildPlanReviewChoices(state.controls.availableModes, cur.returnModeId);
+        if (choices[0]) {
+          await this.#approvePlanReview(choices[0].id);
+        }
+      }
+      return;
+    }
+
+    const noMods = !key.ctrl && !key.alt && !key.meta;
+    if ((name === 'left' || name === 'right') && noMods && cur.kind === 'plan_review') {
+      const models = state.controls.availableModels;
+      if (models.length >= 2) {
+        const curIdx = models.findIndex(m => m.value === cur.selectedModelId);
+        const baseIdx = curIdx >= 0 ? curIdx : 0;
+        const nextIdx =
+          (baseIdx + (name === 'right' ? 1 : -1) + models.length) % models.length;
+        const nextModel = models[nextIdx];
+        if (nextModel) {
+          this.store.updatePlanReview(prev => ({
+            ...prev,
+            selectedModelId: nextModel.value,
+          }));
+          this.scheduler.renderNow();
+        }
+      }
+      return;
+    }
+
+    if ((name === 'up' || (name === 'k' && noMods)) && isPlanReviewSidebarShown(cur)) {
+      this.store.updatePlanReview(prev => movePlanTocCursor(prev, -1));
+      this.scheduler.renderNow();
+      return;
+    }
+
+    if ((name === 'down' || (name === 'j' && noMods)) && isPlanReviewSidebarShown(cur)) {
+      this.store.updatePlanReview(prev => movePlanTocCursor(prev, 1));
+      this.scheduler.renderNow();
+      return;
+    }
+
+    if ((name === 'd' && noMods) || name === 'delete') {
+      if (isPlanReviewSidebarShown(cur)) {
+        const prevSource = getPlanReviewSource(cur);
+        let updatedContent: string | null = null;
+        this.store.updatePlanReview(prev => {
+          const next = deletePlanTocSection(prev);
+          if (getPlanReviewSource(next) !== prevSource) {
+            updatedContent = getPlanReviewContent(next);
+          }
+          return next;
+        });
+        this.scheduler.renderNow();
+        if (updatedContent !== null) {
+          void this.#persistPlanReviewArtifact(cur.artifactPath, updatedContent);
+        }
+      }
+      return;
+    }
+
+    if (name === 'u' && noMods) {
+      if (cur.undoStack.length > 0) {
+        const prevSource = getPlanReviewSource(cur);
+        let updatedContent: string | null = null;
+        this.store.updatePlanReview(prev => {
+          const next = undoPlanReviewChange(prev);
+          if (getPlanReviewSource(next) !== prevSource) {
+            updatedContent = getPlanReviewContent(next);
+          }
+          return next;
+        });
+        this.scheduler.renderNow();
+        if (updatedContent !== null) {
+          void this.#persistPlanReviewArtifact(cur.artifactPath, updatedContent);
+        }
+      }
+    }
+  }
+
+  // -------------------------------------------------------------------------
   // View Builder Bridge
   // -------------------------------------------------------------------------
 
@@ -11305,8 +11783,119 @@ export class AppController {
       agySettingsPath: this.#agySettingsPath,
       workingStartedAt: this.#workingStartedAt,
       hasPendingApproval: this.store.approvals.hasPending(),
+      supportsDoc: this.session.caps.kinds.includes('doc'),
       now: this.#now(),
       callbacks: {
+        planReview: {
+          onDocChange: text => {
+            const cur = this.store.getState().planReview;
+            if (!cur) return;
+            const prevSource = getPlanReviewSource(cur);
+            let updatedContent: string | null = null;
+            this.store.updatePlanReview(prev => {
+              const next = applyPlanDocChange(prev, text);
+              if (getPlanReviewSource(next) !== prevSource) {
+                updatedContent = getPlanReviewContent(next);
+              }
+              return next;
+            });
+            this.scheduler.renderNow();
+            if (updatedContent !== null) {
+              void this.#persistPlanReviewArtifact(cur.artifactPath, updatedContent);
+            }
+          },
+          onAddComment: (quote, at, note) => {
+            this.store.updatePlanReview(prev => addPlanComment(prev, quote, at, note));
+            this.scheduler.renderNow();
+          },
+          onUpdateComment: (commentId, note) => {
+            this.store.updatePlanReview(prev => updatePlanComment(prev, commentId, note));
+            this.scheduler.renderNow();
+          },
+          onRemoveComment: commentId => {
+            this.store.updatePlanReview(prev => removePlanComment(prev, commentId));
+            this.scheduler.renderNow();
+          },
+          onDocEditingChange: on => {
+            this.store.updatePlanReview(prev =>
+              prev.docEditing === on ? prev : { ...prev, docEditing: on },
+            );
+            this.scheduler.renderNow();
+          },
+          onSelectToc: itemId => {
+            const stripped = itemId.startsWith(PLAN_REVIEW_TOC_PREFIX)
+              ? itemId.slice(PLAN_REVIEW_TOC_PREFIX.length)
+              : itemId;
+            const m = /^h(\d+)$/.exec(stripped);
+            if (!m) return;
+            const sectionIdx = Number(m[1]);
+            this.store.updatePlanReview(prev => {
+              const pos = prev.toc.indexOf(sectionIdx);
+              return pos >= 0 ? selectPlanTocIndex(prev, pos) : prev;
+            });
+            this.scheduler.renderNow();
+          },
+          onSwitchArtifact: artifactPath => {
+            const cur = this.store.getState().planReview;
+            if (!cur || cur.artifactPath === artifactPath) return;
+            const cached = extractPlanReviewDraftCache(cur);
+            if (cached) this.#planReviewDrafts.set(cur.artifactPath, cached);
+            else this.#planReviewDrafts.delete(cur.artifactPath);
+            const target = cur.artifacts.find(a => a.path === artifactPath);
+            if (!target) return;
+            const kind =
+              target.requestFeedback ||
+              target.name.toLowerCase() === 'implementation_plan.md'
+                ? 'plan_review'
+                : 'artifact_view';
+            void this.#openPlanReviewForArtifact(target.path, {
+              kind,
+              summary: target.summary,
+              artifacts: cur.artifacts,
+            });
+          },
+          onApprove: choiceId => {
+            void this.#approvePlanReview(choiceId);
+          },
+          onRefine: () => {
+            void this.#refinePlanReview();
+          },
+          onSelectModel: modelId => {
+            this.store.updatePlanReview(prev => ({ ...prev, selectedModelId: modelId }));
+            this.scheduler.renderNow();
+          },
+          onOpenSave: () => {
+            this.store.updatePlanReview(prev => ({
+              ...prev,
+              saving: { pathDraft: prev.artifactName },
+            }));
+            this.scheduler.renderNow();
+            this.syncFocus();
+          },
+          onSaveEdit: ev => {
+            this.store.updatePlanReview(prev => {
+              if (!prev.saving || ev.len !== prev.saving.pathDraft.length) return prev;
+              const nextDraft =
+                prev.saving.pathDraft.slice(0, ev.from) +
+                ev.text.replace(/[\r\n]/g, '') +
+                prev.saving.pathDraft.slice(ev.to);
+              return { ...prev, saving: { pathDraft: nextDraft } };
+            });
+            this.scheduler.renderNow();
+          },
+          onSaveUndo: () => {},
+          onConfirmSave: () => {
+            void this.#confirmPlanReviewSave();
+          },
+          onCancelSave: () => {
+            this.store.updatePlanReview(prev => ({ ...prev, saving: null }));
+            this.scheduler.renderNow();
+            this.syncFocus();
+          },
+          onCancel: () => {
+            this.#closePlanReview({ keepDraft: true });
+          },
+        },
         transcript: {
           onToggleThought: (thoughtId, open) => {
             this.store.transcript.toggleThought(thoughtId, open);
