@@ -162,6 +162,7 @@ import {
   isChecklistStatusFinished,
   isOmaTodoToolName,
   normalizeSingleInProgress,
+  OMA_TODO_MCP_SERVER_NAME,
   OMA_TODO_SYSTEM_PROMPT_APPEND,
   parseTodoMarkdown,
   TODO_AUTO_CLEAR_DELAY_MS,
@@ -2721,7 +2722,13 @@ export class AppController {
           .catch(() => {});
         return;
       }
-      if (isOmaTodoToolName(req.params.toolCall.name, req.params.toolCall.title)) {
+      if (
+        isOmaTodoToolName(
+          req.params.toolCall.name,
+          req.params.toolCall.title,
+          req.params.toolCall.rawInput,
+        )
+      ) {
         const options = req.params.options ?? [];
         const allowOpt =
           options.find(o => o.kind === 'allow_once') ??
@@ -9418,6 +9425,7 @@ export class AppController {
       mcpServers: [server.openSessionRoute(epoch)],
       _meta: {
         antigravity: {
+          eagerMcpServers: [OMA_TODO_MCP_SERVER_NAME],
           systemPrompt: {
             append: OMA_TODO_SYSTEM_PROMPT_APPEND,
           },

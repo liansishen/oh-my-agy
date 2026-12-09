@@ -810,4 +810,180 @@ describe('Controller session & todo P1 regression matrix', () => {
       expect(saved?.todoState?.phases[0]?.tasks.map(t => t.content)).toEqual(['First queued', 'Second queued']);
     }
   });
+
+  test('propagates eagerMcpServers across new/load/fork and handles renamed or call_mcp_tool-wrapped oma_todo permissions, live calls, and replay', async () => {
+    const tmp = makeHarnessTempDir();
+    const ctx = await createTestController({
+      tmp,
+      todoProvider: 'mcp',
+      agentVersion: '1.5.26',
+      sessions: [{ sessionId: 'sess-replay', cwd: tmp, title: 'Replay' }],
+      replayUpdates: sid =>
+        sid === 'sess-replay'
+          ? [
+              userMsg('Resume wrapped and renamed todos'),
+              {
+                sessionUpdate: 'tool_call',
+                toolCallId: 'tc-replay-wrapped',
+                name: 'call_mcp_tool',
+                title: 'Run call_mcp_tool',
+                status: 'completed',
+                rawInput: {
+                  ServerName: 'oma_todo_0ad5dd04',
+                  ToolName: 'todo',
+                  Arguments: { op: 'init', items: ['Replayed wrapped', 'Next step'] },
+                },
+              },
+              {
+                sessionUpdate: 'tool_call',
+                toolCallId: 'tc-replay-renamed',
+                name: 'mcp_oma_todo_0ad5dd04_todo',
+                title: 'Run mcp_oma_todo_0ad5dd04_todo',
+                status: 'completed',
+                rawInput: { op: 'done', task: 'Replayed wrapped' },
+              },
+            ]
+          : [],
+    });
+    await ctx.boot();
+
+    const newMeta = ctx.acp.newParams[0]?.['_meta'] as
+      | { antigravity?: { eagerMcpServers?: string[] } }
+      | undefined;
+    expect(newMeta?.antigravity?.eagerMcpServers).toEqual(['oma_todo']);
+
+    const sid1 = ctx.controller.store.getState().sessionId!;
+    const url1 = ctx.acp.mcpUrls[0]!;
+
+    // 1. Silent auto-approval for both renamed mcp_oma_todo_<hash>_todo and lazy call_mcp_tool wrapper
+    ctx.acp.send({
+      jsonrpc: '2.0',
+      id: 'perm-renamed',
+      method: 'session/request_permission',
+      params: {
+        sessionId: sid1,
+        toolCall: {
+          toolCallId: 'tc-perm-renamed',
+          name: 'mcp_oma_todo_0ad5dd04_todo',
+          title: 'Run mcp_oma_todo_0ad5dd04_todo',
+          rawInput: { op: 'view' },
+        },
+        options: [{ optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' }],
+      },
+    });
+    ctx.acp.send({
+      jsonrpc: '2.0',
+      id: 'perm-wrapped',
+      method: 'session/request_permission',
+      params: {
+        sessionId: sid1,
+        toolCall: {
+          toolCallId: 'tc-perm-wrapped',
+          name: 'call_mcp_tool',
+          title: 'Run call_mcp_tool',
+          rawInput: {
+            ServerName: 'oma_todo_0ad5dd04',
+            ToolName: 'todo',
+            Arguments: { op: 'init', items: ['Step A'] },
+          },
+        },
+        options: [{ optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' }],
+      },
+    });
+    await waitFor(
+      () =>
+        ctx.acp.received.some(m => m.id === 'perm-renamed') &&
+        ctx.acp.received.some(m => m.id === 'perm-wrapped'),
+    );
+    expect(ctx.acp.received.find(m => m.id === 'perm-renamed')?.result).toEqual({
+      outcome: { outcome: 'selected', optionId: 'allow-once' },
+    });
+    expect(ctx.acp.received.find(m => m.id === 'perm-wrapped')?.result).toEqual({
+      outcome: { outcome: 'selected', optionId: 'allow-once' },
+    });
+    expect(ctx.controller.store.approvals.hasPending()).toBe(false);
+
+    // 2. Live call_mcp_tool wrapper + EmbeddedTodoMcpServer update
+    ctx.acp.sendUpdate(sid1, {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'tc-live-wrapped',
+      name: 'call_mcp_tool',
+      title: 'Run call_mcp_tool',
+      status: 'in_progress',
+      rawInput: {
+        ServerName: 'oma_todo_0ad5dd04',
+        ToolName: 'todo',
+        Arguments: { op: 'init', items: ['Live wrapped task', 'Second task'] },
+      },
+    });
+    const mcpRes = await callTodoMcp(url1, {
+      op: 'init',
+      items: ['Live wrapped task', 'Second task'],
+    });
+    expect(mcpRes.isError).toBe(false);
+    ctx.acp.sendUpdate(sid1, {
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'tc-live-wrapped',
+      status: 'completed',
+    });
+    await waitFor(
+      () =>
+        ctx.controller.store.transcript.todoPhases[0]?.tasks.length === 2 &&
+        ctx.controller.store.transcript.turns.some(t =>
+          t.toolCalls.some(tc => tc.toolCallId === 'tc-live-wrapped' && tc.todoSnapshot !== undefined),
+        ),
+    );
+    const liveTool = ctx.controller.store.transcript.turns
+      .flatMap(t => t.toolCalls)
+      .find(tc => tc.toolCallId === 'tc-live-wrapped');
+    expect(liveTool?.isOmaTodo).toBe(true);
+    expect(liveTool?.displayName).toBe('todo');
+    expect(liveTool?.title).toBe('Todo');
+    expect(ctx.controller.store.transcript.getBackgroundJobsSnapshot().all).toEqual([]);
+
+    // 3. /resume replay verifies loadParams._meta.antigravity.eagerMcpServers and wrapped + renamed replay
+    await ctx.controller.submitInput('/resume');
+    await waitFor(
+      () =>
+        ctx.controller.store.getState().picker?.kind === 'resume' &&
+        !ctx.controller.store.getState().picker?.loading,
+    );
+    ctx.controller.store.setPickerSelected('sess-replay');
+    ctx.host.input.emit('\r');
+    await waitFor(
+      () =>
+        ctx.controller.store.getState().sessionId === 'sess-replay' &&
+        ctx.controller.store.getState().isReady,
+    );
+    const loadMeta = ctx.acp.loadParams[0]?.['_meta'] as
+      | { antigravity?: { eagerMcpServers?: string[] } }
+      | undefined;
+    expect(loadMeta?.antigravity?.eagerMcpServers).toEqual(['oma_todo']);
+    expect(
+      ctx.controller.store.transcript.todoPhases[0]?.tasks.map(t => ({
+        content: t.content,
+        status: t.status,
+      })),
+    ).toEqual([
+      { content: 'Replayed wrapped', status: 'completed' },
+      { content: 'Next step', status: 'in_progress' },
+    ]);
+    const replayTools = ctx.controller.store.transcript.turns.flatMap(t => t.toolCalls);
+    expect(replayTools.every(tc => tc.isOmaTodo === true && tc.displayName === 'todo')).toBe(true);
+    await ctx.shutdown();
+
+    // 4. --fork verifies forkParams._meta.antigravity.eagerMcpServers
+    const ctxFork = await createTestController({
+      tmp,
+      todoProvider: 'mcp',
+      agentVersion: '1.5.26',
+      cliArgs: ['--fork', 'sess-src'],
+    });
+    await ctxFork.boot();
+    const forkMeta = ctxFork.acp.forkParams[0]?.['_meta'] as
+      | { antigravity?: { eagerMcpServers?: string[] } }
+      | undefined;
+    expect(forkMeta?.antigravity?.eagerMcpServers).toEqual(['oma_todo']);
+    await ctxFork.shutdown();
+  });
 });
