@@ -1903,4 +1903,55 @@ describe("src/acp/client.ts Mock ACP 端到端协议测试", () => {
     expect(extractAutoReviewMetadata({})).toBeNull();
     expect(extractAutoReviewMetadata({ antigravity: { autoReview: { mode: "auto" } } })).toBeNull();
   });
+
+  test("agy 1.5.26: initialize agentCapabilities.mcpCapabilities.http 与 supportsMcpHttp", async () => {
+    let mcpCapMode: "camel_true" | "snake_true" | "false" | "omitted" = "camel_true";
+    const harness = createMockAcpHarness();
+    harness.onClientMessage((msg) => {
+      if (!("id" in msg) || !("method" in msg)) return;
+      if (msg.method === "initialize") {
+        const mcpFields =
+          mcpCapMode === "camel_true"
+            ? { mcpCapabilities: { http: true } }
+            : mcpCapMode === "snake_true"
+              ? { mcp_capabilities: { http: true } }
+              : mcpCapMode === "false"
+                ? { mcpCapabilities: { http: false } }
+                : {};
+        harness.sendFromServer({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            protocolVersion: 1,
+            agentInfo: { name: "Antigravity ACP Server", version: "1.5.26" },
+            agentCapabilities: {
+              loadSession: true,
+              ...mcpFields,
+            },
+          },
+        });
+      }
+    });
+
+    const client = new AcpClient({ spawn: harness.spawn });
+    client.start();
+    expect(client.supportsMcpHttp).toBe(false);
+
+    await client.initialize();
+    expect(client.supportsMcpHttp).toBe(true);
+
+    mcpCapMode = "snake_true";
+    await client.initialize();
+    expect(client.supportsMcpHttp).toBe(true);
+
+    mcpCapMode = "false";
+    await client.initialize();
+    expect(client.supportsMcpHttp).toBe(false);
+
+    mcpCapMode = "omitted";
+    await client.initialize();
+    expect(client.supportsMcpHttp).toBe(false);
+
+    await client.close({ timeoutMs: 50 });
+  });
 });

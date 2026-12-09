@@ -331,6 +331,15 @@ export class AcpClient {
     return cap !== undefined && cap !== false;
   }
 
+  /** 服务端 initialize 响应中是否声明支持 HTTP MCP 服务器（agy 1.5.26+ 单进程模式默认支持） */
+  get supportsMcpHttp(): boolean {
+    const caps = this.lastInitializeResult?.agentCapabilities;
+    const mcpCaps =
+      caps?.mcpCapabilities ??
+      (caps?.["mcp_capabilities"] as Record<string, unknown> | undefined);
+    return mcpCaps?.["http"] === true;
+  }
+
   /** 最近一次 initialize 完整结果 */
   get initializeResult(): InitializeResult | null {
     return this.lastInitializeResult;
