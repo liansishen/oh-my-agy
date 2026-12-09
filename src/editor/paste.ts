@@ -35,6 +35,15 @@ export function normalizePastedPath(raw: string): string {
       : trimmed;
 
   if (FILE_URI_RE.test(unquoted)) {
+    const twoSlashWinMatch = /^file:\/\/([A-Za-z]:(?:[\\/].*)?)$/i.exec(unquoted);
+    if (twoSlashWinMatch && twoSlashWinMatch[1]) {
+      const normalizedUri = `file:///${twoSlashWinMatch[1].replace(/\\/g, '/')}`;
+      try {
+        return fileURLToPath(normalizedUri, { windows: true });
+      } catch {
+        // Fall through on malformed percent encoding
+      }
+    }
     try {
       return fileURLToPath(unquoted);
     } catch {

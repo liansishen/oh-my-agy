@@ -13,6 +13,9 @@ const WIN_LEADING_SLASH_DRIVE_RE = /^\/([A-Za-z]:(?:[\\/].*)?)$/;
 /** 匹配常规 Windows 盘符路径，如 `D:/Projects/...` 或 `D:\Projects\...` */
 const WIN_DRIVE_PATH_RE = /^[A-Za-z]:(?:[\\/].*)?$/;
 
+/** 匹配 Windows 非标准双斜杠盘符 URI，如 `file://C:/Users/...` */
+const WIN_TWO_SLASH_FILE_URI_RE = /^file:\/\/([A-Za-z]:(?:[\\/].*)?)$/i;
+
 /**
  * 匹配工具标题中嵌有 Windows 前导斜杠路径的格式，
  * 如 `File /D:/Projects/oh-my-agy/README.md`、`Read /D:/a/b.ts` 等。
@@ -121,11 +124,17 @@ export function toFileUri(
   isWin: boolean = DEFAULT_IS_WINDOWS,
 ): string {
   const trimmed = inputPath.trim();
-  if (/^file:\/\//i.test(trimmed)) {
+  const twoSlashWinMatch = WIN_TWO_SLASH_FILE_URI_RE.exec(trimmed);
+  let target = trimmed;
+  if (twoSlashWinMatch && twoSlashWinMatch[1]) {
+    try {
+      target = decodeURIComponent(twoSlashWinMatch[1]);
+    } catch {
+      target = twoSlashWinMatch[1];
+    }
+  } else if (/^file:\/\//i.test(trimmed)) {
     return trimmed;
   }
-
-  let target = trimmed;
 
   // 若是 `/D:/...` 格式，先剥离前导斜杠统一识别为 Windows 盘符路径
   const slashDriveMatch = WIN_LEADING_SLASH_DRIVE_RE.exec(target);
@@ -190,6 +199,9 @@ export function fromFileUri(
   const decoded = decodeURIComponent(withoutScheme);
   if (/^\/[A-Za-z]:(?:\/|$)/.test(decoded)) {
     return isWin ? decoded.slice(1).replace(/\//g, "\\") : decoded;
+  }
+  if (/^[A-Za-z]:(?:[\\/]|$)/.test(decoded)) {
+    return isWin ? decoded.replace(/\//g, "\\") : `/${decoded.replace(/\\/g, "/")}`;
   }
   if (!decoded.startsWith("/") && isWin) {
     // UNC: file://host/share -> \\host\share

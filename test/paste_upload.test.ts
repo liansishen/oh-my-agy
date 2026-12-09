@@ -7,6 +7,7 @@ import {
   extractCandidateFilePathsFromText,
   extractImagePastePathsFromText,
   extractPastePathsFromText,
+  normalizePastedPath,
   shouldCollapsePaste,
 } from '../src/editor/paste.ts';
 import { AppStore } from '../src/state/store.ts';
@@ -143,6 +144,12 @@ describe('paste path extraction & large-paste collapsing', () => {
     expect(extractPastePathsFromText('https://example.com/a.png')).toBeUndefined();
     expect(extractCandidateFilePathsFromText('/Users/alice/src/app.ts')).toEqual([
       '/Users/alice/src/app.ts',
+    ]);
+    expect(normalizePastedPath('file://C:/Users/alice/My%20Docs/clip.pdf')).toBe(
+      'C:\\Users\\alice\\My Docs\\clip.pdf',
+    );
+    expect(extractCandidateFilePathsFromText('file://C:/Users/alice/My%20Docs/clip.pdf')).toEqual([
+      'C:\\Users\\alice\\My Docs\\clip.pdf',
     ]);
     expect(extractCandidateFilePathsFromText('just normal chat text')).toBeUndefined();
   });

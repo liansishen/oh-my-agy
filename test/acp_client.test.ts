@@ -373,6 +373,24 @@ describe("src/acp/path.ts Windows 路径标准化与跨平台对比", () => {
     expect(toFileUri("\\\\fileserver\\share\\doc.txt", true)).toBe(
       "file://fileserver/share/doc.txt",
     );
+    expect(fromFileUri("file://fileserver/share/doc.txt", true)).toBe(
+      "\\\\fileserver\\share\\doc.txt",
+    );
+
+    // Windows 非标准双斜杠盘符 URI（agy 1.5.27 同款修复）
+    expect(toFileUri("file://C:/Users/demo/file.ts", true)).toBe(
+      "file:///C:/Users/demo/file.ts",
+    );
+    expect(toFileUri("file://C:/My%20Docs/a.pdf", true)).toBe(
+      "file:///C:/My%20Docs/a.pdf",
+    );
+    expect(toFileUri("file://C:", true)).toBe("file:///C:/");
+    expect(fromFileUri("file://C:/Users/demo/file.ts", true)).toBe(
+      "C:\\Users\\demo\\file.ts",
+    );
+    expect(fromFileUri("file://C:/My%20Docs/a.pdf", true)).toBe(
+      "C:\\My Docs\\a.pdf",
+    );
   });
 });
 
