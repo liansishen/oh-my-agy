@@ -38,6 +38,7 @@ export type CommandAction =
   | { readonly type: 'open_usage' }
   | { readonly type: 'open_jobs' }
   | { readonly type: 'open_git' }
+  | { readonly type: 'open_artifact'; readonly query?: string }
   | { readonly type: 'open_mcp'; readonly args?: string }
   | { readonly type: 'open_plugins'; readonly args?: string }
   | { readonly type: 'open_skills'; readonly query?: string }
@@ -86,6 +87,7 @@ export interface CommandActionExecutor {
   openUsage?(): void | Promise<void>;
   openJobs?(): void | Promise<void>;
   openGit?(): void | Promise<void>;
+  openArtifact?(query?: string): void | Promise<void>;
   openMcp?(args?: string): void | Promise<void>;
   openPlugins?(args?: string): void | Promise<void>;
   openSkills?(query?: string): void | Promise<void>;
@@ -414,6 +416,10 @@ function buildBuiltinAction(
       return { type: 'open_jobs' };
     case 'git':
       return { type: 'open_git' };
+    case 'artifact':
+      return parsed.argsText.length > 0
+        ? { type: 'open_artifact', query: parsed.argsText }
+        : { type: 'open_artifact' };
     case 'todo':
       return { type: 'todo', argsText: parsed.argsText };
     case 'rename':
@@ -452,6 +458,9 @@ export async function executeCommandAction(
       return;
     case 'open_git':
       await executor.openGit?.();
+      return;
+    case 'open_artifact':
+      await executor.openArtifact?.(action.query);
       return;
     case 'open_mcp':
       await executor.openMcp?.(action.args);

@@ -1692,7 +1692,9 @@ export function TranscriptView(props: TranscriptViewProps): JSX.Element {
         const userImageAttachments =
           turn.user?.attachments.filter(att => att.kind === 'image' && Boolean(att.blobId)) ?? [];
         const userBadgeAttachments =
-          turn.user?.attachments.filter(att => !(att.kind === 'image' && Boolean(att.blobId))) ?? [];
+          turn.user?.attachments.filter(
+            att => att.kind === 'file' || (att.kind === 'image' && !att.blobId),
+          ) ?? [];
 
         const userTs = turn.user ? (turn.user.createdAt || turn.user.timestamp) : 0;
         const userTimeDisplay = turn.user

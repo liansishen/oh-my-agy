@@ -14935,4 +14935,194 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     await waitFor(() => !ctx.controller.store.getState().isStreaming);
     await ctx.shutdown();
   });
+
+  test('paste_upload: @image completion & mention emit ACP image blocks, drag/drop paths attach chips, OSC 5522 streams loading state, and large pastes collapse cleanly', async () => {
+    const tmp = makeTempDir();
+    const previewStore = new PreviewStore({ sessionsDir: join(tmp, 'sessions') });
+    const host = new FakeTernHost();
+    const promptsSent: Array<Array<Record<string, unknown>>> = [];
+    let isRemoteClipboard = false;
+    let fallbackClipImg: { data: Uint8Array; mimeType: 'image/png' } | null = null;
+    let rawClipText: string | null = null;
+
+    // Create real test PNG (120x80) and text file inside workspace
+    const pngBytes = new Uint8Array(32);
+    pngBytes.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
+    const dv = new DataView(pngBytes.buffer);
+    dv.setUint32(8, 13, false);
+    pngBytes.set([0x49, 0x48, 0x44, 0x52], 12);
+    dv.setUint32(16, 120, false);
+    dv.setUint32(20, 80, false);
+    const pngPath = join(tmp, 'shot.png');
+    writeFileSync(pngPath, pngBytes);
+
+    const notePath = join(tmp, 'notes.txt');
+    writeFileSync(notePath, 'hello attachment file\n', 'utf8');
+
+    const ctx = await createTestController({
+      tmp,
+      tag: 'paste-upload',
+      host,
+      previewStore,
+      newSessionId: 'sess-paste-ui',
+      controllerOptions: {
+        clipboard: {
+          readImage: async () => fallbackClipImg,
+          readText: async () => rawClipText,
+          writeText: async () => true,
+          isRemoteSshWithoutDisplay: () => isRemoteClipboard,
+          isTerminalLocal: () => !isRemoteClipboard,
+        },
+      },
+      onPrompt: (rec, msg, h) => {
+        const rawPrompt = (msg.params as { prompt?: Array<Record<string, unknown>> } | undefined)?.prompt ?? [];
+        promptsSent.push(rawPrompt);
+        void rec;
+        h.reply(msg.id, { stopReason: 'end_turn' });
+        return true;
+      },
+    });
+    await ctx.boot();
+
+    // 1. Pasting explicit @shot.png in text emits ACP ImageContentBlock (never resource_link)
+    await ctx.controller.submitInput('Inspect @shot.png');
+    await waitFor(() => promptsSent.length === 1);
+    const firstBlocks = promptsSent[0]!;
+    expect(firstBlocks.some(b => b['type'] === 'image' && b['mimeType'] === 'image/png')).toBe(true);
+    expect(firstBlocks.some(b => b['type'] === 'resource_link')).toBe(false);
+
+    // 2. Dragging / bracketed-pasting local PNG file path attaches image chip with <image> & dimensions
+    await ctx.controller.handleKey({
+      name: 'paste',
+      ctrl: false,
+      alt: false,
+      shift: false,
+      meta: false,
+      text: `file://${pngPath.replace(/\\/g, '/')}`,
+    });
+    await waitFor(() => ctx.controller.store.getState().pendingAttachments.length === 1);
+    const imgAtt = ctx.controller.store.getState().pendingAttachments[0]!;
+    expect(imgAtt.kind).toBe('image');
+    expect(imgAtt.width).toBe(120);
+    expect(imgAtt.height).toBe(80);
+    expect(imgAtt.blobId).toBeDefined();
+    expect(ctx.controller.store.draft.text).toBe('');
+
+    const thumbNodes = host.findWireNodes(
+      n => n.k === 'image' && n.p?.['blob'] === imgAtt.blobId && n.p?.['w'] === 120,
+    );
+    expect(thumbNodes.length).toBeGreaterThan(0);
+
+    // Deduplicate when user also writes @shot.png alongside the image chip
+    await ctx.controller.submitInput('Explain @shot.png');
+    await waitFor(() => promptsSent.length === 2);
+    expect(promptsSent[1]!.filter(b => b['type'] === 'image')).toHaveLength(1);
+    expect(ctx.controller.store.getState().pendingAttachments).toHaveLength(0);
+
+    // 3. Tern native EditEvent with dropped regular file path removes literal path and attaches file chip
+    host.input.emitTspEvent({
+      ev: 'edit',
+      sf: 'oma',
+      id: EDITOR_NODE_ID,
+      from: 0,
+      to: 0,
+      text: notePath,
+      cursor: notePath.length,
+      len: 0,
+    });
+    await waitFor(
+      () =>
+        ctx.controller.store.getState().pendingAttachments.some(a => a.kind === 'file' && a.name === 'notes.txt') &&
+        ctx.controller.store.draft.text === '',
+    );
+    ctx.controller.store.clearAttachments();
+
+    // 4. Local missing PNG path falls back to clipboard image (Win+Shift+S), while SSH missing path warns
+    fallbackClipImg = { data: pngBytes, mimeType: 'image/png' };
+    await ctx.controller.handleKey({
+      name: 'paste',
+      ctrl: false,
+      alt: false,
+      shift: false,
+      meta: false,
+      text: join(tmp, 'TempState', 'gone.png'),
+    });
+    await waitFor(() => ctx.controller.store.getState().pendingAttachments.length === 1);
+    ctx.controller.store.clearAttachments();
+    fallbackClipImg = null;
+
+    isRemoteClipboard = true;
+    await ctx.controller.handleKey({
+      name: 'paste',
+      ctrl: false,
+      alt: false,
+      shift: false,
+      meta: false,
+      text: '/local/client/gone.png',
+    });
+    await waitFor(() =>
+      Boolean(ctx.controller.store.getState().activeToast?.text.includes('Over SSH this path is local')),
+    );
+
+    // 5. OSC 5522 remote image paste shows loading chip (<spinner>+<progress>), blocks submit until DONE, then sends image
+    const pngB64 = Buffer.from(pngBytes).toString('base64');
+    const pngMimeB64 = Buffer.from('image/png').toString('base64');
+    const dotMimeB64 = Buffer.from('.').toString('base64');
+    const dotListB64 = Buffer.from('image/png').toString('base64');
+
+    ctx.controller.handleOsc5522Packet('\x1b]5522;type=read:status=OK\x07');
+    ctx.controller.handleOsc5522Packet(
+      `\x1b]5522;type=read:status=DATA:mime=${dotMimeB64};${dotListB64}\x07`,
+    );
+    ctx.controller.handleOsc5522Packet('\x1b]5522;type=read:status=DONE\x07');
+
+    await waitFor(() => ctx.controller.store.hasLoadingAttachments());
+    expect(host.findWireNodes(n => n.k === 'spinner').length).toBeGreaterThan(0);
+    expect(host.findWireNodes(n => n.k === 'progress').length).toBeGreaterThan(0);
+
+    // Start submit while image is still streaming -> waits until DONE lands the bytes
+    const submitPromise = ctx.controller.submitInput('from ssh');
+    ctx.controller.handleOsc5522Packet(
+      `\x1b]5522;type=read:status=DATA:mime=${pngMimeB64};${pngB64}\x07`,
+    );
+    ctx.controller.handleOsc5522Packet('\x1b]5522;type=read:status=DONE\x07');
+    await submitPromise;
+    await waitFor(() => promptsSent.length === 3);
+    expect(promptsSent[2]!.some(b => b['type'] === 'image' && b['data'] === pngB64)).toBe(true);
+    expect(promptsSent[2]!.some(b => b['type'] === 'text' && b['text'] === 'from ssh')).toBe(true);
+
+    // 6. Large paste collapses into chip and expands on submit; Alt+V inserts raw path without auto-attach
+    isRemoteClipboard = false;
+    const largePaste = Array.from({ length: 12 }, (_, i) => `log-line-${i + 1}`).join('\n');
+    await ctx.controller.handleKey({
+      name: 'paste',
+      ctrl: false,
+      alt: false,
+      shift: false,
+      meta: false,
+      text: largePaste,
+    });
+    await waitFor(() =>
+      ctx.controller.store.getState().pendingAttachments.some(a => a.kind === 'paste' && a.lineCount === 12),
+    );
+
+    await ctx.controller.submitInput('Analyze this');
+    await waitFor(() => promptsSent.length === 4);
+    const fourthText = promptsSent[3]!.find(b => b['type'] === 'text')?.['text'] as string;
+    expect(fourthText).toContain('Analyze this');
+    expect(fourthText).toContain('log-line-12');
+
+    rawClipText = notePath;
+    await ctx.controller.handleKey({
+      name: 'v',
+      ctrl: false,
+      alt: true,
+      shift: false,
+      meta: false,
+    });
+    expect(ctx.controller.store.draft.text).toBe(notePath);
+    expect(ctx.controller.store.getState().pendingAttachments).toHaveLength(0);
+
+    await ctx.shutdown();
+  });
 });

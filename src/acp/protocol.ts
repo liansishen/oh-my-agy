@@ -259,6 +259,12 @@ export interface AntigravityTierInfo {
 
 export interface AntigravitySessionMeta {
   tier?: AntigravityTierInfo;
+  systemPrompt?: {
+    append?: string;
+    [key: string]: unknown;
+  };
+  eagerMcpServers?: string[];
+  forceAllToolsEager?: boolean;
   [key: string]: unknown;
 }
 

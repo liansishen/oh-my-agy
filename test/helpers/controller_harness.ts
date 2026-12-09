@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { connect, type Op, type Session, type TermInput, type WireNode } from '@stencil-hq/tern';
 import type { AcpChildProcess, AcpSpawnFn } from '../../src/acp/client';
-import type { ConfigOption, SessionSummary } from '../../src/acp/protocol';
+import type { ConfigOption, PromptCapabilities, SessionSummary } from '../../src/acp/protocol';
 import { AppController, type AppControllerOptions } from '../../src/app/controller';
 import { parseCliArgs } from '../../src/app/fallback';
 import { DEFAULT_CONFIG, type OmaConfig, type TodoProvider } from '../../src/config/config';
@@ -323,6 +323,7 @@ export interface CreateTestControllerOptions {
   todoProvider?: TodoProvider;
   config?: Partial<OmaConfig>;
   agentVersion?: string;
+  promptCapabilities?: PromptCapabilities;
   supportsLogout?: boolean;
   supportsFork?: boolean;
   previewStore?: PreviewStore;
@@ -372,6 +373,7 @@ export async function createTestController(opts: CreateTestControllerOptions = {
         agentInfo: { name: 'Antigravity ACP Server', version: agentVersion },
         agentCapabilities: {
           loadSession: true,
+          ...(opts.promptCapabilities ? { promptCapabilities: opts.promptCapabilities } : {}),
           ...(supportsFork ? { sessionCapabilities: { fork: {} } } : {}),
           ...(supportsLogout ? { auth: { logout: {} } } : {}),
         },

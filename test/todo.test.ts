@@ -15,6 +15,7 @@ import {
   OMA_TODO_SYSTEM_PROMPT_APPEND,
   OMA_TODO_TOOL_DESCRIPTION,
   parseTodoMarkdown,
+  unwrapOmaTodoToolInput,
   type TodoPhase,
 } from '../src/state/todo';
 
@@ -25,9 +26,97 @@ describe('todo state machine', () => {
     expect(isOmaTodoToolName('oma_todo/todo')).toBe(true);
     expect(isOmaTodoToolName('oma_todo__todo')).toBe(true);
     expect(isOmaTodoToolName(undefined, 'Run mcp_oma_todo_todo')).toBe(true);
+
+    // agy 1.5.26 per-session URL isolation & collision-renamed oma_todo variants
+    expect(isOmaTodoToolName('mcp_oma_todo_0ad5dd04_todo')).toBe(true);
+    expect(isOmaTodoToolName(undefined, 'Run mcp_oma_todo_0ad5dd04_todo')).toBe(true);
+    expect(isOmaTodoToolName('mcp_oma_todo_2_todo')).toBe(true);
+    expect(isOmaTodoToolName('oma_todo_0ad5dd04:todo')).toBe(true);
+    expect(isOmaTodoToolName('oma_todo_2/todo')).toBe(true);
+    expect(isOmaTodoToolName('oma_todo_2__todo')).toBe(true);
+    expect(isOmaTodoToolName('mcp_acp_oma_todo_todo')).toBe(true);
+
+    // Lazy call_mcp_tool wrappers targeting oma_todo
+    expect(
+      isOmaTodoToolName('call_mcp_tool', 'Run call_mcp_tool', {
+        ServerName: 'oma_todo',
+        ToolName: 'todo',
+        Arguments: { op: 'init', items: ['Step 1'] },
+      }),
+    ).toBe(true);
+    expect(
+      isOmaTodoToolName('default_api:call_mcp_tool', undefined, {
+        serverName: 'oma_todo_0ad5dd04',
+        toolName: 'todo',
+        arguments: { op: 'view' },
+      }),
+    ).toBe(true);
+    expect(
+      isOmaTodoToolName(
+        undefined,
+        'call_mcp_tool',
+        JSON.stringify({ server_name: 'oma_todo_2', tool_name: 'todo', args: { op: 'view' } }),
+      ),
+    ).toBe(true);
+
+    // Negative cases: unrelated tools, bare todo, or missing wrapper payload
     expect(isOmaTodoToolName('todo')).toBe(false);
     expect(isOmaTodoToolName(undefined, 'Todo')).toBe(false);
+    expect(isOmaTodoToolName('mcp_other_todo')).toBe(false);
     expect(isOmaTodoToolName('run_command', 'Run echo todo')).toBe(false);
+    expect(
+      isOmaTodoToolName('call_mcp_tool', 'Run call_mcp_tool', {
+        ServerName: 'other_mcp',
+        ToolName: 'todo',
+        Arguments: { op: 'view' },
+      }),
+    ).toBe(false);
+    expect(
+      isOmaTodoToolName('call_mcp_tool', 'Run call_mcp_tool', {
+        ServerName: 'oma_todo',
+        ToolName: 'other',
+        Arguments: { op: 'view' },
+      }),
+    ).toBe(false);
+    expect(isOmaTodoToolName('call_mcp_tool', 'Run call_mcp_tool')).toBe(false);
+  });
+
+  test('unwraps call_mcp_tool argument envelopes for oma_todo without mutating direct or unrelated inputs', () => {
+    expect(
+      unwrapOmaTodoToolInput({
+        ServerName: 'oma_todo',
+        ToolName: 'todo',
+        Arguments: { op: 'init', items: ['Task A'] },
+      }),
+    ).toEqual({ op: 'init', items: ['Task A'] });
+
+    expect(
+      unwrapOmaTodoToolInput({
+        serverName: 'oma_todo_0ad5dd04',
+        toolName: 'todo',
+        arguments: JSON.stringify({ op: 'done', task: 'Task A' }),
+      }),
+    ).toEqual({ op: 'done', task: 'Task A' });
+
+    expect(
+      unwrapOmaTodoToolInput(
+        JSON.stringify({
+          server_name: 'oma_todo_2',
+          tool_name: 'todo',
+          args: { op: 'view' },
+        }),
+      ),
+    ).toEqual({ op: 'view' });
+
+    const directPayload = { op: 'init', items: ['Direct'] };
+    expect(unwrapOmaTodoToolInput(directPayload)).toEqual(directPayload);
+
+    const unrelatedWrapper = {
+      ServerName: 'other_mcp',
+      ToolName: 'todo',
+      Arguments: { op: 'init', items: ['Ignore'] },
+    };
+    expect(unwrapOmaTodoToolInput(unrelatedWrapper)).toEqual(unrelatedWrapper);
   });
 
   test('supports multi-phase init, start, done auto-advance across phases, drop, rm, and view', () => {

@@ -57,6 +57,7 @@ import {
   isOmaTodoToolName,
   isTodoTaskFinished,
   mapTodoPhasesToChecklist,
+  unwrapOmaTodoToolInput,
   type TodoOp,
   type TodoPhase,
 } from './todo';
@@ -99,11 +100,13 @@ function canonicalTodoArgsKey(raw: unknown): string | undefined {
 }
 
 function getEffectiveTodoToolRawInput(tool: ToolCallItem): unknown {
-  const recRaw = parseTodoInputRecord(tool.rawInput);
-  if (recRaw && Object.keys(recRaw).length > 0) return tool.rawInput;
-  const recArgs = parseTodoInputRecord(tool.args);
-  if (recArgs && Object.keys(recArgs).length > 0) return tool.args;
-  return tool.rawInput ?? tool.args;
+  const rawCandidate = unwrapOmaTodoToolInput(tool.rawInput);
+  const recRaw = parseTodoInputRecord(rawCandidate);
+  if (recRaw && Object.keys(recRaw).length > 0) return rawCandidate;
+  const argsCandidate = unwrapOmaTodoToolInput(tool.args);
+  const recArgs = parseTodoInputRecord(argsCandidate);
+  if (recArgs && Object.keys(recArgs).length > 0) return argsCandidate;
+  return rawCandidate ?? argsCandidate;
 }
 
 function scoreTodoSnapshotMatch(
@@ -142,11 +145,13 @@ function mergeDistinctDiagnosticText(primary: string, secondary: string): string
 
 export interface AttachmentItem {
   readonly id: string;
-  readonly kind: 'image' | 'file';
+  readonly kind: 'image' | 'file' | 'paste';
   readonly name: string;
   readonly mime?: string;
   readonly ext?: string;
   readonly size?: number;
+  readonly width?: number;
+  readonly height?: number;
   /** TSP blob id returned by `session.blob(...)` for images. */
   readonly blobId?: string;
   /** Base64 payload for ACP image content block. */
@@ -155,6 +160,11 @@ export interface AttachmentItem {
   readonly path?: string;
   /** RFC 8089 `file:///` URI for ACP `resource` / `resource_link`. */
   readonly uri?: string;
+  /** Full normalized text for collapsed `paste` chips. */
+  readonly pastedText?: string;
+  readonly lineCount?: number;
+  readonly state?: 'loading' | 'ready' | 'error';
+  readonly progress?: number;
 }
 
 export interface UserMessageItem {
@@ -2278,7 +2288,8 @@ export class TranscriptStore {
         const tool = turn.toolCalls[j]!;
         if (
           !tool.replayed &&
-          (tool.isOmaTodo || isOmaTodoToolName(tool.rawName, tool.title)) &&
+          (tool.isOmaTodo ||
+            isOmaTodoToolName(tool.rawName, tool.title, tool.rawInput ?? tool.args)) &&
           !tool.todoSnapshot
         ) {
           const score = scoreTodoSnapshotMatch(candidate, tool);
@@ -2875,7 +2886,11 @@ export class TranscriptStore {
           }
           this.syncSubagentsForTool(turn, tool);
         }
-        if (tool.replayed && (tool.isOmaTodo || isOmaTodoToolName(tool.rawName, tool.title))) {
+        if (
+          tool.replayed &&
+          (tool.isOmaTodo ||
+            isOmaTodoToolName(tool.rawName, tool.title, tool.rawInput ?? tool.args))
+        ) {
           hasAnyReplayedTodoState = true;
           tool.isOmaTodo = true;
           tool.displayName = 'todo';
@@ -4951,7 +4966,10 @@ export class TranscriptStore {
       }
       for (const tool of turn.toolCalls) {
         if (!tool.replayed) continue;
-        if (!tool.isOmaTodo && !isOmaTodoToolName(tool.rawName, tool.title)) continue;
+        if (
+          !tool.isOmaTodo &&
+          !isOmaTodoToolName(tool.rawName, tool.title, tool.rawInput ?? tool.args)
+        ) continue;
         tool.isOmaTodo = true;
         tool.displayName = 'todo';
         tool.targetKind = 'text';
@@ -5045,7 +5063,10 @@ export class TranscriptStore {
     isReplaying: boolean,
     options: { readonly deltaOutputText?: string } = {},
   ): void {
-    if (!tool.isOmaTodo && !isOmaTodoToolName(tool.rawName, tool.title)) return;
+    if (
+      !tool.isOmaTodo &&
+      !isOmaTodoToolName(tool.rawName, tool.title, tool.rawInput ?? tool.args)
+    ) return;
     tool.isOmaTodo = true;
     tool.displayName = 'todo';
     tool.targetKind = 'text';
@@ -5519,6 +5540,8 @@ export class TranscriptStore {
     }
     const kindLower = (tool.kind ?? '').toLowerCase();
     if (
+      tool.isOmaTodo ||
+      isOmaTodoToolName(tool.rawName, tool.title, tool.rawInput ?? tool.args) ||
       SYNC_ONLY_TOOL_NAMES.has(rawName) ||
       SYNC_ONLY_TOOL_NAMES.has(titleLower) ||
       kindLower === 'read' ||

@@ -1581,7 +1581,7 @@ export async function scanLocalSkills(
 // ---------------------------------------------------------------------------
 
 export interface ExportableAttachment {
-  readonly kind: 'image' | 'file';
+  readonly kind: 'image' | 'file' | 'paste';
   readonly name: string;
   readonly path?: string;
 }

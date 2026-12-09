@@ -13,11 +13,11 @@ export const OMA_TODO_TOOL_DESCRIPTION = [
 
 export const OMA_TODO_SYSTEM_PROMPT_APPEND = [
   '<todo_tracking>',
-  `You have the mandatory session progress tracker \`${OMA_TODO_EXPOSED_TOOL_NAME}\`, which renders live phases and checklist status above the user HUD.`,
+  `You have the mandatory session progress tracker \`${OMA_TODO_EXPOSED_TOOL_NAME}\` (or its suffixed alias such as \`mcp_oma_todo_<id>_todo\` when isolated per session), which renders live phases and checklist status above the user HUD.`,
   '',
   'When to call:',
-  `- MUST call \`${OMA_TODO_EXPOSED_TOOL_NAME}\` with \`op="init"\` for any task expected to take 3+ steps or tool calls — including coding, refactoring, debugging, config/version updates, build/test/deployment, multi-source research, plan execution, or multi-item requests.`,
-  `- Use \`${OMA_TODO_EXPOSED_TOOL_NAME}\` instead of \`update_steps\` for task tracking in this session; avoid calling both in the same turn.`,
+  `- MUST call \`${OMA_TODO_EXPOSED_TOOL_NAME}\` (or the active \`oma_todo*\` \`todo\` tool declared in your tool list) with \`op="init"\` for any task expected to take 3+ steps or tool calls — including coding, refactoring, debugging, config/version updates, build/test/deployment, multi-source research, plan execution, or multi-item requests.`,
+  '- Use this `oma_todo` tracker instead of `update_steps` for task tracking in this session; avoid calling both in the same turn.',
   '- Mid-turn escalation: if a task starts as a quick check and expands beyond 2 tool calls, call `op="init"` alongside your next tool call.',
   '- Follow-up turns: when the previous list is finished or empty and the user sends a new multi-step request, call `op="init"` to start a fresh list.',
   '- Skip ONLY for single-turn answers, translations, or 1–2 step read-only lookups.',
@@ -120,29 +120,102 @@ function parseStringOrArray(value: unknown): { readonly values: string[]; readon
   return { values: [], invalid: true };
 }
 
-/**
- * Recognizes tool calls targeting `oma`'s embedded `todo` MCP tool regardless of ACP
- * transport formatting (`mcp_oma_todo_todo`, `oma_todo:todo`, or `"Run mcp_oma_todo_todo"`).
- * Bare `'todo'` is excluded so external third-party MCP tools keep normal permission & rendering flow.
- */
-export function isOmaTodoToolName(rawName?: string, title?: string): boolean {
+const OMA_TODO_SERVER_NAME_RE = /^(?:(?:acp|client)[_-]+)?oma_todo(?:[_-]+[a-z0-9]+)*$/;
+const OMA_TODO_MCP_TOOL_RE = /^mcp_(?:(?:acp|client)[_-]+)?oma_todo(?:[_-]+[a-z0-9]+)*_todo$/;
+const OMA_TODO_DELIMITED_TOOL_RE =
+  /^(?:(?:acp|client)[_-]+)?oma_todo(?:[_-]+[a-z0-9]+)*(?::|\/|__)todo$/;
+
+function parseTodoToolInputRecord(rawInput: unknown): Record<string, unknown> | null {
+  if (isRecord(rawInput)) {
+    return rawInput;
+  }
+  if (typeof rawInput === 'string') {
+    const trimmed = rawInput.trim();
+    if (!trimmed.startsWith('{')) return null;
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      return isRecord(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function isCallMcpToolWrapper(rawName?: string, title?: string): boolean {
   const n = rawName?.trim().toLowerCase() ?? '';
-  if (
-    n === OMA_TODO_EXPOSED_TOOL_NAME ||
-    n === `${OMA_TODO_MCP_SERVER_NAME}:${OMA_TODO_TOOL_NAME}` ||
-    n === `${OMA_TODO_MCP_SERVER_NAME}/${OMA_TODO_TOOL_NAME}` ||
-    n === `${OMA_TODO_MCP_SERVER_NAME}__${OMA_TODO_TOOL_NAME}`
-  ) {
+  if (n === 'call_mcp_tool' || n === 'default_api:call_mcp_tool') {
     return true;
   }
-  const t = title?.trim().toLowerCase() ?? '';
+  const t = (title?.trim().toLowerCase() ?? '').replace(/^run\s+/, '');
   return (
-    t === OMA_TODO_EXPOSED_TOOL_NAME ||
-    t === `run ${OMA_TODO_EXPOSED_TOOL_NAME}` ||
-    t === `${OMA_TODO_MCP_SERVER_NAME}:${OMA_TODO_TOOL_NAME}` ||
-    t === `${OMA_TODO_MCP_SERVER_NAME}/${OMA_TODO_TOOL_NAME}` ||
-    t === `${OMA_TODO_MCP_SERVER_NAME}__${OMA_TODO_TOOL_NAME}`
+    t === 'call_mcp_tool' ||
+    t.startsWith('call_mcp_tool ') ||
+    t.startsWith('call_mcp_tool(') ||
+    t.startsWith('call_mcp_tool:')
   );
+}
+
+function isOmaTodoCallMcpRecord(rec: Record<string, unknown>): boolean {
+  const serverName =
+    nonEmptyString(rec.ServerName) ??
+    nonEmptyString(rec.serverName) ??
+    nonEmptyString(rec.server_name);
+  const toolName =
+    nonEmptyString(rec.ToolName) ??
+    nonEmptyString(rec.toolName) ??
+    nonEmptyString(rec.tool_name);
+  return Boolean(
+    serverName &&
+      toolName &&
+      OMA_TODO_SERVER_NAME_RE.test(serverName.toLowerCase()) &&
+      toolName.toLowerCase() === OMA_TODO_TOOL_NAME,
+  );
+}
+
+function matchesOmaTodoIdentifier(value: string): boolean {
+  const v = value.trim().toLowerCase().replace(/^run\s+/, '');
+  return OMA_TODO_MCP_TOOL_RE.test(v) || OMA_TODO_DELIMITED_TOOL_RE.test(v);
+}
+
+/**
+ * Recognizes tool calls targeting `oma`'s embedded `todo` MCP tool regardless of ACP
+ * transport formatting, per-session/collision server renaming (e.g. `mcp_oma_todo_0ad5dd04_todo`),
+ * or lazy `call_mcp_tool` wrapper payloads.
+ * Bare `'todo'` is excluded so external third-party MCP tools keep normal permission & rendering flow.
+ */
+export function isOmaTodoToolName(
+  rawName?: string,
+  title?: string,
+  rawInput?: unknown,
+): boolean {
+  if (rawName && matchesOmaTodoIdentifier(rawName)) {
+    return true;
+  }
+  if (title && matchesOmaTodoIdentifier(title)) {
+    return true;
+  }
+  if (rawInput !== undefined && isCallMcpToolWrapper(rawName, title)) {
+    const rec = parseTodoToolInputRecord(rawInput);
+    return Boolean(rec && isOmaTodoCallMcpRecord(rec));
+  }
+  return false;
+}
+
+/**
+ * Unwraps `call_mcp_tool` argument envelopes targeting `oma_todo`'s `todo` tool into
+ * the inner `{ op, ... }` payload while leaving direct payloads and unrelated tools intact.
+ */
+export function unwrapOmaTodoToolInput(rawInput: unknown): unknown {
+  const rec = parseTodoToolInputRecord(rawInput);
+  if (rec && !('op' in rec) && isOmaTodoCallMcpRecord(rec)) {
+    const args = rec.Arguments ?? rec.arguments ?? rec.args;
+    if (typeof args === 'string') {
+      return parseTodoToolInputRecord(args) ?? args;
+    }
+    return args;
+  }
+  return rawInput;
 }
 
 export function isTodoTaskFinished(task: Pick<TodoTask, 'status'>): boolean {
