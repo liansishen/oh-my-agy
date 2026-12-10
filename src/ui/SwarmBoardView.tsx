@@ -1,4 +1,5 @@
 import type { JSX, SpanData, Tone } from '@stencil-hq/tern';
+import { createTranslator } from '../i18n';
 import type { AppState } from '../state/store';
 import type {
   SwarmBoardMessage,
@@ -190,6 +191,9 @@ function resolveSelectedSeqFromItem(raw: string | undefined): number | null {
  */
 export function SwarmBoardView(props: SwarmBoardViewProps): JSX.Element {
   const { state, callbacks } = props;
+  const locale = state.locale ?? 'en';
+  const isZh = locale === 'zh-CN';
+  const tr = createTranslator(locale);
   const now = props.now ?? Date.now();
   const snapshot = state.swarmSnapshot;
   const followOn = state.swarmBoardFollow;
@@ -206,7 +210,7 @@ export function SwarmBoardView(props: SwarmBoardViewProps): JSX.Element {
         actions={{ click: 'swarm.refresh' }}
         onClick={() => callbacks.onRefresh()}
       >
-        Refresh
+        {tr('common.refresh')}
       </button>
       <button
         key="follow"
@@ -216,7 +220,7 @@ export function SwarmBoardView(props: SwarmBoardViewProps): JSX.Element {
         actions={{ click: 'swarm.follow' }}
         onClick={() => callbacks.onToggleFollow()}
       >
-        Follow
+        {isZh ? '跟随最新' : 'Follow'}
       </button>
       <button
         key="close"
@@ -225,7 +229,7 @@ export function SwarmBoardView(props: SwarmBoardViewProps): JSX.Element {
         actions={{ click: 'swarm.close' }}
         onClick={() => callbacks.onClose()}
       >
-        Close
+        {tr('common.close')}
       </button>
     </row>
   );
@@ -238,17 +242,17 @@ export function SwarmBoardView(props: SwarmBoardViewProps): JSX.Element {
         size="lg"
         modal
         role="oma.overlay.swarm"
-        head="Swarm Board"
+        head={tr('swarm.head')}
         icon="users"
-        meta="No active swarm"
+        meta={isZh ? '暂无活跃 Swarm' : 'No active swarm'}
         end={headerControls}
       >
         <empty
           key="empty"
           variant="center"
           icon="users"
-          title="No active swarm"
-          text="No active swarm in this session. Run /swarm <task> to start one."
+          title={isZh ? '暂无活跃 Swarm' : 'No active swarm'}
+          text={tr('swarm.empty')}
         />
       </overlay>
     );
@@ -339,9 +343,13 @@ export function SwarmBoardView(props: SwarmBoardViewProps): JSX.Element {
       size="lg"
       modal
       role="oma.overlay.swarm"
-      head={snapshot.title || 'Swarm Board'}
+      head={snapshot.title || tr('swarm.head')}
       icon="users"
-      meta={`${snapshot.counts.workingMembers} working · ${snapshot.counts.totalMessages} posts`}
+      meta={
+        isZh
+          ? `${snapshot.counts.workingMembers} 工作中 · ${snapshot.counts.totalMessages} 条消息`
+          : `${snapshot.counts.workingMembers} working · ${snapshot.counts.totalMessages} posts`
+      }
       end={headerControls}
     >
       <col key="body" role="oma.swarm.body" gap="sm" grow={1}>
@@ -354,7 +362,7 @@ export function SwarmBoardView(props: SwarmBoardViewProps): JSX.Element {
               <text
                 key="goal"
                 spans={[
-                  { t: 'Overview', s: 'strong' },
+                  { t: tr('swarm.overview'), s: 'strong' },
                   { t: ` · ${overview.goalTitle}`, s: 'accent' },
                 ]}
                 wrap="none"
@@ -363,7 +371,11 @@ export function SwarmBoardView(props: SwarmBoardViewProps): JSX.Element {
               <row key="progress" gap="xs" align="center">
                 <badge
                   key="done"
-                  text={`${overview.doneCount}/${overview.totalTasks} done`}
+                  text={
+                    isZh
+                      ? `已完成 ${overview.doneCount}/${overview.totalTasks}`
+                      : `${overview.doneCount}/${overview.totalTasks} done`
+                  }
                   tone={
                     overview.totalTasks > 0 && overview.doneCount >= overview.totalTasks
                       ? 'success'
@@ -371,7 +383,13 @@ export function SwarmBoardView(props: SwarmBoardViewProps): JSX.Element {
                   }
                 />
                 {overview.workingCount > 0 ? (
-                  <badge key="working" text={`${overview.workingCount} active`} tone="info" />
+                  <badge
+                    key="working"
+                    text={
+                      isZh ? `${overview.workingCount} 进行中` : `${overview.workingCount} active`
+                    }
+                    tone="info"
+                  />
                 ) : null}
                 {overview.blockedCount > 0 ? (
                   <badge key="blocked" text={`${overview.blockedCount} blocked`} tone="error" />

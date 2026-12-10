@@ -425,6 +425,7 @@ describe('src/config/config.ts recent_models & atomic saveConfig', () => {
         'gpt-oss-120b-medium',
       ],
       ui: {
+        locale: 'auto',
         auto_collapse_thought: false,
         collapse_compacted: true,
         tool_display: 'compact',

@@ -320,6 +320,7 @@ auto_allow_tools = ["read_file", "list_dir", "read_file", "  "]
       default_mode: 'accept-edits',
       recent_models: [],
       ui: {
+        locale: 'auto',
         auto_collapse_thought: false,
         collapse_compacted: true,
         tool_display: 'all',

@@ -9,6 +9,7 @@ import {
   type Tone,
 } from '@stencil-hq/tern';
 import { formatAutoCompactSummary } from '../config/agy_settings';
+import { createTranslator, type SupportedLocale } from '../i18n';
 import {
   formatQuotaPercent,
   formatQuotaResetDisplay,
@@ -40,6 +41,88 @@ export interface InfoOverlayCallbacks {
   readonly onStopJob?: () => void;
   readonly onDetachJob?: (jobId: string) => void;
   readonly onRefreshUsage?: () => void;
+}
+
+function getInfoLocale(state: AppState): SupportedLocale {
+  return state.locale ?? 'en';
+}
+
+function localizeJobStatusLabel(
+  status: BackgroundJobStatus,
+  isDaemon: boolean | undefined,
+  locale: SupportedLocale,
+): string {
+  if (locale === 'zh-CN') {
+    if (status === 'running' && isDaemon) return '守护进程';
+    switch (status) {
+      case 'running':
+        return '运行中';
+      case 'completed':
+        return '已完成';
+      case 'failed':
+        return '失败';
+      case 'cancelled':
+        return '已取消';
+      default:
+        return status;
+    }
+  }
+  if (status === 'running' && isDaemon) return 'Daemon';
+  return JOB_STATUS_LABEL[status];
+}
+
+function localizeConnectionStatus(
+  status: AppState['connectionStatus'],
+  locale: SupportedLocale,
+): { label: string; style: SpanData['s'] } {
+  const base = connectionStatusBadge(status);
+  if (locale !== 'zh-CN') return base;
+  const tr = createTranslator(locale);
+  switch (status) {
+    case 'ready':
+      return { label: tr('overlay.status.conn.ready'), style: base.style };
+    case 'initializing':
+      return { label: tr('overlay.status.conn.initializing'), style: base.style };
+    case 'auth_required':
+      return { label: tr('overlay.status.conn.authRequired'), style: base.style };
+    case 'crashed':
+      return { label: tr('overlay.status.conn.crashed'), style: base.style };
+    case 'closing':
+      return { label: tr('overlay.status.conn.closing'), style: base.style };
+    default:
+      return base;
+  }
+}
+
+function localizeCategoryName(
+  category: string,
+  locale: SupportedLocale,
+): string {
+  const tr = createTranslator(locale);
+  switch (category) {
+    case 'user':
+      return tr('overlay.context.cat.user');
+    case 'assistant':
+      return tr('overlay.context.cat.assistant');
+    case 'thought':
+      return tr('overlay.context.cat.thought');
+    case 'tool':
+      return tr('overlay.context.cat.tool');
+    default:
+      return formatCategoryName(category);
+  }
+}
+
+function localizeQuotaWindowLabel(
+  bucket: UsageQuotaBucket,
+  locale: SupportedLocale,
+): string {
+  const raw = formatQuotaWindowLabel(bucket);
+  if (locale !== 'zh-CN') return raw;
+  const tr = createTranslator(locale);
+  if (raw === 'Weekly Limit') return tr('overlay.usage.weekly');
+  if (raw === '5-Hour Limit') return tr('overlay.usage.5h');
+  return raw;
 }
 
 export interface InfoOverlayViewProps {
@@ -399,10 +482,13 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
         ? Math.max(0, selected.endedAt - selected.startedAt)
         : selectedAgeMs);
 
+    const locale = getInfoLocale(state);
+    const isZh = locale === 'zh-CN';
+    const tr = createTranslator(locale);
     const facts: KvItem[] = [];
     if (selected.exitCode !== undefined) {
       facts.push({
-        k: [{ t: 'Exit', s: 'muted' }],
+        k: [{ t: isZh ? '退出码' : 'Exit', s: 'muted' }],
         v: [
           {
             t: String(selected.exitCode),
@@ -413,8 +499,8 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
     }
     if (selected.isDaemon) {
       facts.push({
-        k: [{ t: 'Mode', s: 'muted' }],
-        v: [{ t: 'daemon (non-blocking)', s: 'muted' }],
+        k: [{ t: isZh ? '模式' : 'Mode', s: 'muted' }],
+        v: [{ t: isZh ? '守护进程（非阻塞）' : 'daemon (non-blocking)', s: 'muted' }],
       });
     }
     if (selected.agentKind) {
@@ -429,19 +515,19 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
     }
     if (selected.model) {
       facts.push({
-        k: [{ t: 'Model', s: 'muted' }],
+        k: [{ t: tr('overlay.status.model'), s: 'muted' }],
         v: [{ t: selected.model, s: 'mono' }],
       });
     }
     if (selected.workspace) {
       facts.push({
-        k: [{ t: 'Workspace', s: 'muted' }],
+        k: [{ t: isZh ? '工作区' : 'Workspace', s: 'muted' }],
         v: selected.workspace,
       });
     }
     if (selected.conversationId) {
       facts.push({
-        k: [{ t: 'Conversation', s: 'muted' }],
+        k: [{ t: isZh ? '会话 ID' : 'Conversation', s: 'muted' }],
         v: [{ t: selected.conversationId, s: 'mono' }],
       });
     }
@@ -450,7 +536,14 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
       selected.title && selected.title.trim() !== (selected.command ?? '').trim()
         ? selected.title.trim()
         : undefined;
-    const summaryText = buildJobSummaryText(runningCount, recentCount);
+    const summaryText = isZh
+      ? [
+          runningCount > 0 ? `${runningCount} 个运行中` : null,
+          recentCount > 0 ? `${recentCount} 个最近结束` : null,
+        ]
+          .filter(Boolean)
+          .join(' · ') || '暂无任务'
+      : buildJobSummaryText(runningCount, recentCount);
 
     const handleJobPick = (raw: string | undefined) => {
       if (!raw) return;
@@ -465,7 +558,7 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
         size="lg"
         modal
         role="omp.overlay.jobs"
-        head="Background jobs"
+        head={tr('overlay.jobs.head')}
       >
         <col key="body">
           <row key="split" role="omp.jobs.split">
@@ -505,10 +598,7 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
                         : 0))
                     : Math.max(0, now - job.startedAt);
                   const oneLineLabel = job.label.replace(/\s+/g, ' ').trim();
-                  const statusText =
-                    job.status === 'running' && job.isDaemon
-                      ? 'Daemon'
-                      : JOB_STATUS_LABEL[job.status];
+                  const statusText = localizeJobStatusLabel(job.status, job.isDaemon, locale);
                   return (
                     <item
                       key={key}
@@ -538,11 +628,7 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
                   spans={[
                     JOB_STATUS_GLYPH[selected.status],
                     {
-                      t: ` ${
-                        selected.status === 'running' && selected.isDaemon
-                          ? 'Daemon'
-                          : JOB_STATUS_LABEL[selected.status]
-                      }`,
+                      t: ` ${localizeJobStatusLabel(selected.status, selected.isDaemon, locale)}`,
                     },
                   ]}
                 />
@@ -676,6 +762,9 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
   }
 
   if (info.kind === 'logout_confirm') {
+    const locale = getInfoLocale(state);
+    const isZh = locale === 'zh-CN';
+    const tr = createTranslator(locale);
     return (
       <overlay
         key="info"
@@ -684,7 +773,7 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
         modal
         tone="warning"
         role="omp.overlay.logout"
-        head="Sign out of Antigravity?"
+        head={isZh ? tr('overlay.logout.head') : 'Sign out of Antigravity?'}
         icon="signOut"
         foot={
           <row key="actions" role="omp.actions" gap="sm" justify="end">
@@ -695,7 +784,7 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
               actions={{ click: 'close' }}
               onClick={() => callbacks.onClose()}
             >
-              Cancel
+              {tr('common.cancel')}
             </button>
             <button
               key="confirm-logout"
@@ -703,11 +792,17 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
               variant="danger"
               icon="signOut"
               keys={['enter']}
-              disabled={state.supportsLogout ? undefined : 'Not supported by current agy acp'}
+              disabled={
+                state.supportsLogout
+                  ? undefined
+                  : isZh
+                    ? '当前 agy acp 后端不支持'
+                    : 'Not supported by current agy acp'
+              }
               actions={{ click: 'logout.confirm' }}
               onClick={() => callbacks.onConfirmLogout?.()}
             >
-              Sign out
+              {isZh ? tr('overlay.logout.confirm') : 'Sign out'}
             </button>
           </row>
         }
@@ -716,10 +811,7 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
           <text
             key="desc"
             wrap="word"
-            text={
-              info.message ??
-              'This will invoke the official ACP auth/logout RPC to sign out of your current Antigravity session. You will need to run /login to reconnect.'
-            }
+            text={info.message ?? tr('overlay.logout.body')}
           />
           {!state.supportsLogout ? (
             <text
@@ -727,7 +819,7 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
               wrap="word"
               spans={[
                 {
-                  t: 'Current agy acp backend did not advertise auth.logout capability.',
+                  t: tr('overlay.logout.unsupported'),
                   s: 'warning',
                 },
               ]}
@@ -739,6 +831,9 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
   }
 
   if (info.kind === 'context') {
+    const locale = getInfoLocale(state);
+    const isZh = locale === 'zh-CN';
+    const tr = createTranslator(locale);
     const breakdown = info.contextBreakdown;
     const hasUsage = Boolean(state.usage && state.usage.size > 0);
     const meterValue =
@@ -750,7 +845,7 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
     const rows: TableRow[] = (breakdown?.categories ?? []).map(cat => ({
       id: cat.category,
       cells: {
-        category: formatCategoryName(cat.category),
+        category: localizeCategoryName(cat.category, locale),
         chars: [{ t: cat.chars.toLocaleString('en-US'), s: 'mono muted' }],
         tokens: [{ t: formatCompactTokens(cat.estimatedTokens), s: 'mono' }],
         share: {
@@ -771,9 +866,9 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
         size="lg"
         modal
         role="omp.overlay.context"
-        head="Context window"
+        head={tr('overlay.context.head')}
         icon="context"
-        meta={usageText ?? 'Waiting for ACP usage metrics'}
+        meta={usageText ?? tr('overlay.context.waiting')}
         foot={renderCloseFooter(callbacks.onClose)}
       >
         <col key="context-body" gap="md">
@@ -786,7 +881,7 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
             label={
               hasUsage && state.usage
                 ? `${formatCompactTokens(state.usage.used)} (${Math.round(state.usage.percent)}%)`
-                : 'No ACP usage reported yet'
+                : tr('overlay.context.noUsage')
             }
             total={hasUsage && state.usage ? formatCompactTokens(state.usage.size) : undefined}
             title={usageText ?? undefined}
@@ -797,7 +892,7 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
             layout="inline"
             items={[
               {
-                k: [{ t: 'Auto-compact', s: 'muted' }],
+                k: [{ t: tr('overlay.context.autoCompact'), s: 'muted' }],
                 v: [
                   {
                     t: autoCompact.label,
@@ -808,18 +903,18 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
             ]}
           />
 
-          <section key="breakdown" head="Local transcript estimate">
+          <section key="breakdown" head={tr('overlay.context.breakdown')}>
             <table
               key="tbl"
               cols={[
-                { id: 'category', head: 'Category', grow: 1 },
-                { id: 'chars', head: 'Chars', align: 'end', mono: true },
-                { id: 'tokens', head: 'Est. tokens', align: 'end', mono: true },
-                { id: 'share', head: 'Share', priority: 1 },
+                { id: 'category', head: tr('overlay.context.col.category'), grow: 1 },
+                { id: 'chars', head: tr('overlay.context.col.chars'), align: 'end', mono: true },
+                { id: 'tokens', head: tr('overlay.context.col.tokens'), align: 'end', mono: true },
+                { id: 'share', head: tr('overlay.context.col.share'), priority: 1 },
                 { id: 'pct', head: '%', align: 'end', mono: true },
               ]}
               rows={rows}
-              empty="No conversation turns recorded yet."
+              empty={tr('overlay.context.empty')}
             />
           </section>
 
@@ -828,20 +923,22 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
             layout="grid"
             items={[
               {
-                k: [{ t: 'Turns', s: 'muted' }],
+                k: [{ t: tr('overlay.context.turns'), s: 'muted' }],
                 v: String(breakdown?.turnCount ?? turns.length),
               },
               {
-                k: [{ t: 'Est. total', s: 'muted' }],
+                k: [{ t: tr('overlay.context.estTotal'), s: 'muted' }],
                 v: [
                   {
-                    t: `${formatCompactTokens(breakdown?.totalEstimatedTokens ?? 0)} tokens (${(breakdown?.totalChars ?? 0).toLocaleString('en-US')} chars)`,
+                    t: isZh
+                      ? `${formatCompactTokens(breakdown?.totalEstimatedTokens ?? 0)} tokens（${(breakdown?.totalChars ?? 0).toLocaleString('en-US')} 字符）`
+                      : `${formatCompactTokens(breakdown?.totalEstimatedTokens ?? 0)} tokens (${(breakdown?.totalChars ?? 0).toLocaleString('en-US')} chars)`,
                     s: 'mono',
                   },
                 ],
               },
               ...(hasUsage && usageText
-                ? [{ k: [{ t: 'ACP reported', s: 'muted' as const }], v: [{ t: usageText, s: 'mono' as const }] }]
+                ? [{ k: [{ t: tr('overlay.context.acpReported'), s: 'muted' as const }], v: [{ t: usageText, s: 'mono' as const }] }]
                 : []),
             ]}
           />
@@ -849,22 +946,32 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
           <text
             key="note"
             wrap="word"
-            spans={[
-              {
-                t: 'Tip: Run ',
-                s: 'muted',
-              },
-              { t: '/compact', s: 'code' },
-              {
-                t: ' to summarize and compress now, or set ',
-                s: 'muted',
-              },
-              { t: 'AGY_CLI_AUTO_COMPACT_OVERRIDE', s: 'code' },
-              {
-                t: ' to override the auto-compaction threshold.',
-                s: 'muted',
-              },
-            ]}
+            spans={
+              isZh
+                ? [
+                    { t: '提示：运行 ', s: 'muted' },
+                    { t: '/compact', s: 'code' },
+                    { t: ' 可立即压缩总结上下文，或设置环境变量 ', s: 'muted' },
+                    { t: 'AGY_CLI_AUTO_COMPACT_OVERRIDE', s: 'code' },
+                    { t: ' 覆盖自动压缩阈值。', s: 'muted' },
+                  ]
+                : [
+                    {
+                      t: 'Tip: Run ',
+                      s: 'muted',
+                    },
+                    { t: '/compact', s: 'code' },
+                    {
+                      t: ' to summarize and compress now, or set ',
+                      s: 'muted',
+                    },
+                    { t: 'AGY_CLI_AUTO_COMPACT_OVERRIDE', s: 'code' },
+                    {
+                      t: ' to override the auto-compaction threshold.',
+                      s: 'muted',
+                    },
+                  ]
+            }
           />
         </col>
       </overlay>
@@ -872,6 +979,9 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
   }
 
   if (info.kind === 'usage') {
+    const locale = getInfoLocale(state);
+    const isZh = locale === 'zh-CN';
+    const tr = createTranslator(locale);
     const totalTools = turns.reduce((sum, t) => sum + t.toolCalls.length, 0);
     const totalThoughts = turns.reduce((sum, t) => sum + t.thoughts.length, 0);
     const contextTone: Tone | undefined = state.usage
@@ -883,28 +993,40 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
       : undefined;
     const statItems: StatItem[] = [
       {
-        label: 'Subscription',
-        value: state.tier?.name || 'Standard',
-        sub: state.tier?.id ? state.tier.id : 'From ACP session metadata',
+        label: tr('overlay.usage.subscription'),
+        value: state.tier?.name || (isZh ? '标准版' : 'Standard'),
+        sub: state.tier?.id
+          ? state.tier.id
+          : isZh
+            ? '来自 ACP 会话元数据'
+            : 'From ACP session metadata',
         tone: state.tier?.name ? 'accent' : 'muted',
       },
       {
-        label: 'Context Used',
+        label: tr('overlay.usage.contextUsed'),
         value: state.usage ? formatCompactTokens(state.usage.used) : '—',
         sub: state.usage
-          ? `of ${formatCompactTokens(state.usage.size)} (${state.usage.percent.toFixed(1)}%)`
-          : 'Waiting for usage_update',
+          ? isZh
+            ? `共 ${formatCompactTokens(state.usage.size)} (${state.usage.percent.toFixed(1)}%)`
+            : `of ${formatCompactTokens(state.usage.size)} (${state.usage.percent.toFixed(1)}%)`
+          : isZh
+            ? '等待 usage_update 上报'
+            : 'Waiting for usage_update',
         ...(contextTone ? { tone: contextTone } : {}),
       },
       {
-        label: 'Session Activity',
-        value: `${turns.length} ${turns.length === 1 ? 'turn' : 'turns'}`,
-        sub: `${totalTools} tools · ${totalThoughts} thoughts`,
+        label: tr('overlay.usage.sessionActivity'),
+        value: isZh
+          ? `${turns.length} 轮对话`
+          : `${turns.length} ${turns.length === 1 ? 'turn' : 'turns'}`,
+        sub: isZh
+          ? `${totalTools} 次工具调用 · ${totalThoughts} 段思考`
+          : `${totalTools} tools · ${totalThoughts} thoughts`,
       },
       ...(state.usage?.cost
         ? [
             {
-              label: 'Reported Cost',
+              label: tr('overlay.usage.reportedCost'),
               value: formatCostValue(state.usage.cost),
               sub: state.usage.cost.currency,
               tone: 'info' as Tone,
@@ -915,7 +1037,7 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
 
     const detailItems: KvItem[] = [
       {
-        k: [{ t: 'Model', s: 'muted' }],
+        k: [{ t: tr('overlay.status.model'), s: 'muted' }],
         v: [
           {
             t: state.controls.currentModelName || state.controls.currentModelId || '—',
@@ -924,15 +1046,15 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
         ],
       },
       {
-        k: [{ t: 'Thinking', s: 'muted' }],
+        k: [{ t: tr('overlay.status.thinking'), s: 'muted' }],
         v: state.controls.supportsThoughtLevel
           ? state.controls.currentThoughtLevelName || state.controls.currentThoughtLevel || '—'
-          : [{ t: 'Not supported', s: 'muted' }],
+          : [{ t: tr('common.notSupported'), s: 'muted' }],
       },
       ...(state.tier?.upgradeUri
         ? [
             {
-              k: [{ t: 'Plan details', s: 'muted' as const }],
+              k: [{ t: isZh ? '套餐详情' : 'Plan details', s: 'muted' as const }],
               v: [{ t: state.tier.upgradeUri, s: 'link' as const, href: state.tier.upgradeUri }],
             },
           ]
@@ -948,7 +1070,7 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
         group.buckets.length > 0 &&
         group.buckets.every(b => (b.remainingPercent ?? -1) >= 100);
       const groupBadge = allFull ? (
-        <badge key="st" text="Full" tone="success" />
+        <badge key="st" text={tr('overlay.usage.full')} tone="success" />
       ) : knownFractions.length > 0 ? (
         <badge
           key="st"
@@ -956,7 +1078,7 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
           tone={resolveQuotaRemainingTone(Math.min(...knownFractions))}
         />
       ) : (
-        <badge key="st" text="Unavailable" tone="muted" />
+        <badge key="st" text={isZh ? '暂不可用' : 'Unavailable'} tone="muted" />
       );
       const groupIcon: IconName = /gemini/i.test(group.name) ? 'sparkles' : 'model';
       const modelsText = formatQuotaGroupModels(group.description);
@@ -993,7 +1115,7 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
                       key="txt"
                       wrap="none"
                       spans={[
-                        { t: 'Resets ', s: 'muted' },
+                        { t: isZh ? '重置于 ' : 'Resets ', s: 'muted' },
                         { t: reset.countdown ?? '', s: 'mono' },
                         { t: ' · ', s: 'dim' },
                         { t: reset.localTime ?? '', s: 'mono muted' },
@@ -1007,7 +1129,7 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
                       key="txt"
                       wrap="none"
                       spans={[
-                        { t: 'Resets ', s: 'muted' },
+                        { t: isZh ? '重置于 ' : 'Resets ', s: 'muted' },
                         { t: reset.localTime ?? '', s: 'mono' },
                       ]}
                     />
@@ -1024,7 +1146,7 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
                 ) : reset.kind === 'full' ? (
                   <row key="reset" role="oma.usage.reset" gap="xs" align="center">
                     <icon key="ico" name="check" tone="success" />
-                    <text key="txt" wrap="none" spans={[{ t: 'Full', s: 'success' }]} />
+                    <text key="txt" wrap="none" spans={[{ t: tr('overlay.usage.full'), s: 'success' }]} />
                   </row>
                 ) : (
                   <row key="reset" role="oma.usage.reset" gap="xs" align="center">
@@ -1048,7 +1170,7 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
                     <text
                       key="win"
                       wrap="none"
-                      spans={[{ t: formatQuotaWindowLabel(bucket), s: 'strong' }]}
+                      spans={[{ t: localizeQuotaWindowLabel(bucket, locale), s: 'strong' }]}
                     />
                     {resetNode}
                   </row>
@@ -1061,14 +1183,17 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
                       size="md"
                       tone={tone}
                       label={[{ t: pctLabel, s: `${tone} strong mono` }]}
-                      title={bucket.description || `${pctLabel} remaining`}
+                      title={
+                        bucket.description ||
+                        (isZh ? `剩余 ${pctLabel}` : `${pctLabel} remaining`)
+                      }
                     />
                   ) : (
                     <text
                       key="unavailable"
                       role="oma.usage.unavailable"
                       wrap="none"
-                      spans={[{ t: 'Quota info unavailable', s: 'muted' }]}
+                      spans={[{ t: tr('overlay.usage.unavailable'), s: 'muted' }]}
                     />
                   )}
                 </col>
@@ -1086,11 +1211,13 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
         icon="repeat"
         busy={info.quotaLoading}
         keys={['ctrl+r']}
-        disabled={info.quotaLoading ? 'Refreshing quota…' : undefined}
+        disabled={
+          info.quotaLoading ? (isZh ? '正在刷新配额…' : 'Refreshing quota…') : undefined
+        }
         actions={{ click: 'usage.refresh' }}
         onClick={() => callbacks.onRefreshUsage?.()}
       >
-        Refresh
+        {tr('common.refresh')}
       </button>
     ) : undefined;
 
@@ -1101,20 +1228,22 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
         size="lg"
         modal
         role="omp.overlay.usage"
-        head="Usage & Quota"
+        head={tr('overlay.usage.head')}
         icon="stats"
         meta={
           info.quotaLoading
-            ? 'Refreshing…'
+            ? tr('overlay.usage.refreshing')
             : info.quota
-              ? `Updated ${formatLocalClockHHMM(info.quota.fetchedAt)}`
+              ? isZh
+                ? `更新于 ${formatLocalClockHHMM(info.quota.fetchedAt)}`
+                : `Updated ${formatLocalClockHHMM(info.quota.fetchedAt)}`
               : undefined
         }
         foot={renderCloseFooter(callbacks.onClose, refreshButton)}
       >
         <col key="usage-body" role="oma.usage.body" gap="md">
           <stats key="tiles" items={statItems} />
-          <section key="quota" role="oma.usage.section" head="Model quota">
+          <section key="quota" role="oma.usage.section" head={tr('overlay.usage.section')}>
             {groupCards.length > 0 ? (
               <col key="quota-groups" role="oma.usage.groups" gap="sm">
                 {groupCards}
@@ -1123,14 +1252,27 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
                     <spinner key="sp" tone="accent" />
                     <text
                       key="lbl"
-                      spans={[{ t: 'Refreshing quota via agy usage…', s: 'muted' }]}
+                      spans={[
+                        {
+                          t: createTranslator(getInfoLocale(state))('overlay.usage.refreshingVia'),
+                          s: 'muted',
+                        },
+                      ]}
                     />
                   </row>
                 ) : info.quotaError ? (
                   <text
                     key="quota-warn"
                     wrap="word"
-                    spans={[{ t: `Refresh failed: ${info.quotaError}`, s: 'warning' }]}
+                    spans={[
+                      {
+                        t:
+                          getInfoLocale(state) === 'zh-CN'
+                            ? `刷新失败：${info.quotaError}`
+                            : `Refresh failed: ${info.quotaError}`,
+                        s: 'warning',
+                      },
+                    ]}
                   />
                 ) : null}
               </col>
@@ -1140,7 +1282,15 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
                   <spinner key="sp" tone="accent" />
                   <text
                     key="lbl"
-                    spans={[{ t: 'Fetching live model quota via agy usage…', s: 'muted' }]}
+                    spans={[
+                      {
+                        t:
+                          getInfoLocale(state) === 'zh-CN'
+                            ? '正在通过 agy usage 获取实时模型配额…'
+                            : 'Fetching live model quota via agy usage…',
+                        s: 'muted',
+                      },
+                    ]}
                   />
                 </row>
               </card>
@@ -1154,8 +1304,12 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
                     spans={[
                       {
                         t: info.quotaError
-                          ? `Unable to fetch quota via agy usage: ${info.quotaError}`
-                          : 'Quota unavailable. Press Ctrl+R to retry.',
+                          ? getInfoLocale(state) === 'zh-CN'
+                            ? `无法通过 agy usage 获取配额：${info.quotaError}`
+                            : `Unable to fetch quota via agy usage: ${info.quotaError}`
+                          : getInfoLocale(state) === 'zh-CN'
+                            ? '配额暂不可用，请按 Ctrl+R 重试。'
+                            : 'Quota unavailable. Press Ctrl+R to retry.',
                         s: 'warning',
                       },
                     ]}
@@ -1172,31 +1326,34 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
   }
 
   // Default: `/status`
-  const conn = connectionStatusBadge(state.connectionStatus);
-  const agyVersion = state.agentVersion ?? state.agentInfo?.version ?? 'unknown';
+  const locale = getInfoLocale(state);
+  const isZh = locale === 'zh-CN';
+  const tr = createTranslator(locale);
+  const conn = localizeConnectionStatus(state.connectionStatus, locale);
+  const agyVersion = state.agentVersion ?? state.agentInfo?.version ?? (isZh ? '未知' : 'unknown');
   const agyName = state.agentInfo?.name ?? 'agy acp';
 
   const statusItems: KvItem[] = [
     {
-      k: [{ t: 'Connection', s: 'muted' }],
+      k: [{ t: tr('overlay.status.connection'), s: 'muted' }],
       v: [{ t: conn.label, s: conn.style }],
     },
     {
-      k: [{ t: 'oma Version', s: 'muted' }],
+      k: [{ t: isZh ? 'oma 版本' : 'oma Version', s: 'muted' }],
       v: [{ t: `v${version}`, s: 'mono' }],
     },
     {
-      k: [{ t: 'Backend', s: 'muted' }],
+      k: [{ t: isZh ? '后端' : 'Backend', s: 'muted' }],
       v: [{ t: `${agyName} ${agyVersion}`, s: 'mono' }],
     },
     {
-      k: [{ t: 'Account Tier', s: 'muted' }],
+      k: [{ t: isZh ? '账号套餐' : 'Account Tier', s: 'muted' }],
       v: state.tier?.name
         ? [{ t: state.tier.name, s: 'accent' }]
-        : [{ t: 'Not reported', s: 'muted' }],
+        : [{ t: isZh ? '未上报' : 'Not reported', s: 'muted' }],
     },
     {
-      k: [{ t: 'Model', s: 'muted' }],
+      k: [{ t: tr('overlay.status.model'), s: 'muted' }],
       v: [
         {
           t: state.controls.currentModelName || state.controls.currentModelId || '—',
@@ -1205,33 +1362,35 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
       ],
     },
     {
-      k: [{ t: 'Thinking', s: 'muted' }],
+      k: [{ t: tr('overlay.status.thinking'), s: 'muted' }],
       v: state.controls.supportsThoughtLevel
         ? state.controls.currentThoughtLevelName || state.controls.currentThoughtLevel || '—'
-        : [{ t: 'Not supported', s: 'muted' }],
+        : [{ t: tr('common.notSupported'), s: 'muted' }],
     },
     {
-      k: [{ t: 'Permission Mode', s: 'muted' }],
+      k: [{ t: isZh ? '权限模式' : 'Permission Mode', s: 'muted' }],
       v: state.controls.currentModeName || state.controls.currentModeId || 'default',
     },
     {
-      k: [{ t: 'Context Usage', s: 'muted' }],
-      v: usageText ? [{ t: usageText, s: 'mono' }] : [{ t: 'Waiting for metrics', s: 'muted' }],
+      k: [{ t: isZh ? '上下文占用' : 'Context Usage', s: 'muted' }],
+      v: usageText
+        ? [{ t: usageText, s: 'mono' }]
+        : [{ t: isZh ? '等待用量指标' : 'Waiting for metrics', s: 'muted' }],
     },
     {
-      k: [{ t: 'Session ID', s: 'muted' }],
-      v: [{ t: state.sessionId || '(none)', s: 'mono dim' }],
+      k: [{ t: tr('overlay.status.sessionId'), s: 'muted' }],
+      v: [{ t: state.sessionId || (isZh ? '（无）' : '(none)'), s: 'mono dim' }],
     },
     {
-      k: [{ t: 'Working Dir', s: 'muted' }],
+      k: [{ t: isZh ? '工作目录' : 'Working Dir', s: 'muted' }],
       v: [{ t: state.displayCwd, s: 'path' }],
     },
     {
-      k: [{ t: 'oma Config', s: 'muted' }],
+      k: [{ t: isZh ? 'oma 配置' : 'oma Config', s: 'muted' }],
       v: [{ t: effectiveConfigPath, s: 'path dim' }],
     },
     {
-      k: [{ t: 'agy Settings', s: 'muted' }],
+      k: [{ t: isZh ? 'agy 设置' : 'agy Settings', s: 'muted' }],
       v: [{ t: effectiveAgyPath, s: 'path dim' }],
     },
   ];
@@ -1244,7 +1403,7 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
       actions={{ click: 'open-settings' }}
       onClick={() => callbacks.onOpenSettings?.()}
     >
-      Settings
+      {tr('settings.title')}
     </button>
   ) : undefined;
 
@@ -1255,7 +1414,7 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
       size="lg"
       modal
       role="omp.overlay.status"
-      head="Session status"
+      head={isZh ? tr('overlay.status.head') : 'Session status'}
       icon="activity"
       meta={state.tier?.name ?? `${agyName} ${agyVersion}`}
       foot={renderCloseFooter(callbacks.onClose, settingsButton)}

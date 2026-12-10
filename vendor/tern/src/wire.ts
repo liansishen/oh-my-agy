@@ -411,6 +411,7 @@ export interface HelloReply {
    readonly dark: boolean;
    readonly reduceMotion: boolean;
    readonly hour12: boolean;
+   readonly locale?: string;
    readonly raw: JsonObject;
 }
 
@@ -474,6 +475,15 @@ export interface ThemeEvent {
 export interface MotionEvent {
    readonly ev: 'motion';
    readonly reduce: boolean;
+   readonly raw: JsonObject;
+}
+
+/** The active display language changed. */
+export interface LocaleEvent {
+   readonly ev: 'locale';
+   readonly locale: string;
+   readonly prev?: string;
+   readonly dir?: 'ltr' | 'rtl';
    readonly raw: JsonObject;
 }
 
@@ -677,6 +687,7 @@ export type TspEvent =
    | ResizeEvent
    | ThemeEvent
    | MotionEvent
+   | LocaleEvent
    | FeaturesEvent
    | VisibleEvent
    | ToggleEvent
@@ -788,6 +799,16 @@ export function decodeEvent(raw: JsonObject): TspEvent {
       case 'motion': {
          const reduce = bool(raw, 'reduce');
          return reduce !== undefined ? { ev, reduce, raw } : unknown();
+      }
+      case 'locale': {
+         const locale = str(raw, 'locale');
+         if (locale === undefined) return unknown();
+         const rawDir = str(raw, 'dir');
+         const dir = rawDir === 'ltr' || rawDir === 'rtl' ? rawDir : undefined;
+         return defined<LocaleEvent>(
+            { ev, locale, raw },
+            { prev: str(raw, 'prev'), dir }
+         );
       }
       case 'features': {
          const features = strings(raw, 'features');
@@ -926,6 +947,7 @@ export function decodeReply(raw: JsonObject): Reply {
             dark: bool(raw, 'dark') ?? true,
             reduceMotion: bool(raw, 'reduceMotion') ?? false,
             hour12: bool(raw, 'hour12') ?? false,
+            ...(str(raw, 'locale') !== undefined ? { locale: str(raw, 'locale') } : {}),
             raw,
          };
       case 'blobs':

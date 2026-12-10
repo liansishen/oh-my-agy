@@ -13,6 +13,7 @@ import {
 import { cleanupStaleWindowsBackup, runUpdateCommand } from '../app/updater';
 import { loadConfig } from '../config/config';
 import { probeAgyVersion } from '../ecosystem/cli';
+import { formatMessage, resolveLocale } from '../i18n';
 
 export async function main(argv: readonly string[] = process.argv.slice(2)): Promise<number> {
   cleanupStaleWindowsBackup();
@@ -37,12 +38,17 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
     return 0;
   }
 
+  const { config, warnings, parseError } = await loadConfig();
+  const initialLocale = resolveLocale({
+    preference: cli.locale ?? config.ui.locale,
+    env: process.env,
+  });
+
   if (cli.help) {
-    process.stdout.write(`${formatHelpText()}\n`);
+    process.stdout.write(`${formatHelpText(initialLocale)}\n`);
     return 0;
   }
 
-  const { config, warnings, parseError } = await loadConfig();
   const cwd = process.cwd();
   const agyBin = cli.agyBin?.trim() || config.agy_bin?.trim() || 'agy';
 
@@ -67,10 +73,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
   const connected = await connectTernSession();
   if (!connected) {
     if (cli.noFallback) {
-      process.stderr.write(
-        'oma: Tern Surface Protocol (TSP) is not available in this terminal (non-TTY, TERN_TSP=0, or unsupported terminal) and --no-fallback was specified.\n' +
-          'Run inside Tern, remove --no-fallback to launch native agy, or pass --plain for line-based REPL mode.\n'
-      );
+      process.stderr.write(formatMessage(initialLocale, 'cli.noTsp'));
       return 1;
     }
 
@@ -85,6 +88,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
   const controller = new AppController({
     cli,
     config,
+    env: process.env,
     ...(parseError ? { configParseError: parseError } : {}),
     ...(initialAgentVersion ? { initialAgentVersion } : {}),
     cwd,

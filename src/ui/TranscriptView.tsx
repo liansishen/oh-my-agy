@@ -2,6 +2,7 @@ import { node, type EditEvent, type JSX, type SpanData } from '@stencil-hq/tern'
 import { toFileUri } from '../acp/path';
 import { formatAutoReviewBadgeText, isAutoReviewEscalated } from '../acp/protocol';
 import { isSemverAtLeast, type ToolDisplayMode } from '../config/config';
+import { createTranslator, type SupportedLocale } from '../i18n';
 import type { ApprovalAction } from '../state/approval';
 import type { AppState } from '../state/store';
 import { WELCOME_LOGO_HEIGHT, WELCOME_LOGO_WIDTH } from './assets';
@@ -156,6 +157,7 @@ function computeCompletedTurnMemoKey(
     state.expandAllTools ? '1' : '0',
     state.toolDisplayMode,
     state.hour12 ? '1' : '0',
+    state.locale ?? 'en',
     state.displayCwd,
     String(toolPreviewLines),
     hashTextFingerprint(turn.user?.text ?? ''),
@@ -1107,9 +1109,11 @@ function renderNotice(
 
 function renderQuestionMetaBanner(
   card: ActiveQuestionCard,
-  queuedQuestionCount: number
+  queuedQuestionCount: number,
+  locale: SupportedLocale = 'en',
 ): JSX.Element | null {
   if (card.mode !== 'form') return null;
+  const isZh = locale === 'zh-CN';
   const trimmedMessage = card.message?.trim() ?? '';
   const firstPrompt = card.items[0]?.prompt?.trim() ?? '';
   const showMessage = trimmedMessage.length > 0 && trimmedMessage !== firstPrompt;
@@ -1121,10 +1125,20 @@ function renderQuestionMetaBanner(
       {showMessage ? (
         <text key="msg" spans={[{ t: trimmedMessage, s: 'muted' }]} wrap="word" grow={1} shrink={1} />
       ) : (
-        <text key="msg" spans={[{ t: 'Additional questions pending', s: 'muted' }]} wrap="word" grow={1} shrink={1} />
+        <text
+          key="msg"
+          spans={[{ t: isZh ? '仍有其他待回答问题' : 'Additional questions pending', s: 'muted' }]}
+          wrap="word"
+          grow={1}
+          shrink={1}
+        />
       )}
       {queuedQuestionCount > 0 ? (
-        <badge key="queued" text={`+${queuedQuestionCount} queued`} tone="warning" />
+        <badge
+          key="queued"
+          text={isZh ? `+${queuedQuestionCount} 排队中` : `+${queuedQuestionCount} queued`}
+          tone="warning"
+        />
       ) : null}
     </row>
   );
@@ -1133,18 +1147,25 @@ function renderQuestionMetaBanner(
 function renderQuestionCard(
   card: ActiveQuestionCard,
   queuedQuestionCount: number,
-  callbacks: TranscriptCallbacks
+  callbacks: TranscriptCallbacks,
+  locale: SupportedLocale = 'en',
 ): JSX.Element {
+  const isZh = locale === 'zh-CN';
+  const tr = createTranslator(locale);
   if (card.mode === 'url') {
     return (
       <card
         key="questions"
-        head={card.message || 'External Action Required'}
+        head={card.message || (isZh ? '需要外部操作' : 'External Action Required')}
         icon="globe"
         tone="warning"
         end={
           queuedQuestionCount > 0 ? (
-            <badge key="queued" text={`+${queuedQuestionCount} queued`} tone="warning" />
+            <badge
+              key="queued"
+              text={isZh ? `+${queuedQuestionCount} 排队中` : `+${queuedQuestionCount} queued`}
+              tone="warning"
+            />
           ) : undefined
         }
       >
@@ -1153,7 +1174,7 @@ function renderQuestionCard(
             <text
               key="url"
               spans={[
-                { t: 'Open link: ', s: 'muted' },
+                { t: isZh ? '打开链接：' : 'Open link: ', s: 'muted' },
                 { t: card.url, s: 'link', href: card.url },
               ]}
             />
@@ -1161,20 +1182,20 @@ function renderQuestionCard(
           <row key="actions" gap="sm">
             <button
               key="accept"
-              text="Done"
+              text={isZh ? '完成' : 'Done'}
               variant="primary"
               size="sm"
               onClick={() => callbacks.onQuestionSubmit({})}
             />
             <button
               key="decline"
-              text="Decline"
+              text={tr('common.decline')}
               size="sm"
               onClick={() => callbacks.onQuestionDecline()}
             />
             <button
               key="cancel"
-              text="Cancel"
+              text={tr('common.cancel')}
               keys={['esc']}
               size="sm"
               variant="quiet"
@@ -1193,7 +1214,9 @@ function renderQuestionCard(
       const placeholder =
         typeof q.other === 'object' && q.other.placeholder
           ? q.other.placeholder
-          : 'Type your answer...';
+          : isZh
+            ? '请输入你的回答…'
+            : 'Type your answer...';
       return (
         <input
           key={`${q.id}.other`}
@@ -1438,9 +1461,12 @@ function groupTurnTimeline(
 
 function renderTurnFooterNodes(
   turn: TranscriptTurn,
-  callbacks: TranscriptCallbacks
+  callbacks: TranscriptCallbacks,
+  locale: SupportedLocale = 'en',
 ): JSX.Element[] {
   if (turn.status === 'streaming') return [];
+  const isZh = locale === 'zh-CN';
+  const tr = createTranslator(locale);
   const nodes: JSX.Element[] = [];
 
   if (turn.status === 'cancelled') {
@@ -1449,7 +1475,7 @@ function renderTurnFooterNodes(
         key="abort"
         role="omp.assistant.abort"
         wrap="word"
-        spans={[{ t: 'Aborted', s: 'error' }]}
+        spans={[{ t: tr('transcript.turn.aborted'), s: 'error' }]}
       />
     );
   }
@@ -1462,7 +1488,7 @@ function renderTurnFooterNodes(
         role="omp.error"
         tone="error"
         icon="warn"
-        head="Request failed"
+        head={tr('transcript.error.head')}
       >
         <col key="body" gap="sm">
           <text
@@ -1476,7 +1502,7 @@ function renderTurnFooterNodes(
             <button
               key="retry"
               role="omp.error.action"
-              text="Retry"
+              text={tr('common.retry')}
               keys={['f5']}
               icon="restart"
               variant="primary"
@@ -1487,7 +1513,7 @@ function renderTurnFooterNodes(
             <button
               key="copy"
               role="omp.error.action"
-              text="Copy error"
+              text={isZh ? '复制错误' : 'Copy error'}
               icon="copy"
               size="sm"
               actions={{ click: 'error.copy' }}
@@ -1500,7 +1526,7 @@ function renderTurnFooterNodes(
             <button
               key="model"
               role="omp.error.action"
-              text="Switch model"
+              text={isZh ? tr('transcript.error.switchModel') : 'Switch model'}
               keys={['alt+p']}
               icon="model"
               size="sm"
@@ -1520,8 +1546,8 @@ function renderTurnFooterNodes(
           key="copy"
           name="copy"
           role="omp.turn.copy"
-          title="Copy answer"
-          aria="Copy answer"
+          title={isZh ? '复制回复' : 'Copy answer'}
+          aria={isZh ? '复制回复' : 'Copy answer'}
           actions={{ click: 'copy-answer' }}
           onClick={() => callbacks.onCopyAnswer(turn.assistantText)}
         />
@@ -1546,6 +1572,9 @@ function renderTurnFooterNodes(
  */
 export function TranscriptView(props: TranscriptViewProps): JSX.Element {
   const { state, turns, version, toolPreviewLines, evictedNodeIds, callbacks } = props;
+  const locale = state.locale ?? 'en';
+  const isZh = locale === 'zh-CN';
+  const tr = createTranslator(locale);
   const hasCompactedHistory = Boolean(props.hasCompactedHistory);
   const compactedHistoryExpanded = Boolean(props.compactedHistoryExpanded);
   const hiddenCompactedTurnCount = props.hiddenCompactedTurnCount ?? 0;
@@ -1653,7 +1682,15 @@ export function TranscriptView(props: TranscriptViewProps): JSX.Element {
           <button
             key="toggle"
             role="omp.compaction.toggle"
-            text={compactedHistoryExpanded ? 'Hide earlier' : 'Show earlier'}
+            text={
+              compactedHistoryExpanded
+                ? isZh
+                  ? '收起早期记录'
+                  : 'Hide earlier'
+                : isZh
+                  ? '展开早期记录'
+                  : 'Show earlier'
+            }
             size="sm"
             variant="quiet"
             onClick={() => callbacks.onToggleCompactedHistory?.(!compactedHistoryExpanded)}
@@ -1680,7 +1717,7 @@ export function TranscriptView(props: TranscriptViewProps): JSX.Element {
           showThinking: state.showThinking,
           toolDisplayMode: state.toolDisplayMode,
         });
-        const footerNodes = renderTurnFooterNodes(turn, callbacks);
+        const footerNodes = renderTurnFooterNodes(turn, callbacks, locale);
 
         let lastAssistantGroupIdx = -1;
         for (let i = groups.length - 1; i >= 0; i--) {
@@ -1718,14 +1755,14 @@ export function TranscriptView(props: TranscriptViewProps): JSX.Element {
                 tone="user"
                 actions={{
                   menu: [
-                    { id: 'copy-message', label: 'Copy message', icon: 'copy' },
-                    { id: 'edit-resend', label: 'Edit & resend', icon: 'pencil' },
-                    { id: 'retry-turn', label: 'Retry turn', icon: 'restart' },
+                    { id: 'copy-message', label: tr('transcript.menu.copyMessage'), icon: 'copy' },
+                    { id: 'edit-resend', label: tr('transcript.menu.editResend'), icon: 'pencil' },
+                    { id: 'retry-turn', label: tr('transcript.menu.retryTurn'), icon: 'restart' },
                     ...(state.supportsFork &&
                     turn.status !== 'streaming' &&
                     turn.forkMessageId &&
                     callbacks.onForkTurn
-                      ? [{ id: 'fork-turn', label: 'Fork session from here', icon: 'git-branch' as const }]
+                      ? [{ id: 'fork-turn', label: tr('transcript.menu.forkTurn'), icon: 'git-branch' as const }]
                       : []),
                   ],
                 }}
@@ -1745,8 +1782,8 @@ export function TranscriptView(props: TranscriptViewProps): JSX.Element {
                     key="copy"
                     name="copy"
                     role="omp.user.tool"
-                    title="Copy message"
-                    aria="Copy message"
+                    title={tr('transcript.menu.copyMessage')}
+                    aria={tr('transcript.menu.copyMessage')}
                     actions={{ click: 'copy-message' }}
                     onClick={() => callbacks.onCopyMessage(turn.user!.text)}
                   />
@@ -1812,7 +1849,7 @@ export function TranscriptView(props: TranscriptViewProps): JSX.Element {
                   ? {
                       actions: {
                         menu: [
-                          { id: 'fork-turn', label: 'Fork session from here', icon: 'git-branch' },
+                          { id: 'fork-turn', label: tr('transcript.menu.forkTurn'), icon: 'git-branch' },
                         ],
                       },
                       onMenu: {
@@ -1877,7 +1914,7 @@ export function TranscriptView(props: TranscriptViewProps): JSX.Element {
                                 style="starburst"
                                 role="omp.thinking.spin"
                               />
-                              <text key="lbl" spans={[{ t: 'Thinking…', s: 'muted' }]} />
+                              <text key="lbl" spans={[{ t: tr('transcript.thought.live'), s: 'muted' }]} />
                               <elapsed key="age" age={elapsedMs ?? 0} format="short" />
                               {liveThoughtTps !== undefined ? (
                                 <rate key="rate" value={liveThoughtTps} unit="tok/s" />
@@ -1886,7 +1923,9 @@ export function TranscriptView(props: TranscriptViewProps): JSX.Element {
                           ) : (
                             [
                               {
-                                t: durText ? `Thought for ${durText}` : 'Thought',
+                                t: durText
+                                  ? tr('transcript.thought.doneFor', { duration: durText })
+                                  : tr('transcript.thought.done'),
                                 s: 'muted',
                               },
                             ]
@@ -2054,16 +2093,16 @@ export function TranscriptView(props: TranscriptViewProps): JSX.Element {
       })}
 
       {state.activeQuestion
-        ? renderQuestionMetaBanner(state.activeQuestion, state.queuedQuestionCount)
+        ? renderQuestionMetaBanner(state.activeQuestion, state.queuedQuestionCount, locale)
         : null}
       {state.activeQuestion
-        ? renderQuestionCard(state.activeQuestion, state.queuedQuestionCount, callbacks)
+        ? renderQuestionCard(state.activeQuestion, state.queuedQuestionCount, callbacks, locale)
         : null}
 
       {state.authRequired ? (
         <card
           key="auth-required"
-          head="Authentication Required"
+          head={tr('transcript.auth.head')}
           icon="lock"
           tone="warning"
         >
@@ -2084,8 +2123,12 @@ export function TranscriptView(props: TranscriptViewProps): JSX.Element {
                 key="login"
                 text={
                   isSemverAtLeast(state.agentVersion, 1, 5, 28)
-                    ? 'Login (agy login)'
-                    : 'Login (agy acp --login)'
+                    ? isZh
+                      ? '登录 (agy login)'
+                      : 'Login (agy login)'
+                    : isZh
+                      ? '登录 (agy acp --login)'
+                      : 'Login (agy acp --login)'
                 }
                 icon="log-in"
                 variant="primary"
@@ -2094,7 +2137,7 @@ export function TranscriptView(props: TranscriptViewProps): JSX.Element {
               />
               <button
                 key="dismiss"
-                text="Dismiss"
+                text={tr('transcript.auth.dismiss')}
                 size="sm"
                 variant="quiet"
                 onClick={() => callbacks.onDismissAuth()}
@@ -2108,14 +2151,14 @@ export function TranscriptView(props: TranscriptViewProps): JSX.Element {
         <card
           key="crash-banner"
           role="omp.error"
-          head="agy acp process exited unexpectedly"
+          head={tr('transcript.crash.head')}
           icon="warn"
           tone="error"
           end={
             <button
               key="retry"
               role="omp.error.action"
-              text="Retry"
+              text={tr('common.retry')}
               icon="restart"
               variant="primary"
               size="sm"

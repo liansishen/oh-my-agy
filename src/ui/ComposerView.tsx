@@ -28,6 +28,7 @@ import {
   type UsageQuotaGroup,
   type UsageQuotaSnapshot,
 } from '../ecosystem/cli';
+import { createTranslator, type SupportedLocale } from '../i18n';
 import type { GitStatusSnapshot } from '../state/git_status';
 import {
   formatTpsText,
@@ -525,6 +526,8 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
     hasPendingApproval,
     callbacks,
   } = props;
+  const locale = state.locale ?? 'en';
+  const tr = createTranslator(locale);
   const now = props.now ?? Date.now();
   const { controls } = state;
 
@@ -565,15 +568,15 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
   const placeholder: string | readonly (string | SpanData)[] = !state.isReady
     ? state.connectionStatus === 'ready'
       ? state.isReplaying
-        ? 'Restoring session… (you can start typing)'
+        ? tr('composer.placeholder.restoring')
         : state.sessionId === null && !state.isCreatingSession
-          ? 'No active session — use /new or /resume'
-          : 'Starting session… (you can start typing)'
-      : 'Connecting to agy acp… (you can start typing)'
+          ? tr('composer.placeholder.noSession')
+          : tr('composer.placeholder.starting')
+      : tr('composer.placeholder.connecting')
     : hasActiveQuestion
-      ? 'Answer above, or type here to skip the questions'
+      ? tr('composer.placeholder.question')
       : hasPendingApproval && draft.text.length === 0
-        ? 'Permission pending: press y (allow) · a (always) · n (deny), or type to reply'
+        ? tr('composer.placeholder.permission')
         : isSwarmWorking && draft.text.length === 0
           ? [{ t: formatSwarmWorkingPlaceholder(swarmWorkingNames, swarmWorkingCount), s: 'muted' }]
           : state.isStreaming && draft.text.length === 0
@@ -581,8 +584,8 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
                 {
                   t:
                     state.queuedMessagesBehavior === 'queue'
-                      ? 'Enter to queue · Ctrl+Enter or Ctrl+G to steer · Esc to stop'
-                      : 'Enter to steer · Ctrl+Q or Ctrl+G to queue · Esc to stop',
+                      ? tr('composer.placeholder.streamingQueue')
+                      : tr('composer.placeholder.streamingSteer'),
                   s: 'muted',
                 },
               ]
@@ -601,38 +604,65 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
               : !state.isStreaming && hasActiveBgTasks && draft.text.length === 0
                 ? [
                     {
-                      t: 'Background task running… — type to add context, or /jobs to inspect',
+                      t: tr('composer.placeholder.bgTask'),
                       s: 'muted',
                     },
                   ]
                 : state.sessionTitle && state.sessionTitle.trim().length > 0
                   ? [{ t: `“${state.sessionTitle.trim()}”`, s: 'em' }]
-                  : 'What are we cooking?';
+                  : tr('composer.placeholder.idle');
 
-  const sendTitle = isSwarmWorking
-    ? 'Send to swarm  Enter  (Ctrl+Q queue)'
-    : state.isStreaming && state.queuedMessagesBehavior === 'queue'
-      ? 'Queue message  Enter  (Ctrl+Enter / Ctrl+G steer)'
-      : state.isStreaming && state.queuedMessagesBehavior === 'steer'
-        ? 'Steer turn  Enter  (Ctrl+Q / Ctrl+G queue)'
-        : 'Send  Enter';
+  const sendTitle =
+    locale === 'zh-CN'
+      ? isSwarmWorking
+        ? '发送给 Swarm  Enter（Ctrl+Q 加入队列）'
+        : state.isStreaming && state.queuedMessagesBehavior === 'queue'
+          ? '加入队列  Enter（Ctrl+Enter / Ctrl+G 实时引导）'
+          : state.isStreaming && state.queuedMessagesBehavior === 'steer'
+            ? '实时引导  Enter（Ctrl+Q / Ctrl+G 加入队列）'
+            : '发送  Enter'
+      : isSwarmWorking
+        ? 'Send to swarm  Enter  (Ctrl+Q queue)'
+        : state.isStreaming && state.queuedMessagesBehavior === 'queue'
+          ? 'Queue message  Enter  (Ctrl+Enter / Ctrl+G steer)'
+          : state.isStreaming && state.queuedMessagesBehavior === 'steer'
+            ? 'Steer turn  Enter  (Ctrl+Q / Ctrl+G queue)'
+            : 'Send  Enter';
 
   const usageText = formatContextUsage(state.usage);
   const costText = state.usage?.cost ? formatSessionCost(state.usage.cost) : null;
+  const localizedStreamingLabel =
+    streamingPhase?.label === 'Thinking…'
+      ? tr('composer.working.thinking')
+      : streamingPhase?.label === 'Responding…'
+        ? tr('composer.working.responding')
+        : streamingPhase?.label === 'Working…'
+          ? tr('composer.working.default')
+          : streamingPhase?.label;
   const workingLabel = hasPendingApproval
-    ? 'Waiting for approval…'
+    ? tr('composer.working.approval')
     : state.isStreaming
-      ? (streamingPhase?.label ?? 'Working…')
+      ? (localizedStreamingLabel ?? tr('composer.working.default'))
       : isSwarmWorking
         ? swarmWorkingCount > 0
-          ? `Swarm running (${swarmWorkingCount} active)…`
-          : 'Swarm running…'
+          ? locale === 'zh-CN'
+            ? `Swarm 运行中（${swarmWorkingCount} 个活跃）…`
+            : `Swarm running (${swarmWorkingCount} active)…`
+          : locale === 'zh-CN'
+            ? 'Swarm 运行中…'
+            : 'Swarm running…'
         : runningSubagentCount > 0 && runningJobs === 0
           ? runningSubagentCount === 1 && runningSubagentNames[0]
-            ? `Subagent running (${runningSubagentNames[0]})…`
+            ? locale === 'zh-CN'
+              ? `子 Agent 运行中（${runningSubagentNames[0]}）…`
+              : `Subagent running (${runningSubagentNames[0]})…`
             : runningSubagentCount > 1
-              ? `Subagents running (${runningSubagentCount} active)…`
-              : 'Subagent running…'
+              ? locale === 'zh-CN'
+                ? `子 Agent 运行中（${runningSubagentCount} 个活跃）…`
+                : `Subagents running (${runningSubagentCount} active)…`
+              : locale === 'zh-CN'
+                ? '子 Agent 运行中…'
+                : 'Subagent running…'
           : resolveBackgroundWaitingLabel(jobs, state.jobLines);
   const hasPlan = Boolean(
     !todoHudDismissed &&
@@ -670,31 +700,56 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
   const swarmBadgeCount = isSwarmWorking
     ? Math.max(1, swarmWorkingCount)
     : runningAgents;
-  const swarmAria = isSwarmWorking
-    ? `Swarm active, ${swarmBadgeCount} ${swarmBadgeCount === 1 ? 'worker' : 'workers'} working`
-    : `Swarm idle, ${inspectableAgents} ${inspectableAgents === 1 ? 'member' : 'members'} in this session`;
-  const swarmTitle = isSwarmWorking
-    ? `${swarmAria}  Alt+S`
-    : `Swarm board (${inspectableAgents} members · idle)  Alt+S`;
+  const stopLabel = tr('composer.stop');
+  const stopTitle = locale === 'zh-CN' ? '停止  Esc' : 'Stop  Esc';
+
+  const swarmAria =
+    locale === 'zh-CN'
+      ? isSwarmWorking
+        ? `Swarm 运行中，${swarmBadgeCount} 名成员工作中`
+        : `Swarm 空闲，本会话共 ${inspectableAgents} 名成员`
+      : isSwarmWorking
+        ? `Swarm active, ${swarmBadgeCount} ${swarmBadgeCount === 1 ? 'worker' : 'workers'} working`
+        : `Swarm idle, ${inspectableAgents} ${inspectableAgents === 1 ? 'member' : 'members'} in this session`;
+  const swarmTitle =
+    locale === 'zh-CN'
+      ? isSwarmWorking
+        ? `${swarmAria}  Alt+S`
+        : `Swarm 看板（${inspectableAgents} 名成员 · 空闲）  Alt+S`
+      : isSwarmWorking
+        ? `${swarmAria}  Alt+S`
+        : `Swarm board (${inspectableAgents} members · idle)  Alt+S`;
 
   const agentsAria =
-    runningAgents > 0
-      ? `${runningAgents} ${runningAgents === 1 ? 'agent' : 'agents'} running`
-      : `No agents running, ${inspectableAgents} in this session`;
+    locale === 'zh-CN'
+      ? runningAgents > 0
+        ? `${runningAgents} 个 Agent 运行中`
+        : `暂无运行中的 Agent，本会话共 ${inspectableAgents} 个`
+      : runningAgents > 0
+        ? `${runningAgents} ${runningAgents === 1 ? 'agent' : 'agents'} running`
+        : `No agents running, ${inspectableAgents} in this session`;
   const subagentSummaryLines = runningSubagentSummaries.slice(0, 5);
   const agentsTitleBase =
-    runningAgents > 0
-      ? `${agentsAria}  /agents  Alt+S`
-      : `No agents running · ${inspectableAgents} in this session  /agents  Alt+S`;
+    locale === 'zh-CN'
+      ? runningAgents > 0
+        ? `${agentsAria}  /agents  Alt+S`
+        : `暂无运行中的 Agent · 本会话共 ${inspectableAgents} 个  /agents  Alt+S`
+      : runningAgents > 0
+        ? `${agentsAria}  /agents  Alt+S`
+        : `No agents running · ${inspectableAgents} in this session  /agents  Alt+S`;
   const agentsTitle =
     subagentSummaryLines.length > 0
       ? `${agentsTitleBase}\n${subagentSummaryLines.join('\n')}`
       : agentsTitleBase;
 
   const jobsAria =
-    blockingRunningJobs === 0 && runningDaemons > 0
-      ? `${runningDaemons} ${runningDaemons === 1 ? 'daemon' : 'daemons'} running`
-      : `${runningJobs} ${runningJobs === 1 ? 'job' : 'jobs'} running`;
+    locale === 'zh-CN'
+      ? blockingRunningJobs === 0 && runningDaemons > 0
+        ? `${runningDaemons} 个守护进程运行中`
+        : `${runningJobs} 个后台任务运行中`
+      : blockingRunningJobs === 0 && runningDaemons > 0
+        ? `${runningDaemons} ${runningDaemons === 1 ? 'daemon' : 'daemons'} running`
+        : `${runningJobs} ${runningJobs === 1 ? 'job' : 'jobs'} running`;
   const jobSummaryLines = (jobs?.runningJobSummaries ?? []).slice(0, 5);
   const jobsTitle =
     jobSummaryLines.length > 0
@@ -855,12 +910,12 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
                   role="omp.working.stop"
                   gap="xs"
                   align="center"
-                  title="Stop  Esc"
+                  title={stopTitle}
                   actions={{ click: 'interrupt' }}
                   onClick={() => callbacks.onStop()}
                 >
                   <kbd key="key" keys={['escape']} />
-                  <text key="lbl" text="Stop" />
+                  <text key="lbl" text={stopLabel} />
                 </row>
               </row>
             </col>
@@ -940,7 +995,15 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
                 role="omp.queue.item"
                 align="center"
                 gap="sm"
-                title={kind === 'steering' ? 'Steering' : 'Queued · sends after current turn'}
+                title={
+                  kind === 'steering'
+                    ? locale === 'zh-CN'
+                      ? '实时引导'
+                      : 'Steering'
+                    : locale === 'zh-CN'
+                      ? '排队中 · 当前轮次结束后发送'
+                      : 'Queued · sends after current turn'
+                }
               >
                 <icon
                   key="icon"
@@ -1094,7 +1157,7 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
               gap="xs"
               align="center"
               tone={modeId === 'plan' ? 'info' : 'accent'}
-              title="Permission mode (Shift+Tab to cycle)"
+              title={locale === 'zh-CN' ? '权限模式（Shift+Tab 切换）' : 'Permission mode (Shift+Tab to cycle)'}
               actions={{ click: 'mode.cycle' }}
               onClick={() => callbacks.onCycleMode()}
             >
@@ -1128,7 +1191,7 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
             mark={orchestratorMark}
             gap="xs"
             align="center"
-            title="Switch model  ⌥P"
+            title={locale === 'zh-CN' ? '切换模型  ⌥P' : 'Switch model  ⌥P'}
             actions={{ click: 'status.model' }}
             onClick={() => callbacks.onOpenPicker('model')}
           >
@@ -1137,7 +1200,11 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
                 key="effort"
                 level={effortLevel}
                 role="omp.composer.model.effort"
-                title={`Thinking effort: ${effortDisplay} (click to cycle)`}
+                title={
+                  locale === 'zh-CN'
+                    ? `思考深度：${effortDisplay}（点击切换）`
+                    : `Thinking effort: ${effortDisplay} (click to cycle)`
+                }
                 actions={{ click: 'thinking.cycle' }}
                 onClick={() =>
                   callbacks.onCycleThinking
@@ -1153,7 +1220,14 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
                 {
                   t: isOrchestratorActive
                     ? 'Orchestrator'
-                    : controls.currentModelName || (state.connectionStatus === 'ready' ? 'model' : 'connecting…'),
+                    : controls.currentModelName ||
+                      (state.connectionStatus === 'ready'
+                        ? locale === 'zh-CN'
+                          ? '模型'
+                          : 'model'
+                        : locale === 'zh-CN'
+                          ? '连接中…'
+                          : 'connecting…'),
                   ...(state.connectionStatus === 'ready' ? {} : { s: 'muted' }),
                 },
               ]}
@@ -1243,6 +1317,7 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
           ) : null}
 
           {renderComposerExtras({
+            locale,
             modeId,
             modeLabel,
             gitStatus: state.gitStatus,
@@ -1272,9 +1347,9 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
             <text
               key="stop"
               role="omp.composer.stop"
-              text="Stop"
+              text={stopLabel}
               tone="error"
-              title="Stop  Esc"
+              title={stopTitle}
               actions={{ click: 'interrupt' }}
               onClick={() => callbacks.onStop()}
             />
@@ -1350,13 +1425,20 @@ export function buildGitSegSpans(git: GitStatusSnapshot): SpanData[] {
   return spans;
 }
 
-function buildGitTitle(git: GitStatusSnapshot): string {
-  const headLabel = git.detached ? `${git.branch} (detached)` : git.branch;
+function buildGitTitle(git: GitStatusSnapshot, locale: SupportedLocale = 'en'): string {
+  const headLabel = git.detached
+    ? `${git.branch} (${locale === 'zh-CN' ? '游离 HEAD' : 'detached'})`
+    : git.branch;
   const parts: string[] = [];
-  if (git.staged > 0) parts.push(`${git.staged} staged`);
-  if (git.unstaged > 0) parts.push(`${git.unstaged} unstaged`);
-  if (git.untracked > 0) parts.push(`${git.untracked} untracked`);
-  const treeSummary = parts.length > 0 ? `dirty: ${parts.join(', ')}` : 'clean';
+  if (git.staged > 0) parts.push(locale === 'zh-CN' ? `${git.staged} 已暂存` : `${git.staged} staged`);
+  if (git.unstaged > 0) parts.push(locale === 'zh-CN' ? `${git.unstaged} 未暂存` : `${git.unstaged} unstaged`);
+  if (git.untracked > 0) parts.push(locale === 'zh-CN' ? `${git.untracked} 未跟踪` : `${git.untracked} untracked`);
+  const treeSummary =
+    parts.length > 0
+      ? `${locale === 'zh-CN' ? '有更改' : 'dirty'}: ${parts.join(', ')}`
+      : locale === 'zh-CN'
+        ? '干净'
+        : 'clean';
   const syncParts: string[] = [];
   if (git.ahead > 0) syncParts.push(`↑${git.ahead}`);
   if (git.behind > 0) syncParts.push(`↓${git.behind}`);
@@ -1364,38 +1446,40 @@ function buildGitTitle(git: GitStatusSnapshot): string {
   return `Git: ${headLabel} (${treeSummary}${syncSuffix})`;
 }
 
-function buildGitHovercard(git: GitStatusSnapshot): Node {
+function buildGitHovercard(git: GitStatusSnapshot, locale: SupportedLocale = 'en'): Node {
+  const tr = createTranslator(locale);
+  const isZh = locale === 'zh-CN';
   const items: KvItem[] = [
     {
-      k: 'Branch',
+      k: isZh ? '分支' : 'Branch',
       v: git.detached
-        ? [{ t: git.branch, s: 'mono' }, { t: ' (detached)', s: 'muted' }]
+        ? [{ t: git.branch, s: 'mono' }, { t: isZh ? '（游离 HEAD）' : ' (detached)', s: 'muted' }]
         : [{ t: git.branch, s: 'mono' }],
     },
     {
-      k: 'Working tree',
-      v: git.isDirty ? [{ t: 'Dirty', s: 'warning' }] : [{ t: 'Clean', s: 'success' }],
+      k: isZh ? '工作区' : 'Working tree',
+      v: git.isDirty ? [{ t: tr('git.dirty'), s: 'warning' }] : [{ t: tr('git.clean'), s: 'success' }],
     },
-    { k: 'Staged', v: [{ t: String(git.staged), s: git.staged > 0 ? 'info' : 'muted' }] },
+    { k: isZh ? '已暂存' : 'Staged', v: [{ t: String(git.staged), s: git.staged > 0 ? 'info' : 'muted' }] },
     {
-      k: 'Unstaged',
+      k: isZh ? '未暂存' : 'Unstaged',
       v: [{ t: String(git.unstaged), s: git.unstaged > 0 ? 'warning' : 'muted' }],
     },
     {
-      k: 'Untracked',
+      k: isZh ? '未跟踪' : 'Untracked',
       v: [{ t: String(git.untracked), s: git.untracked > 0 ? 'warning' : 'muted' }],
     },
   ];
   if (git.ahead > 0 || git.behind > 0) {
     const syncSpans: SpanData[] = [];
-    if (git.ahead > 0) syncSpans.push({ t: `↑${git.ahead} ahead`, s: 'info' });
+    if (git.ahead > 0) syncSpans.push({ t: isZh ? `领先 ↑${git.ahead}` : `↑${git.ahead} ahead`, s: 'info' });
     if (git.ahead > 0 && git.behind > 0) syncSpans.push({ t: ' · ', s: 'muted' });
-    if (git.behind > 0) syncSpans.push({ t: `↓${git.behind} behind`, s: 'warning' });
-    items.push({ k: 'Sync', v: syncSpans });
+    if (git.behind > 0) syncSpans.push({ t: isZh ? `落后 ↓${git.behind}` : `↓${git.behind} behind`, s: 'warning' });
+    items.push({ k: isZh ? '远程同步' : 'Sync', v: syncSpans });
   }
   return (
     <col gap="xs">
-      <text spans={[{ t: 'Git Status', s: 'strong' }]} wrap="none" />
+      <text spans={[{ t: tr('git.head'), s: 'strong' }]} wrap="none" />
       <kv layout="grid" items={items} />
     </col>
   ) as Node;
@@ -1508,6 +1592,7 @@ function buildTokenHovercard(
 }
 
 interface ComposerExtrasParams {
+  readonly locale?: SupportedLocale;
   readonly modeId: string;
   readonly modeLabel: string;
   readonly gitStatus: GitStatusSnapshot | null;
@@ -1610,12 +1695,13 @@ function buildQuotaStatusSegment(params: {
   return {
     text: parts.join(' · '),
     tone,
-    title: `${group.name} (${bucket.name}) — click to open /usage`,
+    title: `${group.name} (${bucket.name}) — ${params.showQuota ? '' : ''}`,
   };
 }
 
 function renderComposerExtras(params: ComposerExtrasParams): JSX.Element {
   const {
+    locale = 'en',
     modeId,
     modeLabel,
     gitStatus,
@@ -1631,6 +1717,8 @@ function renderComposerExtras(params: ComposerExtrasParams): JSX.Element {
     onOpenUsage,
     onOpenGit,
   } = params;
+  const tr = createTranslator(locale);
+  const isZh = locale === 'zh-CN';
 
   const indicatorSet = new Set(usageIndicators ?? []);
   const showContextIndicator = indicatorSet.has('context') && Boolean(usage && usage.size > 0);
@@ -1659,7 +1747,11 @@ function renderComposerExtras(params: ComposerExtrasParams): JSX.Element {
         tone={modeTone}
         icon={modeId === 'plan' ? 'plan' : 'shield'}
         spans={[{ t: modeLabel, s: modeTone }]}
-        title={`Permission mode: ${modeLabel} (click or Shift+Tab to cycle)`}
+        title={
+          isZh
+            ? `权限模式：${modeLabel}（点击或 Shift+Tab 切换）`
+            : `Permission mode: ${modeLabel} (click or Shift+Tab to cycle)`
+        }
         actions={{ click: 'mode.cycle' }}
         onClick={() => onCycleMode()}
       />
@@ -1672,8 +1764,12 @@ function renderComposerExtras(params: ComposerExtrasParams): JSX.Element {
           tone={gitStatus.isDirty ? 'warning' : 'muted'}
           icon="git-branch"
           spans={buildGitSegSpans(gitStatus)}
-          title={`${buildGitTitle(gitStatus)} (click or /git to open)`}
-          hovercard={buildGitHovercard(gitStatus)}
+          title={
+            isZh
+              ? `${buildGitTitle(gitStatus, locale)}（点击或输入 /git 打开）`
+              : `${buildGitTitle(gitStatus, locale)} (click or /git to open)`
+          }
+          hovercard={buildGitHovercard(gitStatus, locale)}
           actions={{ click: 'status.git' }}
           onClick={() => onOpenGit?.()}
         />
@@ -1689,8 +1785,12 @@ function renderComposerExtras(params: ComposerExtrasParams): JSX.Element {
           spans={[{ t: tpsText, s: isStreamingTps ? 'info' : 'muted' }]}
           title={
             isStreamingTps
-              ? `Streaming output speed: ${tpsText}`
-              : `Last turn output speed: ${tpsText}`
+              ? isZh
+                ? `流式输出速率：${tpsText}`
+                : `Streaming output speed: ${tpsText}`
+              : isZh
+                ? `上一轮输出速率：${tpsText}`
+                : `Last turn output speed: ${tpsText}`
           }
         />
       ) : null}
@@ -1722,7 +1822,11 @@ function renderComposerExtras(params: ComposerExtrasParams): JSX.Element {
               s: usage.percent >= 90 ? 'warning' : 'muted',
             },
           ]}
-          title={`Context window: ${usage.used.toLocaleString('en-US')} / ${usage.size.toLocaleString('en-US')} (${formatExactPercent(usage.percent)}) — click for /context`}
+          title={
+            isZh
+              ? `上下文窗口：${usage.used.toLocaleString('en-US')} / ${usage.size.toLocaleString('en-US')} (${formatExactPercent(usage.percent)}) — 点击打开 /context`
+              : `Context window: ${usage.used.toLocaleString('en-US')} / ${usage.size.toLocaleString('en-US')} (${formatExactPercent(usage.percent)}) — click for /context`
+          }
           actions={{ click: 'status.context.indicator' }}
           onClick={() => onOpenContext()}
         />
@@ -1736,7 +1840,11 @@ function renderComposerExtras(params: ComposerExtrasParams): JSX.Element {
           tone={quotaSeg.tone}
           icon="stats"
           spans={[{ t: quotaSeg.text, s: quotaSeg.tone }]}
-          title={quotaSeg.title}
+          title={
+            isZh
+              ? `${quotaSeg.title}点击打开 /usage`
+              : `${quotaSeg.title}click to open /usage`
+          }
           actions={{ click: 'status.usage' }}
           onClick={() => (onOpenUsage ? onOpenUsage() : onOpenContext())}
         />
@@ -1748,7 +1856,7 @@ function renderComposerExtras(params: ComposerExtrasParams): JSX.Element {
           side="right"
           priority={9}
           tone="warning"
-          spans={[{ t: 'Press Ctrl+C again to exit', s: 'warning' }]}
+          spans={[{ t: tr('composer.ctrlCArmed'), s: 'warning' }]}
         />
       ) : null}
     </status>

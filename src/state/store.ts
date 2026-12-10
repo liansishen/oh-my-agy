@@ -40,7 +40,12 @@ import type {
   UnknownSessionUpdate,
 } from '../acp/protocol';
 import type { SettingsPageId } from '../commands/handlers';
-import { CommandRegistry, fuzzyMatchText, type SlashCommandDef } from '../commands/registry';
+import {
+  ALL_BUILTIN_COMMANDS,
+  CommandRegistry,
+  fuzzyMatchText,
+  type SlashCommandDef,
+} from '../commands/registry';
 import {
   normalizeUsageIndicators,
   parseOrchestratorModelSpec,
@@ -48,6 +53,12 @@ import {
   type AgyUsageIndicator,
 } from '../config/agy_settings';
 import type { QueuedMessageBehavior, ToolDisplayMode } from '../config/config';
+import {
+  normalizeLocalePreference,
+  resolveLocale,
+  type LocalePreference,
+  type SupportedLocale,
+} from '../i18n';
 import { DraftEngine, type DraftEngineOptions } from '../editor/draft';
 import { InputHistory, type InputHistoryOptions } from '../editor/history';
 import {
@@ -540,6 +551,9 @@ export interface AppState {
   readonly activeSwarmCount?: number;
   readonly recentModels: readonly string[];
   readonly hour12: boolean;
+  readonly locale: SupportedLocale;
+  readonly localePreference: LocalePreference;
+  readonly ternLocale?: string;
   readonly supportsAside: boolean;
   readonly supportsPrefs: boolean;
   readonly supportsTray: boolean;
@@ -606,6 +620,9 @@ export interface AppStoreOptions {
   readonly collapseCompacted?: boolean;
   readonly recentModels?: readonly string[];
   readonly hour12?: boolean;
+  readonly localePreference?: LocalePreference;
+  readonly ternLocale?: string | null;
+  readonly env?: Readonly<Record<string, string | undefined>>;
   readonly supportsAside?: boolean;
   readonly supportsPrefs?: boolean;
   readonly supportsTray?: boolean;
@@ -723,6 +740,10 @@ export class AppStore {
   private _swarmBoardFollow = true;
   private _recentModels: string[];
   private _hour12: boolean;
+  private _localePreference: LocalePreference;
+  private _ternLocale: string | undefined;
+  private _locale: SupportedLocale;
+  private readonly _env: Readonly<Record<string, string | undefined>> | undefined;
   private _supportsAside: boolean;
   private _supportsPrefs: boolean;
   private _supportsTray: boolean;
@@ -787,6 +808,14 @@ export class AppStore {
     this._collapseCompacted = options.collapseCompacted ?? true;
     this._recentModels = normalizeRecentModels(options.recentModels);
     this._hour12 = options.hour12 ?? false;
+    this._localePreference = normalizeLocalePreference(options.localePreference);
+    this._ternLocale = options.ternLocale?.trim() || undefined;
+    this._env = options.env;
+    this._locale = resolveLocale({
+      preference: this._localePreference,
+      ternLocale: this._ternLocale,
+      env: this._env,
+    });
     this._supportsAside = options.supportsAside ?? false;
     this._supportsPrefs = options.supportsPrefs ?? true;
     this._supportsTray = options.supportsTray ?? false;
@@ -821,7 +850,7 @@ export class AppStore {
       now: this._now,
     });
     this.traffic = new TrafficBuffer(options.traffic);
-    this.commands = new CommandRegistry();
+    this.commands = new CommandRegistry(ALL_BUILTIN_COMMANDS, this._locale);
     this._controls = extractSessionControlState({});
   }
 
@@ -911,6 +940,37 @@ export class AppStore {
     if (this._hour12 === hour12) return;
     this._hour12 = hour12;
     this.emit();
+  }
+
+  #recomputeLocale(): boolean {
+    const next = resolveLocale({
+      preference: this._localePreference,
+      ternLocale: this._ternLocale,
+      env: this._env,
+    });
+    if (next === this._locale) return false;
+    this._locale = next;
+    this.commands.setLocale(next);
+    return true;
+  }
+
+  setLocalePreference(preference: LocalePreference): void {
+    const normalized = normalizeLocalePreference(preference);
+    const prefChanged = this._localePreference !== normalized;
+    this._localePreference = normalized;
+    const localeChanged = this.#recomputeLocale();
+    if (prefChanged || localeChanged) {
+      this.emit();
+    }
+  }
+
+  setTernLocale(ternLocale?: string | null): void {
+    const normalized = ternLocale?.trim() || undefined;
+    if (this._ternLocale === normalized) return;
+    this._ternLocale = normalized;
+    if (this.#recomputeLocale()) {
+      this.emit();
+    }
   }
 
   setSupportsAside(supportsAside: boolean): void {
@@ -1344,6 +1404,9 @@ export class AppStore {
       ...(this._activeSwarmCount !== undefined ? { activeSwarmCount: this._activeSwarmCount } : {}),
       recentModels: this._recentModels,
       hour12: this._hour12,
+      locale: this._locale,
+      localePreference: this._localePreference,
+      ...(this._ternLocale ? { ternLocale: this._ternLocale } : {}),
       supportsAside: this._supportsAside,
       supportsPrefs: this._supportsPrefs,
       supportsTray: this._supportsTray,
@@ -3071,6 +3134,7 @@ export class AppStore {
   }
 
   private resolveCommandStatusValue(cmd: SlashCommandDef): string | undefined {
+    const isZh = this._locale === 'zh-CN';
     switch (cmd.statusKey) {
       case 'model':
         return this._controls.currentModelName ?? this._controls.currentModelId ?? undefined;
@@ -3080,14 +3144,16 @@ export class AppStore {
             parseOrchestratorModelSpec(this._orchestratorSettings.planner)?.thoughtLevel ?? 'high';
           return lvl === 'xhigh' ? 'Extra' : lvl.charAt(0).toUpperCase() + lvl.slice(1);
         }
-        if (!this._controls.supportsThoughtLevel) return 'n/a';
+        if (!this._controls.supportsThoughtLevel) return isZh ? '不支持' : 'n/a';
         return (
           this._controls.currentThoughtLevelName ??
           this._controls.currentThoughtLevel ??
           undefined
         );
-      case 'thinking':
-        return this._showThinking && !this._autoCollapseThought ? 'on' : 'off';
+      case 'thinking': {
+        const on = this._showThinking && !this._autoCollapseThought;
+        return isZh ? (on ? '开启' : '关闭') : on ? 'on' : 'off';
+      }
       case 'mode':
         return this._controls.currentModeName ?? this._controls.currentModeId ?? undefined;
       case 'context':
@@ -3096,9 +3162,13 @@ export class AppStore {
         return 'config.toml';
       case 'board': {
         const working = this._swarmSnapshot?.counts.workingMembers ?? 0;
-        if (working > 0) return `${working} working`;
+        if (working > 0) return isZh ? `${working} 工作中` : `${working} working`;
         const active = this._swarmSnapshot?.counts.activeMembers ?? this._activeSwarmCount;
-        return active !== undefined && active > 0 ? `${active} active` : undefined;
+        return active !== undefined && active > 0
+          ? isZh
+            ? `${active} 活跃`
+            : `${active} active`
+          : undefined;
       }
       case 'status': {
         if (this._tier?.name) return this._tier.name;
@@ -3110,11 +3180,11 @@ export class AppStore {
       case 'skills': {
         const count = this.commands.getAcpSkillCommands().length;
         if (count === 0) return undefined;
-        return count === 1 ? '1 skill' : `${count} skills`;
+        return isZh ? `${count} 项技能` : count === 1 ? '1 skill' : `${count} skills`;
       }
       case 'jobs': {
         const running = this.transcript.getBackgroundJobsSnapshot().runningJobCount;
-        return running > 0 ? `${running} running` : undefined;
+        return running > 0 ? (isZh ? `${running} 运行中` : `${running} running`) : undefined;
       }
       case 'git': {
         if (!this._gitStatus) return undefined;
@@ -3255,17 +3325,22 @@ export class AppStore {
     const includeCollapsedPluginRow =
       shouldCollapsePlugins && (queryLower.length === 0 || pluginGroupMatch !== null);
 
+    const isZh = this._locale === 'zh-CN';
     const items: CompletionPopupItem[] = [];
 
     if (includeCollapsedSkillRow) {
-      const countLabel = acpSkills.length === 1 ? '1 skill' : `${acpSkills.length} skills`;
+      const countLabel = isZh
+        ? `${acpSkills.length} 项技能`
+        : acpSkills.length === 1
+          ? '1 skill'
+          : `${acpSkills.length} skills`;
       items.push({
         key: 'cmd_skill_group',
         kind: 'slash',
         value: 'skill:',
         label: 'skill:',
         icon: 'skill',
-        detail: 'Browse and invoke available skills',
+        detail: isZh ? '浏览并调用可用技能' : 'Browse and invoke available skills',
         statusValue: countLabel,
         badge: countLabel,
         hits: skillGroupMatch ? skillGroupMatch.hits : [],
@@ -3275,14 +3350,18 @@ export class AppStore {
     }
 
     if (includeCollapsedPluginRow) {
-      const countLabel = acpPlugins.length === 1 ? '1 plugin' : `${acpPlugins.length} plugins`;
+      const countLabel = isZh
+        ? `${acpPlugins.length} 个插件命令`
+        : acpPlugins.length === 1
+          ? '1 plugin'
+          : `${acpPlugins.length} plugins`;
       items.push({
         key: 'cmd_plugin_group',
         kind: 'slash',
         value: 'plugin:',
         label: 'plugin:',
         icon: 'package',
-        detail: 'Browse and invoke plugin commands',
+        detail: isZh ? '浏览并调用插件命令' : 'Browse and invoke plugin commands',
         statusValue: countLabel,
         badge: countLabel,
         hits: pluginGroupMatch ? pluginGroupMatch.hits : [],

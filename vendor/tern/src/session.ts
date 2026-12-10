@@ -89,6 +89,8 @@ export interface Capabilities {
    readonly reduceMotion: boolean;
    /** The user's system reads a 12-hour clock (`3:05 PM`); false (24-hour) on terminals that don't say. */
    readonly hour12: boolean;
+   /** Active BCP 47 language tag reported by Tern if available. */
+   readonly locale?: string;
 }
 
 /** One thing read from the session: a key, or an event no handler took. */
@@ -558,6 +560,7 @@ export class Session implements AsyncIterable<SessionInput>, AsyncDisposable {
          dark: reply.dark,
          reduceMotion: reply.reduceMotion,
          hour12: reply.hour12,
+         ...(reply.locale !== undefined ? { locale: reply.locale } : {}),
       };
       this.#handshake?.(true);
       this.#handshake = undefined;
@@ -581,6 +584,9 @@ export class Session implements AsyncIterable<SessionInput>, AsyncDisposable {
             break;
          case 'motion':
             this.#caps = { ...this.#caps, reduceMotion: event.reduce };
+            break;
+         case 'locale':
+            this.#caps = { ...this.#caps, locale: event.locale };
             break;
          case 'features':
             this.#caps = { ...this.#caps, features: event.features };

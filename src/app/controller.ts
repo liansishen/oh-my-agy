@@ -88,6 +88,7 @@ import {
   type TodoProvider,
   type ToolDisplayMode,
 } from '../config/config';
+import { normalizeLocalePreference } from '../i18n';
 import {
   checkAgyAuthStatus,
   exportTranscriptMarkdown,
@@ -428,6 +429,7 @@ function cloneConfig(config: OmaConfig): OmaConfig {
     default_mode: config.default_mode,
     recent_models: [...(config.recent_models ?? [])],
     ui: {
+      locale: normalizeLocalePreference(config.ui?.locale) ?? DEFAULT_CONFIG.ui.locale,
       auto_collapse_thought: config.ui.auto_collapse_thought,
       collapse_compacted: config.ui.collapse_compacted,
       tool_display: normalizeToolDisplayMode(config.ui.tool_display),
@@ -999,6 +1001,9 @@ export class AppController {
       queuedMessagesBehavior: normalizeQueuedMessageBehavior(this.#config.ui.queued_messages),
       recentModels: this.#config.recent_models,
       hour12: this.session.caps.hour12,
+      localePreference: options.cli.locale ?? this.#config.ui.locale,
+      ...(this.session.caps.locale ? { ternLocale: this.session.caps.locale } : {}),
+      ...(options.env ? { env: options.env } : {}),
       supportsAside: this.session.caps.features.includes('aside'),
       supportsTray: this.session.caps.features.includes('tray'),
       supportsJobs: this.session.caps.features.includes('jobs'),
@@ -3081,6 +3086,11 @@ export class AppController {
       return;
     }
     if (event.ev === 'motion') {
+      this.scheduler.renderNow();
+      return;
+    }
+    if (event.ev === 'locale') {
+      this.store.setTernLocale(event.locale);
       this.scheduler.renderNow();
       return;
     }
@@ -9111,7 +9121,15 @@ export class AppController {
     // 3. `oma` persisted settings (`config.toml`)
     let omaUpdated = false;
     let omaSavedToast: string | null = null;
-    if (rowId === 'ui.auto_collapse_thought') {
+    if (rowId === 'ui.locale') {
+      const next = normalizeLocalePreference(value);
+      this.#config = {
+        ...this.#config,
+        ui: { ...this.#config.ui, locale: next },
+      };
+      this.store.setLocalePreference(next);
+      omaUpdated = true;
+    } else if (rowId === 'ui.auto_collapse_thought') {
       const next = Boolean(value);
       this.#config = {
         ...this.#config,

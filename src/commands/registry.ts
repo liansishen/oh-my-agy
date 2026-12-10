@@ -4,6 +4,8 @@
  * commands, plus UTF-16 fuzzy matching & highlight hit ranges (DESIGN.md 4.4.1).
  */
 
+import { formatMessage, type SupportedLocale, type TranslationKey } from '../i18n';
+
 export type CommandSource = 'oma' | 'agy';
 
 export type BuiltinCommandId =
@@ -450,6 +452,18 @@ const ACP_NON_SKILL_COMMAND_ICONS: Readonly<Record<string, string>> = {
   compact: 'compress',
 };
 
+const ZH_ACP_KNOWN_COMMAND_DESC: Readonly<Record<string, string>> = {
+  goal: '启动持续推进的目标任务直到彻底达成',
+  plan: '先制定分步执行计划再实施修改',
+  'grill-me': '通过交互式追问访谈对齐复杂方案细节',
+  boost: '启用深度思考、多视角规划与严格验证模式',
+  teamwork: '组建多 Agent 协同团队并行推进大型任务',
+  swarm: '启动多 Agent Swarm 协作模式（/swarm board 打开看板）',
+  learn: '将本轮纠偏经验或复杂配置沉淀为长期规则',
+  schedule: '创建定时周期任务或一次性倒计时提醒',
+  browser: '使用内置浏览器搜索并交互操作网页',
+};
+
 function stripLeadingSlash(name: string): string {
   const trimmed = name.trim();
   return trimmed.startsWith('/') ? trimmed.slice(1) : trimmed;
@@ -598,12 +612,20 @@ function shiftHits(hits: readonly HighlightRange[], offset: number): HighlightRa
 
 export class CommandRegistry {
   private readonly _builtins: readonly SlashCommandDef[];
+  private _locale: SupportedLocale = 'en';
   private _acpCommands: SlashCommandDef[] = [];
   private _merged: SlashCommandDef[] = [];
   private readonly _lookup = new Map<string, SlashCommandDef>();
 
-  constructor(builtins: readonly SlashCommandDef[] = ALL_BUILTIN_COMMANDS) {
+  constructor(builtins: readonly SlashCommandDef[] = ALL_BUILTIN_COMMANDS, locale: SupportedLocale = 'en') {
     this._builtins = builtins;
+    this._locale = locale;
+    this.rebuild();
+  }
+
+  setLocale(locale: SupportedLocale): void {
+    if (this._locale === locale) return;
+    this._locale = locale;
     this.rebuild();
   }
 
@@ -759,14 +781,24 @@ export class CommandRegistry {
     // 1. Built-in `oma` commands always take precedence on name/alias lookup
     for (const builtin of this._builtins) {
       const acpCounterpart = acpByName.get(builtin.name.toLowerCase());
+      const localizedDesc =
+        this._locale !== 'en' && builtin.builtinId
+          ? formatMessage(this._locale, `cmd.${builtin.builtinId}` as TranslationKey)
+          : builtin.description;
       const def: SlashCommandDef =
         builtin.passthrough && acpCounterpart
           ? {
               ...builtin,
-              description: acpCounterpart.description || builtin.description,
+              description:
+                this._locale !== 'en'
+                  ? localizedDesc
+                  : acpCounterpart.description || localizedDesc,
               ...(acpCounterpart.argHint ? { argHint: acpCounterpart.argHint } : {}),
             }
-          : builtin;
+          : {
+              ...builtin,
+              description: localizedDesc,
+            };
 
       merged.push(def);
       this._lookup.set(def.name.toLowerCase(), def);
@@ -782,8 +814,13 @@ export class CommandRegistry {
     for (const acpCmd of this._acpCommands) {
       const key = acpCmd.name.toLowerCase();
       if (this._lookup.has(key)) continue;
-      merged.push(acpCmd);
-      this._lookup.set(key, acpCmd);
+      const localizedAcpDesc =
+        this._locale === 'zh-CN' ? ZH_ACP_KNOWN_COMMAND_DESC[key] : undefined;
+      const resolvedCmd = localizedAcpDesc
+        ? { ...acpCmd, description: localizedAcpDesc }
+        : acpCmd;
+      merged.push(resolvedCmd);
+      this._lookup.set(key, resolvedCmd);
     }
 
     this._merged = merged;
