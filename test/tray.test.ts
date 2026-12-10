@@ -9,9 +9,12 @@ import { SubagentActivityWatcher } from '../src/state/subagent_watcher';
 import { getTranscriptPath, SessionMetricsTracker } from '../src/state/session_metrics';
 import { TranscriptStore, type BackgroundJobsSnapshot } from '../src/state/transcript';
 import {
+  buildJobLines,
+  extractJobLogPath,
+} from '../src/state/job_lines';
+import {
   buildTapeView,
   buildTraySnapshot,
-  extractJobLogPath,
   formatTrayAgentStats,
   formatTrayCaption,
   formatTrayModelLabel,
@@ -457,26 +460,13 @@ describe('Tray snapshot and Work Tape builders', () => {
     // Deduped because conv-alpha belongs to swarm:alpha
     expect(agentRefs).not.toContain('subagent:conv-alpha');
     expect(snap.main).toBe('working');
-
-    const jobRef = snap.items.find(i => i.item === 'job')?.ref;
-    expect(jobRef).toBe('job:job-test-1');
-    if (jobRef) {
-      memory.dismissed.add(jobRef);
-      const afterDismiss = buildTraySnapshot(
-        {
-          swarmSnapshot: swarm,
-          turns: store.turns,
-          jobs,
-          isStreaming: false,
-          now: now + 1000,
-        },
-        memory,
-      );
-      expect(afterDismiss.items.some(i => i.ref === jobRef)).toBe(false);
-    }
+    // Non-agent jobs are excluded from `omp.tray` cards and remain in Work Tape lanes
+    expect(snap.items.some(i => i.ref.startsWith('job:'))).toBe(false);
+    const tape = buildTapeView(snap, undefined, jobs, now);
+    expect(tape.lanes.some(l => l.ref === 'job:job-test-1' && l.kind === 'job')).toBe(true);
   });
 
-  test('excludes synchronous run_command and settled replayed history from tray, strips agy metadata headers, and formats short task ids', () => {
+  test('excludes synchronous run_command and non-agent jobs from tray, strips agy metadata headers in job lines, and keeps Work Tape job lanes', () => {
     const now = Date.now();
     const memory = new TrayMemory();
 
@@ -591,90 +581,45 @@ describe('Tray snapshot and Work Tape builders', () => {
       startedAt: now - 1000,
       turnIndex: 0,
     };
+    const mixedJobs: BackgroundJobsSnapshot = {
+      ...liveJobs,
+      running: [detachedRunningJob],
+      recent: [detachedFailedJob],
+      all: [detachedRunningJob, detachedFailedJob],
+    };
     const mixedSnap = buildTraySnapshot(
       {
         swarmSnapshot: null,
         turns: [],
-        jobs: {
-          ...liveJobs,
-          running: [detachedRunningJob],
-          recent: [detachedFailedJob],
-          all: [detachedRunningJob, detachedFailedJob],
-        },
+        jobs: mixedJobs,
         isStreaming: false,
         now,
       },
       new TrayMemory(),
     );
-    expect(mixedSnap.items).toHaveLength(2);
-    const failedCard = mixedSnap.items.find(i => i.ref === 'job:call_138175676398864111');
-    const runningCard = mixedSnap.items.find(
-      i => i.ref === 'job:transcript:96c05f7f-39ab-4a62-8a1f-ab3de0af0aed/task-447',
-    );
-    expect(failedCard?.item).toBe('job');
-    if (failedCard?.item === 'job') {
-      expect(failedCard.why).toBe('Command exited with code 2');
-      expect(failedCard.output).not.toContain('Created At:');
-      expect(failedCard.output).toContain('Error: assertion mismatch');
-    }
-    if (runningCard?.item === 'job') {
-      expect(runningCard.output).toBe('119 pass');
-    }
+    expect(mixedSnap.items).toHaveLength(0);
+    expect(mixedSnap.caption).toBeUndefined();
+    expect(formatTrayCaption(mixedSnap.items)).toBeUndefined();
 
-    // Caption reports `failed` clearly when only failed live items remain
-    const failedOnlySnap = buildTraySnapshot(
-      {
-        swarmSnapshot: null,
-        turns: [],
-        jobs: {
-          ...liveJobs,
-          running: [],
-          recent: [detachedFailedJob],
-          all: [detachedFailedJob],
-        },
-        isStreaming: false,
-        now,
-      },
-      new TrayMemory(),
-    );
-    expect(failedOnlySnap.caption).toBe('1 job failed');
-    expect(formatTrayCaption(failedOnlySnap.items)).toBe('1 job failed');
+    // `buildJobLines` tracks running detached non-agent jobs and strips `Created At:` metadata
+    const jobLines = buildJobLines({ jobs: mixedJobs });
+    expect(jobLines).toHaveLength(1);
+    expect(jobLines[0]).toMatchObject({
+      id: 'transcript:96c05f7f-39ab-4a62-8a1f-ab3de0af0aed/task-447',
+      name: 'Run tests',
+      tail: '119 pass',
+      holds: true,
+    });
 
-    // `TrayView` shortens `<uuid>/task-447` -> `task-447`, omits `call_...` IDs, and shows `Output` acts ONLY on failed cards
-    const rendered = TrayView({ snapshot: mixedSnap, now, onAction: () => {} }) as Node;
-    const idTexts: string[] = [];
-    const cardsByRef = new Map<string, Node>();
-    const visit = (n: Node): void => {
-      if (n.props['role'] === 'omp.tray.id' && typeof n.props['text'] === 'string') {
-        idTexts.push(n.props['text']);
-      }
-      if (n.props['role'] === 'omp.tray.card' && typeof n.props['ref'] === 'string') {
-        cardsByRef.set(n.props['ref'], n);
-      }
-      for (const child of n.children) {
-        if (child && typeof child === 'object' && 'props' in child) {
-          visit(child as Node);
-        }
-      }
-    };
-    visit(rendered);
-    expect(idTexts).toEqual(['task-447']);
-
-    const hasRole = (root: Node | undefined, role: string): boolean => {
-      if (!root) return false;
-      if (root.props['role'] === role) return true;
-      return root.children.some(
-        c => Boolean(c && typeof c === 'object' && 'props' in c && hasRole(c as Node, role)),
-      );
-    };
-    const renderedFailed = cardsByRef.get('job:call_138175676398864111');
-    const renderedRunning = cardsByRef.get(
-      'job:transcript:96c05f7f-39ab-4a62-8a1f-ab3de0af0aed/task-447',
+    // Work Tape keeps both running and failed detached job lanes
+    const mixedTape = buildTapeView(mixedSnap, undefined, mixedJobs, now);
+    const failedLane = mixedTape.lanes.find(l => l.ref === 'job:call_138175676398864111');
+    const runningLane = mixedTape.lanes.find(
+      l => l.ref === 'job:transcript:96c05f7f-39ab-4a62-8a1f-ab3de0af0aed/task-447',
     );
-    expect(hasRole(renderedFailed, 'omp.tray.acts')).toBe(true);
-    expect(hasRole(renderedFailed, 'omp.tray.out')).toBe(false);
-    expect(hasRole(renderedRunning, 'omp.tray.acts')).toBe(false);
-    expect(hasRole(renderedRunning, 'omp.tray.out')).toBe(true);
+    expect(failedLane?.status).toBe('failed');
+    expect(failedLane?.spans[0]?.label).toContain('Command exited with code 2');
+    expect(runningLane?.status).toBe('running');
   });
 
   test('decodes file:// task log URIs for live tailing, propagates toolSummary to job title, and strips Log: metadata', async () => {
@@ -754,7 +699,7 @@ describe('Tray snapshot and Work Tape builders', () => {
     expect(extractJobLogPath(bg3!)).toBe(logPath);
     expect(extractJobLogPath(bg1!)).toBe(logPath);
 
-    // Pre-poll fallback strips `Log:` and `Log output:` headers
+    // Pre-poll fallback strips `Log:` and `Log output:` headers for `buildJobLines`, while tray remains agents-only
     const prePollSnap = buildTraySnapshot(
       {
         swarmSnapshot: null,
@@ -765,16 +710,15 @@ describe('Tray snapshot and Work Tape builders', () => {
       },
       new TrayMemory(),
     );
-    const prePollBg3 = prePollSnap.items.find(i => i.ref === 'job:call_bg_3');
-    expect(prePollBg3?.item).toBe('job');
-    if (prePollBg3?.item === 'job') {
-      expect(prePollBg3.name).toBe('Tray test job 3 (32s)');
-      expect(prePollBg3.command).toContain('for i in 1 2 3 4 5 6');
-      expect(prePollBg3.output).toBe('job-3 progress 1/6');
-      expect(prePollBg3.output).not.toContain('file://');
-    }
+    expect(prePollSnap.items).toHaveLength(0);
 
-    // With SubagentActivityWatcher watching the `file://`-decoded path, running card gets live tail
+    const prePollLines = buildJobLines({ jobs });
+    expect(prePollLines).toHaveLength(1);
+    expect(prePollLines[0]?.name).toBe('Tray test job 3 (32s)');
+    expect(prePollLines[0]?.tail).toBe('job-3 progress 1/6');
+    expect(prePollLines[0]?.tail).not.toContain('file://');
+
+    // With SubagentActivityWatcher watching the `file://`-decoded path, running job line gets live tail
     const watcher = new SubagentActivityWatcher({
       intervalMs: 25,
       onChange: () => {},
@@ -789,39 +733,9 @@ describe('Tray snapshot and Work Tape builders', () => {
         'job-3 progress 5/6',
       ]);
 
-      const tailedSnap = buildTraySnapshot(
-        {
-          swarmSnapshot: null,
-          turns: store.turns,
-          jobs,
-          isStreaming: false,
-          watcher,
-          now: Date.now(),
-        },
-        new TrayMemory(),
-      );
-      const tailedBg3 = tailedSnap.items.find(i => i.ref === 'job:call_bg_3');
-      if (tailedBg3?.item === 'job') {
-        expect(tailedBg3.output).toContain('job-3 progress 5/6');
-      }
-
-      // Neither running nor done JobCards render inline `omp.tray.acts` buttons (preventing 4th-line clip)
-      const rendered = TrayView({ snapshot: tailedSnap, now: Date.now(), onAction: () => {} }) as Node;
-      const cards: Node[] = [];
-      const walkCards = (n: Node): void => {
-        if (n.props['role'] === 'omp.tray.card') cards.push(n);
-        for (const child of n.children) {
-          if (child && typeof child === 'object' && 'props' in child) walkCards(child as Node);
-        }
-      };
-      walkCards(rendered);
-      expect(cards.length).toBe(2);
-      for (const card of cards) {
-        const hasActs = card.children.some(
-          c => Boolean(c && typeof c === 'object' && 'props' in c && (c as Node).props['role'] === 'omp.tray.acts'),
-        );
-        expect(hasActs).toBe(false);
-      }
+      const tailedLines = buildJobLines({ jobs, watcher });
+      expect(tailedLines).toHaveLength(1);
+      expect(tailedLines[0]?.tail).toBe('job-3 progress 5/6');
     } finally {
       watcher.dispose();
     }
@@ -914,16 +828,17 @@ describe('Tray snapshot and Work Tape builders', () => {
         turns: store.turns,
         jobs,
         isStreaming: false,
-        commandSummaries: tracker.getCommandSummaries(),
         now: Date.now(),
       },
       new TrayMemory(),
     );
-    const jobCard = snap.items.find(i => i.ref === 'job:call_1311051681938001');
-    expect(jobCard?.item).toBe('job');
-    if (jobCard?.item === 'job') {
-      expect(jobCard.name).toBe('Build lint pass (12s)');
-    }
+    expect(snap.items).toHaveLength(0);
+
+    const lines = buildJobLines({
+      jobs,
+      commandSummaries: tracker.getCommandSummaries(),
+    });
+    expect(lines[0]?.name).toBe('Build lint pass (12s)');
 
     // `commandSummaries` fallback works even on a job item lacking `title`
     const withoutTitleJobs: BackgroundJobsSnapshot = {
@@ -931,24 +846,16 @@ describe('Tray snapshot and Work Tape builders', () => {
       running: jobs.running.map(j => ({ ...j, title: undefined })),
       all: jobs.all.map(j => ({ ...j, title: undefined })),
     };
-    const fallbackSnap = buildTraySnapshot(
-      {
-        swarmSnapshot: null,
-        turns: [],
-        jobs: withoutTitleJobs,
-        isStreaming: false,
-        commandSummaries: tracker.getCommandSummaries(),
-        now: Date.now(),
-      },
-      new TrayMemory(),
-    );
-    const fallbackCard = fallbackSnap.items.find(i => i.ref === 'job:call_1311051681938001');
-    if (fallbackCard?.item === 'job') {
-      expect(fallbackCard.name).toBe('Build lint pass (12s)');
-    }
+    const fallbackLines = buildJobLines({
+      jobs: withoutTitleJobs,
+      commandSummaries: tracker.getCommandSummaries(),
+    });
+    expect(fallbackLines[0]?.name).toBe('Build lint pass (12s)');
 
     // Work Tape lane meta uses short `task-678 · bash` rather than raw `call_131105...`
-    const tape = buildTapeView(snap, undefined, jobs, Date.now());
+    const tape = buildTapeView(snap, undefined, jobs, Date.now(), {
+      commandSummaries: tracker.getCommandSummaries(),
+    });
     const lane = tape.lanes.find(l => l.ref === 'job:call_1311051681938001');
     expect(lane?.name).toBe('Build lint pass (12s)');
     expect(lane?.meta).toBe('task-678 · bash');
@@ -1034,7 +941,20 @@ describe('ComposerView working phase intent & AppController Fleet Tray integrati
       await waitFor(() => {
         const items = harness.controller.store.getState().traySnapshot?.items ?? [];
         const alpha = items.find(i => i.ref === 'swarm:alpha');
-        return items.length === 2 && Boolean(alpha && alpha.item === 'agent' && alpha.text.includes('router.ts:1-20'));
+        if (
+          items.length !== 2 ||
+          !(alpha && alpha.item === 'agent' && alpha.text.includes('router.ts:1-20'))
+        ) {
+          return false;
+        }
+        const currentWire = harness.replayWire();
+        const alphaCard = [...currentWire.values()].find(
+          n => n.p['role'] === 'omp.tray.card' && n.p['ref'] === 'swarm:alpha',
+        );
+        const alphaDoing = [...currentWire.values()].find(
+          n => alphaCard && n.id.startsWith(`${alphaCard.id}.doing.call`),
+        );
+        return JSON.stringify(alphaDoing?.p['spans'] ?? []).includes('router.ts:1-20');
       });
 
       let wire = harness.replayWire();
@@ -1263,8 +1183,7 @@ describe('ComposerView working phase intent & AppController Fleet Tray integrati
       memory,
     );
     expect(wave1Settled.quiet).toBe(true);
-    expect(wave1Settled.items.map(i => i.ref)).toContain('job:call_wave1_job');
-    expect(wave1Settled.items.map(i => i.ref)).toContain('subagent:call_sub_wave1:wave1-helper');
+    expect(wave1Settled.items.map(i => i.ref)).toEqual(['subagent:call_sub_wave1:wave1-helper']);
 
     // Wave 2 starts with a live Swarm -> Wave 1 settled items stay archived out of Wave 2
     const wave2Swarm: SwarmBoardSnapshot = {
@@ -1669,7 +1588,7 @@ describe('ComposerView working phase intent & AppController Fleet Tray integrati
       expect(disQuietDone.name).toBe('1 more done');
     }
 
-    // Keep newest 8 settled non-failed detached jobs (drops oldest 2 of 10)
+    // Settled detached non-agent jobs stay out of `omp.tray` cards while keeping Work Tape lanes
     const manyJobs: BackgroundJobsSnapshot['all'][number][] = Array.from({ length: 10 }, (_, idx) => ({
       id: `job-${idx + 1}`,
       type: 'bash',
@@ -1684,33 +1603,27 @@ describe('ComposerView working phase intent & AppController Fleet Tray integrati
       toolCallId: `job-${idx + 1}`,
       isDetached: true,
     }));
+    const manyJobsSnapshot: BackgroundJobsSnapshot = {
+      ...emptyJobsSnapshot(),
+      all: manyJobs,
+      recent: manyJobs,
+    };
     const jobsSnap = buildTraySnapshot(
       {
         swarmSnapshot: null,
         turns: [],
-        jobs: {
-          ...emptyJobsSnapshot(),
-          all: manyJobs,
-          recent: manyJobs,
-        },
+        jobs: manyJobsSnapshot,
         isStreaming: false,
         now: 10_000,
       },
       new TrayMemory(),
     );
-    expect(jobsSnap.items.filter(i => i.item === 'job').map(i => i.name)).toEqual([
-      'Job 3',
-      'Job 4',
-      'Job 5',
-      'Job 6',
-      'Job 7',
-      'Job 8',
-      'Job 9',
-      'Job 10',
-    ]);
+    expect(jobsSnap.items).toEqual([]);
+    const tape = buildTapeView(jobsSnap, undefined, manyJobsSnapshot, 10_000);
+    expect(tape.lanes.filter(l => l.kind === 'job')).toHaveLength(10);
   });
 
-  test('TrayView renders clock elapsed, dot-separated tool count, Peek waiting dot, and truncated non-empty job output', () => {
+  test('TrayView renders clock elapsed, dot-separated tool count, and Peek waiting dot', () => {
     const collectNodes = (root: Node): Node[] => {
       const out: Node[] = [];
       const walk = (n: Node) => {
@@ -1754,34 +1667,6 @@ describe('ComposerView working phase intent & AppController Fleet Tray integrati
             duration: 192_000,
             openable: true,
           },
-          {
-            item: 'job',
-            key: 'job:empty',
-            ref: 'job:empty',
-            name: 'Silent job',
-            status: 'running',
-            aria: 'Silent job',
-            look: false,
-            start: 1000,
-            duration: undefined,
-            output: '',
-            command: '',
-            why: '',
-          },
-          {
-            item: 'job',
-            key: 'job:noisy',
-            ref: 'job:noisy',
-            name: 'Noisy job',
-            status: 'running',
-            aria: 'Noisy job',
-            look: true,
-            start: 1000,
-            duration: undefined,
-            output: 'running step 1',
-            command: '',
-            why: '',
-          },
         ],
         quiet: false,
         main: 'idle',
@@ -1811,14 +1696,6 @@ describe('ComposerView working phase intent & AppController Fleet Tray integrati
     const peekHead = nodes.find(n => n.props['role'] === 'omp.tray.peek.head');
     const peekDot = collectNodes(peekHead!).find(n => n.props['role'] === 'omp.tray.dot');
     expect(peekDot?.props['spans']).toEqual([{ t: '●', s: 'accent' }]);
-
-    const jobCards = nodes.filter(
-      n => n.props['role'] === 'omp.tray.card' && n.props['item'] === 'job',
-    );
-    expect(jobCards).toHaveLength(2);
-    expect(collectNodes(jobCards[0]!).some(n => n.props['role'] === 'omp.tray.out')).toBe(false);
-    const noisyOut = collectNodes(jobCards[1]!).find(n => n.props['role'] === 'omp.tray.out');
-    expect(noisyOut?.props['truncate']).toBe('end');
   });
 
   test('archives settled Swarm wave before standalone subagents, shows all 3 parallel invoke_subagent cards, and hides literal inherit model', () => {

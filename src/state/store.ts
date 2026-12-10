@@ -81,6 +81,7 @@ import {
   type PreviewMessageSummary,
   type TranscriptUpdateOutcome,
 } from './transcript';
+import { sameJobLines, type JobLineItem } from './job_lines';
 import type { TapeView, TrayEvent, TrayViewSnapshot } from './tray';
 
 export type { SessionTitleSource, SettingsPageId };
@@ -538,7 +539,9 @@ export interface AppState {
   readonly supportsAside: boolean;
   readonly supportsPrefs: boolean;
   readonly supportsTray: boolean;
+  readonly supportsJobs: boolean;
   readonly traySnapshot: TrayViewSnapshot | null;
+  readonly jobLines: readonly JobLineItem[];
   readonly tapeOpen: boolean;
   readonly tapeView: TapeView | null;
   readonly welcomeLogoBlobId?: string;
@@ -599,6 +602,7 @@ export interface AppStoreOptions {
   readonly supportsAside?: boolean;
   readonly supportsPrefs?: boolean;
   readonly supportsTray?: boolean;
+  readonly supportsJobs?: boolean;
   readonly welcomeLogoBlobId?: string;
   readonly showThinking?: boolean;
   readonly expandAllTools?: boolean;
@@ -713,7 +717,9 @@ export class AppStore {
   private _supportsAside: boolean;
   private _supportsPrefs: boolean;
   private _supportsTray: boolean;
+  private _supportsJobs: boolean;
   private _traySnapshot: TrayViewSnapshot | null = null;
+  private _jobLines: readonly JobLineItem[] = [];
   private _tapeOpen = false;
   private _tapeView: TapeView | null = null;
   private _welcomeLogoBlobId: string | undefined;
@@ -774,6 +780,7 @@ export class AppStore {
     this._supportsAside = options.supportsAside ?? false;
     this._supportsPrefs = options.supportsPrefs ?? true;
     this._supportsTray = options.supportsTray ?? false;
+    this._supportsJobs = options.supportsJobs ?? false;
     this._welcomeLogoBlobId = options.welcomeLogoBlobId;
     this._showThinking = options.showThinking ?? true;
     this._expandAllTools = options.expandAllTools ?? false;
@@ -902,6 +909,21 @@ export class AppStore {
       this._tapeOpen = false;
       this._tapeView = null;
     }
+    this.emit();
+  }
+
+  setSupportsJobs(supportsJobs: boolean): void {
+    if (this._supportsJobs === supportsJobs) return;
+    this._supportsJobs = supportsJobs;
+    if (!supportsJobs) {
+      this._jobLines = [];
+    }
+    this.emit();
+  }
+
+  setJobLines(lines: readonly JobLineItem[]): void {
+    if (sameJobLines(this._jobLines, lines)) return;
+    this._jobLines = lines;
     this.emit();
   }
 
@@ -1294,7 +1316,9 @@ export class AppStore {
       supportsAside: this._supportsAside,
       supportsPrefs: this._supportsPrefs,
       supportsTray: this._supportsTray,
+      supportsJobs: this._supportsJobs,
       traySnapshot: this._traySnapshot,
+      jobLines: this._jobLines,
       tapeOpen: this._tapeOpen,
       tapeView: this._tapeView,
       ...(this._welcomeLogoBlobId ? { welcomeLogoBlobId: this._welcomeLogoBlobId } : {}),
@@ -1680,6 +1704,7 @@ export class AppStore {
     this._swarmBoardSelectedSeq = null;
     this._swarmBoardFollow = true;
     this._traySnapshot = null;
+    this._jobLines = [];
     this._tapeOpen = false;
     this._tapeView = null;
     this._planReview = null;

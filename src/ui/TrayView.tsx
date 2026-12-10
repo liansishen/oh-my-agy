@@ -1,6 +1,5 @@
 import { node, type ActionEvent, type IconName, type JSX, type Node, type SpanData } from '@stencil-hq/tern';
 import {
-  formatTrayJobShortId,
   isTrayItemActive,
   TRAY_GLYPHS,
   trayKey,
@@ -14,13 +13,9 @@ import {
   type TrayDoneEntry,
   type TrayDoneItem,
   type TrayItem,
-  type TrayJobItem,
   type TrayViewSnapshot,
   type TspTrayStatus,
 } from '../state/tray';
-
-const PEEK_OUT_LINES = 4;
-const CARD_OUT_LINES = 2;
 
 export interface TrayViewProps {
   readonly snapshot: TrayViewSnapshot | null;
@@ -140,20 +135,7 @@ interface CardActSpec {
   readonly ref: string;
 }
 
-function resolveCardActs(item: TrayAgentItem | TrayJobItem): readonly CardActSpec[] {
-  if (item.item === 'job') {
-    if (item.status === 'failed') {
-      return [
-        {
-          key: 'thread',
-          text: 'Output',
-          actName: 'tray.thread',
-          ref: item.ref,
-        },
-      ];
-    }
-    return [];
-  }
+function resolveCardActs(item: TrayAgentItem): readonly CardActSpec[] {
   if (item.status === 'done') {
     return [
       {
@@ -168,7 +150,7 @@ function resolveCardActs(item: TrayAgentItem | TrayJobItem): readonly CardActSpe
 }
 
 function FleetLines(props: {
-  readonly item: TrayAgentItem | TrayJobItem;
+  readonly item: TrayAgentItem;
   readonly onAction: (act: string, ref: string) => void;
 }): JSX.Element[] {
   const out: JSX.Element[] = [];
@@ -264,59 +246,6 @@ function buildAgentCardNode(
   );
 }
 
-function tailOutputLines(output: string, maxLines: number): string {
-  if (!output) return '';
-  const parts = output.split('\n').filter(Boolean);
-  return parts.slice(-maxLines).join('\n');
-}
-
-function buildJobCardNode(
-  item: TrayJobItem,
-  now: number,
-  onAction: (act: string, ref: string) => void,
-): Node {
-  const outText = tailOutputLines(item.output, CARD_OUT_LINES);
-  const shortId = formatTrayJobShortId(item.ref);
-  const showOut = outText !== '' && !(item.status === 'failed' && item.why !== '');
-  const children: JSX.Element[] = [
-    <row key="head" role="omp.tray.head" gap="xs" align="center">
-      <Dot status={item.status} />
-      <text key="name" role="omp.tray.name" text={item.name} wrap="none" truncate="end" grow={1} />
-      {shortId !== '' ? <text key="id" role="omp.tray.id" text={shortId} wrap="none" /> : null}
-      <Clock start={item.start} duration={item.duration} now={now} />
-    </row>,
-    ...(showOut
-      ? [
-          <text
-            key="out"
-            role="omp.tray.out"
-            text={outText}
-            wrap="none"
-            truncate="end"
-            tone={item.status === 'failed' ? 'error' : undefined}
-          />,
-        ]
-      : []),
-    ...FleetLines({ item, onAction }),
-  ];
-
-  return node(
-    'col',
-    {
-      key: trayKey(item.key),
-      role: 'omp.tray.card',
-      item: 'job',
-      ref: item.ref,
-      status: item.status,
-      tone: trayTone(item.status),
-      ...(item.look ? {} : { look: false }),
-      aria: item.aria,
-      onAction: makeActionMap(['tray.open', 'tray.peek', 'tray.thread', 'tray.dismiss'], onAction),
-    },
-    children,
-  );
-}
-
 function buildDoneCardNode(
   item: TrayDoneItem,
   onAction: (act: string, ref: string) => void,
@@ -385,7 +314,7 @@ function buildPeekButtons(
   if (item.item === 'done') return [closeBtn];
 
   const buttons: JSX.Element[] = [];
-  if (item.item === 'job' || item.openable) {
+  if (item.openable) {
     buttons.push(
       <PeekButton
         nodeKey="open"
@@ -420,7 +349,7 @@ function peekMeta(item: TrayItem): string {
         : `${item.tools} ${item.tools === 1 ? 'tool' : 'tools'}`;
     return [item.type, item.model, tools, item.stats].filter(Boolean).join(' · ');
   }
-  return item.item === 'job' ? item.command : '';
+  return '';
 }
 
 function buildDoneEntryNode(
@@ -513,20 +442,6 @@ function buildPeekNode(
         </col>,
       );
     }
-  } else if (item.item === 'job') {
-    const outText = tailOutputLines(item.output, PEEK_OUT_LINES);
-    if (outText) {
-      bodyChildren.push(
-        <text
-          key="out"
-          role="omp.tray.out"
-          text={outText}
-          wrap="none"
-          truncate="end"
-          tone={item.status === 'failed' ? 'error' : undefined}
-        />,
-      );
-    }
   } else {
     const earlier = item.count - item.entries.length;
     bodyChildren.push(
@@ -588,9 +503,7 @@ export function TrayView(props: TrayViewProps): JSX.Element {
   const cardNodes = items.map(item =>
     item.item === 'agent'
       ? buildAgentCardNode(item, now, onAction)
-      : item.item === 'job'
-        ? buildJobCardNode(item, now, onAction)
-        : buildDoneCardNode(item, onAction),
+      : buildDoneCardNode(item, onAction),
   );
   const peekNode = peeked
     ? buildPeekNode(peeked, snapshot?.peekDetail, now, onAction)

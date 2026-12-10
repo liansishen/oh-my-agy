@@ -32,9 +32,14 @@ import {
   type ModalPickerKind,
   type QueuedMessageItem,
 } from '../state/store';
+import {
+  resolveJobDisplayName,
+  type JobLineItem,
+} from '../state/job_lines';
 import type { BackgroundJobsSnapshot, PlanState, TranscriptTurn } from '../state/transcript';
 import type { TrayViewSnapshot } from '../state/tray';
 import { BEE_HUD_SIZE, BEE_ORBIT_SIZE, MAX_ORBIT_BEES, type OrbitBeeSpec } from './assets';
+import { JobLinesView } from './JobLinesView';
 import { TrayView } from './TrayView';
 
 export interface OrbitBeeEntry extends OrbitBeeSpec {
@@ -103,7 +108,7 @@ export interface ComposerCallbacks {
   readonly onCycleExecutorThinking?: () => void;
   readonly onOpenSwarmBoard?: () => void;
   readonly onOpenAgents?: () => void;
-  readonly onOpenJobs?: () => void;
+  readonly onOpenJobs?: (jobId?: string) => void;
   readonly onOpenGit?: () => void;
   readonly onTrayAction?: (act: string, ref: string) => void;
   readonly onEditQueuedMessage?: (id: string) => void;
@@ -165,6 +170,39 @@ function buildComposerAttachmentCaption(att: AppState['pendingAttachments'][numb
   return null;
 }
 
+export const STREAMING_ASSISTANT_IDLE_MS = 1200;
+
+export interface StreamingWorkingPhaseOptions {
+  readonly jobs?: BackgroundJobsSnapshot;
+  readonly jobLines?: readonly JobLineItem[];
+  readonly isSwarmWorking?: boolean;
+  readonly swarmWorkingCount?: number;
+  readonly now?: number;
+}
+
+function resolveActiveBackgroundWaitLabel(
+  options?: StreamingWorkingPhaseOptions,
+): string | null {
+  const hasBlockingLines = options?.jobLines?.some(line => line.holds) ?? false;
+  const hasBlockingJobs =
+    options?.jobs?.running.some(job => job.agentId === undefined && !job.isDaemon) ?? false;
+  if (hasBlockingLines || hasBlockingJobs) {
+    return resolveBackgroundWaitingLabel(options?.jobs, options?.jobLines);
+  }
+  if (options?.isSwarmWorking) {
+    const count = options.swarmWorkingCount ?? 0;
+    return count > 0 ? `Swarm running (${count} active)…` : 'Swarm running…';
+  }
+  const subCount = options?.jobs?.runningSubagentCount ?? 0;
+  if (subCount > 0) {
+    const firstName = options?.jobs?.runningSubagentNames[0];
+    if (subCount === 1 && firstName) return `Subagent running (${firstName})…`;
+    if (subCount > 1) return `Subagents running (${subCount} active)…`;
+    return 'Subagent running…';
+  }
+  return null;
+}
+
 /**
  * Resolve the current streaming phase label and phase-scoped start timestamp so
  * `omp.working` resets its elapsed timer cleanly across thinking, tool runs, and replies.
@@ -172,6 +210,7 @@ function buildComposerAttachmentCaption(att: AppState['pendingAttachments'][numb
 export function resolveStreamingWorkingPhase(
   activeTurn: TranscriptTurn | undefined,
   workingStartedAt: number | undefined,
+  options?: StreamingWorkingPhaseOptions,
 ): { readonly label: string; readonly startedAt: number | undefined } {
   if (!activeTurn || activeTurn.status !== 'streaming') {
     return { label: 'Working…', startedAt: workingStartedAt };
@@ -209,9 +248,22 @@ export function resolveStreamingWorkingPhase(
     }
   }
 
+  const bgWaitLabel = resolveActiveBackgroundWaitLabel(options);
   const lastRef = activeTurn.timeline[activeTurn.timeline.length - 1];
   if (lastRef?.kind === 'assistant') {
     const lastSeg = activeTurn.assistantSegments.find(s => s.id === lastRef.id);
+    const lastChunkAt = lastSeg?.updatedAt ?? lastSeg?.startedAt;
+    if (
+      bgWaitLabel !== null &&
+      options?.now !== undefined &&
+      lastChunkAt !== undefined &&
+      options.now - lastChunkAt >= STREAMING_ASSISTANT_IDLE_MS
+    ) {
+      return {
+        label: bgWaitLabel,
+        startedAt: lastChunkAt,
+      };
+    }
     return {
       label: 'Responding…',
       startedAt: lastSeg?.startedAt ?? workingStartedAt ?? activeTurn.startedAt,
@@ -228,6 +280,13 @@ export function resolveStreamingWorkingPhase(
     if (tc.endedAt !== undefined && (latestEndedAt === undefined || tc.endedAt > latestEndedAt)) {
       latestEndedAt = tc.endedAt;
     }
+  }
+
+  if (bgWaitLabel !== null) {
+    return {
+      label: bgWaitLabel,
+      startedAt: latestEndedAt ?? workingStartedAt ?? activeTurn.startedAt,
+    };
   }
 
   return {
@@ -339,6 +398,33 @@ function formatSubagentWorkingPlaceholder(names: readonly string[], runningCount
   return `Subagent running · ${count} ${unit} (${shown.join(', ')}${extra}) — type to add context, or /agents to inspect`;
 }
 
+export function resolveBackgroundWaitingLabel(
+  jobs?: BackgroundJobsSnapshot,
+  jobLines?: readonly JobLineItem[],
+): string {
+  const lineNames =
+    jobLines
+      ?.filter(line => line.holds)
+      .map(line => line.name.trim())
+      .filter(Boolean) ?? [];
+  const names =
+    lineNames.length > 0
+      ? lineNames
+      : (jobs?.running
+          .filter(job => job.agentId === undefined && !job.isDaemon)
+          .map(job => resolveJobDisplayName(job, undefined, 72).trim())
+          .filter(Boolean) ?? []);
+
+  if (names.length === 1) {
+    const cleaned = names[0]!.replace(/(?:…|\.{3})+$/u, '').trim();
+    if (cleaned) return `Waiting for ${cleaned}…`;
+  }
+  if (names.length > 1) {
+    return `Waiting for ${names.length} background tasks…`;
+  }
+  return 'Background task running…';
+}
+
 /**
  * Compute inline UTF-16 syntax highlights for leading `/command` tokens and `@file` mentions.
  */
@@ -435,20 +521,25 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
   const { controls } = state;
 
   const isCtrlCArmed = state.ctrlCArmedUntil > 0 && now <= state.ctrlCArmedUntil;
-  const streamingPhase =
-    !hasPendingApproval && state.isStreaming
-      ? resolveStreamingWorkingPhase(activeTurn, workingStartedAt)
-      : undefined;
-  const effectiveWorkingStartedAt = streamingPhase ? streamingPhase.startedAt : workingStartedAt;
-  const workingAgeMs =
-    effectiveWorkingStartedAt !== undefined ? Math.max(0, now - effectiveWorkingStartedAt) : 0;
-  const hasActiveQuestion = state.activeQuestion !== null;
-
   const hasSwarm = Boolean(state.hasSwarm || state.swarmSnapshot !== null);
   const isSwarmWorking = Boolean(state.isSwarmWorking);
   const swarmWorkingNames = state.swarmWorkingNames ?? [];
   const swarmWorkingCount =
     state.swarmSnapshot?.counts.workingMembers ?? swarmWorkingNames.length;
+  const streamingPhase =
+    !hasPendingApproval && state.isStreaming
+      ? resolveStreamingWorkingPhase(activeTurn, workingStartedAt, {
+          jobs,
+          jobLines: state.jobLines,
+          isSwarmWorking,
+          swarmWorkingCount,
+          now,
+        })
+      : undefined;
+  const effectiveWorkingStartedAt = streamingPhase ? streamingPhase.startedAt : workingStartedAt;
+  const workingAgeMs =
+    effectiveWorkingStartedAt !== undefined ? Math.max(0, now - effectiveWorkingStartedAt) : 0;
+  const hasActiveQuestion = state.activeQuestion !== null;
   const runningSubagentCount = jobs?.runningSubagentCount ?? 0;
   const runningSubagentNames = jobs?.runningSubagentNames ?? [];
   const runningSubagentSummaries = jobs?.runningSubagentSummaries ?? [];
@@ -534,7 +625,7 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
             : runningSubagentCount > 1
               ? `Subagents running (${runningSubagentCount} active)…`
               : 'Subagent running…'
-          : 'Background task running…';
+          : resolveBackgroundWaitingLabel(jobs, state.jobLines);
   const hasPlan = Boolean(
     !todoHudDismissed &&
       plan &&
@@ -558,6 +649,8 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
   const blockingRunningJobs = Math.max(0, runningJobs - runningDaemons);
 
   const supportsTray = Boolean(state.supportsTray);
+  const supportsJobs = Boolean(state.supportsJobs);
+  const visibleJobLines = supportsJobs ? state.jobLines : [];
   const trayHasCards = Boolean(supportsTray && tray && tray.items.length > 0);
   const trayCaption = supportsTray && !showWorkingBar ? tray?.caption : undefined;
   const showSwarmBeeSeg = hasSwarm;
@@ -809,6 +902,15 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
             />
           ) : null}
         </row>
+      ) : null}
+
+      {visibleJobLines.length > 0 ? (
+        <JobLinesView
+          lines={visibleJobLines}
+          hangs={showWorkingBar}
+          now={now}
+          onOpenJobs={jobId => callbacks.onOpenJobs?.(jobId)}
+        />
       ) : null}
 
       {supportsTray ? (
