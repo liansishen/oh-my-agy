@@ -940,16 +940,23 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
     ];
 
     const groupCards: JSX.Element[] = (info.quota?.groups ?? []).map((group, gIdx) => {
-      const minFraction = Math.min(...group.buckets.map(b => b.remainingFraction));
-      const allFull = group.buckets.every(b => b.remainingPercent >= 100);
+      const knownFractions = group.buckets
+        .map(b => b.remainingFraction)
+        .filter((f): f is number => typeof f === 'number');
+      const allFull =
+        knownFractions.length === group.buckets.length &&
+        group.buckets.length > 0 &&
+        group.buckets.every(b => (b.remainingPercent ?? -1) >= 100);
       const groupBadge = allFull ? (
         <badge key="st" text="Full" tone="success" />
-      ) : (
+      ) : knownFractions.length > 0 ? (
         <badge
           key="st"
-          text={`${formatQuotaPercent(minFraction)} min`}
-          tone={resolveQuotaRemainingTone(minFraction)}
+          text={`${formatQuotaPercent(Math.min(...knownFractions))} min`}
+          tone={resolveQuotaRemainingTone(Math.min(...knownFractions))}
         />
+      ) : (
+        <badge key="st" text="Unavailable" tone="muted" />
       );
       const groupIcon: IconName = /gemini/i.test(group.name) ? 'sparkles' : 'model';
       const modelsText = formatQuotaGroupModels(group.description);
@@ -972,8 +979,11 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
               />
             ) : null}
             {group.buckets.map((bucket, bIdx) => {
-              const tone = resolveQuotaRemainingTone(bucket.remainingFraction);
-              const pctLabel = formatQuotaPercent(bucket.remainingFraction);
+              const hasFraction = typeof bucket.remainingFraction === 'number';
+              const tone = hasFraction
+                ? resolveQuotaRemainingTone(bucket.remainingFraction!)
+                : 'muted';
+              const pctLabel = hasFraction ? formatQuotaPercent(bucket.remainingFraction!) : '';
               const reset = formatQuotaResetDisplay(bucket, now);
               const resetNode =
                 reset.kind === 'scheduled' ? (
@@ -1042,16 +1052,25 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
                     />
                     {resetNode}
                   </row>
-                  <meter
-                    key="bar"
-                    role="oma.usage.meter"
-                    value={bucket.remainingFraction}
-                    style="bar"
-                    size="md"
-                    tone={tone}
-                    label={[{ t: pctLabel, s: `${tone} strong mono` }]}
-                    title={bucket.description || `${pctLabel} remaining`}
-                  />
+                  {hasFraction ? (
+                    <meter
+                      key="bar"
+                      role="oma.usage.meter"
+                      value={bucket.remainingFraction!}
+                      style="bar"
+                      size="md"
+                      tone={tone}
+                      label={[{ t: pctLabel, s: `${tone} strong mono` }]}
+                      title={bucket.description || `${pctLabel} remaining`}
+                    />
+                  ) : (
+                    <text
+                      key="unavailable"
+                      role="oma.usage.unavailable"
+                      wrap="none"
+                      spans={[{ t: 'Quota info unavailable', s: 'muted' }]}
+                    />
+                  )}
                 </col>
               );
             })}

@@ -627,11 +627,24 @@ export interface SessionResumeParams {
 
 export type SessionResumeResult = SessionLoadResult;
 
+export interface SessionForkMeta {
+  jetbrains?: {
+    air?: {
+      fork?: {
+        messageId?: string;
+      };
+      [key: string]: unknown;
+    };
+    [key: string]: unknown;
+  };
+  [key: string]: unknown;
+}
+
 export interface SessionForkParams {
   sessionId: string;
   cwd: string;
   mcpServers?: McpServerConfig[];
-  _meta?: Record<string, unknown>;
+  _meta?: SessionForkMeta;
 }
 
 export type SessionForkResult = SessionStateResult;

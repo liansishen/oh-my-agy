@@ -317,10 +317,11 @@ export const EXTRA_BUILTIN_COMMANDS: readonly SlashCommandDef[] = [
   {
     name: 'login',
     aliases: [],
-    description: 'Authenticate or switch Antigravity account',
+    description: 'Authenticate or switch Antigravity account (--no-browser, --status)',
     source: 'oma',
     icon: 'signIn',
-    takesArgs: false,
+    argHint: '[--no-browser | --status]',
+    takesArgs: true,
     autoExecuteOnEnter: true,
     builtinId: 'login',
   },

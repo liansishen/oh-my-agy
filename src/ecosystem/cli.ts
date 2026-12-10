@@ -2,6 +2,7 @@ import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promise
 import { homedir as osHomedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import type { AvailableCommand } from '../acp/protocol.ts';
+import { isSemverAtLeast } from '../config/config.ts';
 import { getDataDir } from '../preview/store.ts';
 
 // ---------------------------------------------------------------------------
@@ -805,10 +806,10 @@ export interface UsageQuotaBucket {
   readonly name: string;
   readonly window?: 'weekly' | '5h' | (string & {});
   readonly description?: string;
-  /** Remaining quota fraction clamped to `[0, 1]`. */
-  readonly remainingFraction: number;
-  /** Remaining percentage rounded to 2 decimal places in `[0, 100]`. */
-  readonly remainingPercent: number;
+  /** Remaining quota fraction clamped to `[0, 1]`, or `undefined` when unavailable. */
+  readonly remainingFraction?: number;
+  /** Remaining percentage rounded to 2 decimal places in `[0, 100]`, or `undefined` when unavailable. */
+  readonly remainingPercent?: number;
   /** Raw reset timestamp string (omitted for epoch-zero / unset sentinel values). */
   readonly resetTime?: string;
   /** Parsed reset epoch ms when valid and after 1970-01-01. */
@@ -871,6 +872,78 @@ export async function probeAgyVersion(
   }
 }
 
+export interface ResolveAgyLoginArgsOptions {
+  readonly noBrowser?: boolean;
+}
+
+/**
+ * Resolves the CLI arguments to sign in with `agy`:
+ * - `agy >= 1.5.28`: top-level `agy login [--no-browser]`
+ * - older `agy` versions: `agy acp --login`
+ */
+export function resolveAgyLoginArgs(
+  agentVersion?: string,
+  options: ResolveAgyLoginArgsOptions = {},
+): string[] {
+  if (isSemverAtLeast(agentVersion, 1, 5, 28)) {
+    return options.noBrowser ? ['login', '--no-browser'] : ['login'];
+  }
+  return ['acp', '--login'];
+}
+
+export interface AgyAuthStatusResult {
+  readonly supported: boolean;
+  readonly signedIn?: boolean;
+  readonly exitCode: number;
+  readonly error?: string;
+}
+
+/**
+ * Checks authentication status via `agy login --status` (introduced in `agy 1.5.28`).
+ * Exit code `0` indicates signed in; `1` indicates signed out; unsupported subcommand
+ * returns `supported: false`.
+ */
+export async function checkAgyAuthStatus(
+  agyBin?: string,
+  options: EcosystemCliOptions = {},
+): Promise<AgyAuthStatusResult> {
+  const exec = options.execCommand ?? defaultExecCommand;
+  const bin = resolveBin(agyBin);
+  const timeoutMs = options.timeoutMs ?? 5_000;
+  try {
+    const res = await exec([bin, 'login', '--status'], {
+      cwd: options.cwd,
+      env: options.env,
+      timeoutMs,
+    });
+    if (res.exitCode === 0) {
+      return { supported: true, signedIn: true, exitCode: 0 };
+    }
+    const combined = `${res.stderr}\n${res.stdout}`;
+    if (UNSUPPORTED_USAGE_SUBCMD_RE.test(combined) || res.exitCode === 127) {
+      return {
+        supported: false,
+        exitCode: res.exitCode,
+        error: res.stderr.trim() || res.stdout.trim() || undefined,
+      };
+    }
+    if (res.exitCode === 1) {
+      return { supported: true, signedIn: false, exitCode: 1 };
+    }
+    return {
+      supported: true,
+      exitCode: res.exitCode,
+      error: res.stderr.trim() || res.stdout.trim() || `agy login --status exited with code ${res.exitCode}`,
+    };
+  } catch (err) {
+    return {
+      supported: false,
+      exitCode: 1,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
 function isUnambiguousResetTimestamp(value: string): boolean {
   if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(value)) {
     return true;
@@ -915,6 +988,10 @@ function parseQuotaPercentToken(raw: string): number | null {
   return Number.isFinite(pct) ? pct : null;
 }
 
+function isQuotaUnavailableToken(raw: string): boolean {
+  return /^(?:quota\s+info\s+unavailable|unavailable|n\/a|unknown|—|-)$/i.test(raw.trim());
+}
+
 function clampQuotaFraction(fraction: number): number {
   if (!Number.isFinite(fraction)) return 0;
   return Math.min(1, Math.max(0, fraction));
@@ -936,6 +1013,7 @@ function parseUsageQuotaTextLines(text: string, nowMs: number): UsageQuotaSnapsh
     let groupName = '';
     let bucketName = '';
     let pct: number | null = null;
+    let isUnavailable = false;
     let resetRaw: string | undefined;
 
     if (line.includes('\t')) {
@@ -943,7 +1021,11 @@ function parseUsageQuotaTextLines(text: string, nowMs: number): UsageQuotaSnapsh
       if (cols.length >= 3) {
         groupName = cols[0] ?? '';
         bucketName = cols[1] ?? '';
-        pct = parseQuotaPercentToken(cols[2] ?? '');
+        const token = cols[2] ?? '';
+        pct = parseQuotaPercentToken(token);
+        if (pct === null && isQuotaUnavailableToken(token)) {
+          isUnavailable = true;
+        }
         resetRaw = cols.slice(3).join(' ').trim() || undefined;
       }
     } else {
@@ -951,7 +1033,11 @@ function parseUsageQuotaTextLines(text: string, nowMs: number): UsageQuotaSnapsh
       if (cols.length >= 3) {
         groupName = cols[0] ?? '';
         bucketName = cols[1] ?? '';
-        pct = parseQuotaPercentToken(cols[2] ?? '');
+        const token = cols[2] ?? '';
+        pct = parseQuotaPercentToken(token);
+        if (pct === null && isQuotaUnavailableToken(token)) {
+          isUnavailable = true;
+        }
         resetRaw = cols.slice(3).join(' ').trim() || undefined;
       } else {
         const inlineMatch = /^(.+?)\s{2,}(.+?)\s+(\d+(?:\.\d+)?%)(?:\s+(.+))?$/.exec(line);
@@ -960,16 +1046,26 @@ function parseUsageQuotaTextLines(text: string, nowMs: number): UsageQuotaSnapsh
           bucketName = inlineMatch[2]!.trim();
           pct = parseQuotaPercentToken(inlineMatch[3]!);
           resetRaw = inlineMatch[4]?.trim() || undefined;
+        } else {
+          const unavailableMatch =
+            /^(.+?)\s{2,}(.+?)\s+(quota\s+info\s+unavailable)(?:\s+(.+))?$/i.exec(line);
+          if (unavailableMatch) {
+            groupName = unavailableMatch[1]!.trim();
+            bucketName = unavailableMatch[2]!.trim();
+            isUnavailable = true;
+            resetRaw = unavailableMatch[4]?.trim() || undefined;
+          }
         }
       }
     }
 
-    if (!groupName || !bucketName || pct === null) {
+    if (!groupName || !bucketName || (pct === null && !isUnavailable)) {
       continue;
     }
 
-    const remainingFraction = clampQuotaFraction(pct / 100);
-    const remainingPercent = Math.round(remainingFraction * 10_000) / 100;
+    const remainingFraction = pct !== null ? clampQuotaFraction(pct / 100) : undefined;
+    const remainingPercent =
+      remainingFraction !== undefined ? Math.round(remainingFraction * 10_000) / 100 : undefined;
     const windowKind = inferQuotaWindow(bucketName);
     const { resetTime, resetAtMs } = parseQuotaResetTime(resetRaw);
 
@@ -982,8 +1078,8 @@ function parseUsageQuotaTextLines(text: string, nowMs: number): UsageQuotaSnapsh
     list.push({
       name: bucketName,
       ...(windowKind ? { window: windowKind } : {}),
-      remainingFraction,
-      remainingPercent,
+      ...(remainingFraction !== undefined ? { remainingFraction } : {}),
+      ...(remainingPercent !== undefined ? { remainingPercent } : {}),
       ...(resetTime !== undefined ? { resetTime } : {}),
       ...(resetAtMs !== undefined ? { resetAtMs } : {}),
     });
@@ -1015,10 +1111,17 @@ function parseUsageQuotaGroupObject(raw: unknown): UsageQuotaGroup | null {
     const b = item as Record<string, unknown>;
     const bucketName = typeof b['name'] === 'string' ? b['name'].trim() : '';
     const fracRaw = b['remaining_fraction'] ?? b['remainingFraction'];
-    if (!bucketName || typeof fracRaw !== 'number' || !Number.isFinite(fracRaw)) continue;
+    if (!bucketName) continue;
 
-    const remainingFraction = clampQuotaFraction(fracRaw);
-    const remainingPercent = Math.round(remainingFraction * 10_000) / 100;
+    let remainingFraction: number | undefined;
+    let remainingPercent: number | undefined;
+    if (typeof fracRaw === 'number' && Number.isFinite(fracRaw)) {
+      remainingFraction = clampQuotaFraction(fracRaw);
+      remainingPercent = Math.round(remainingFraction * 10_000) / 100;
+    } else if (fracRaw !== undefined && fracRaw !== null) {
+      continue;
+    }
+
     const id = typeof b['id'] === 'string' && b['id'].trim() ? b['id'].trim() : undefined;
     const windowRaw = typeof b['window'] === 'string' && b['window'].trim() ? b['window'].trim() : undefined;
     const windowKind = windowRaw ?? inferQuotaWindow(bucketName);
@@ -1039,8 +1142,8 @@ function parseUsageQuotaGroupObject(raw: unknown): UsageQuotaGroup | null {
       name: bucketName,
       ...(windowKind ? { window: windowKind } : {}),
       ...(bucketDesc ? { description: bucketDesc } : {}),
-      remainingFraction,
-      remainingPercent,
+      ...(remainingFraction !== undefined ? { remainingFraction } : {}),
+      ...(remainingPercent !== undefined ? { remainingPercent } : {}),
       ...(resetTime !== undefined ? { resetTime } : {}),
       ...(resetAtMs !== undefined ? { resetAtMs } : {}),
     });
@@ -1124,13 +1227,14 @@ export function formatQuotaResetCountdown(
   bucket: Pick<UsageQuotaBucket, 'remainingPercent' | 'resetTime' | 'resetAtMs'>,
   nowMs = Date.now(),
 ): string {
+  const isFull = (bucket.remainingPercent ?? -1) >= 100;
   if (bucket.resetAtMs === undefined && !bucket.resetTime) {
-    return bucket.remainingPercent >= 100 ? 'Full' : '—';
+    return isFull ? 'Full' : '—';
   }
   if (bucket.resetAtMs !== undefined) {
     const diffMs = bucket.resetAtMs - nowMs;
     if (diffMs <= 0) {
-      return bucket.remainingPercent >= 100 ? 'Full' : 'Refreshing soon';
+      return isFull ? 'Full' : 'Refreshing soon';
     }
     const totalMin = Math.ceil(diffMs / 60_000);
     const days = Math.floor(totalMin / 1440);
@@ -1193,10 +1297,11 @@ export function formatQuotaResetDisplay(
   bucket: Pick<UsageQuotaBucket, 'remainingPercent' | 'resetTime' | 'resetAtMs'>,
   nowMs = Date.now(),
 ): QuotaResetDisplay {
+  const isFull = (bucket.remainingPercent ?? -1) >= 100;
   if (bucket.resetAtMs !== undefined) {
     const diffMs = bucket.resetAtMs - nowMs;
     if (diffMs <= 0) {
-      return bucket.remainingPercent >= 100
+      return isFull
         ? { kind: 'full', text: 'Full' }
         : { kind: 'refreshing', text: 'Refreshing soon' };
     }
@@ -1216,7 +1321,7 @@ export function formatQuotaResetDisplay(
       text: `Resets ${bucket.resetTime}`,
     };
   }
-  if (bucket.remainingPercent >= 100) {
+  if (isFull) {
     return { kind: 'full', text: 'Full' };
   }
   return { kind: 'unknown', text: '—' };

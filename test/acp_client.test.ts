@@ -24,6 +24,7 @@ import {
   resolveAcpOrchestratorModelIdForPlanner,
   resolveModeSelection,
   resolveModelSelection,
+  resolveOrchestratorDefaultRoleModel,
   resolveOrchestratorRoleThoughtLevels,
   resolveOrchestratorSingleAgentSelection,
   resolveThoughtLevel,
@@ -614,6 +615,36 @@ describe("src/acp/model.ts 双轨模型 ID 与动态 configOptions", () => {
         (c) => c.value,
       ),
     ).toEqual(["low", "medium", "high"]);
+
+    // agy 1.5.28: dynamically resolve Orchestrator default roles when enterprise admin disables default Carbon/Hydrogen
+    const restrictedModels = [
+      { value: "gemini-4-neon", name: "Gemini 4 Neon" },
+      { value: "claude-sonnet-5-5", name: "Claude Sonnet 5.5" },
+      { value: "gemini-pro-orchestrator", name: "Orchestrator" },
+    ];
+    expect(
+      resolveOrchestratorDefaultRoleModel("planner", "gemini-pro-orchestrator", restrictedModels),
+    ).toEqual({ modelId: "gemini-4-neon", modelName: "Gemini 4 Neon" });
+    expect(
+      resolveOrchestratorDefaultRoleModel("executor", "gemini-pro-orchestrator", restrictedModels),
+    ).toEqual({ modelId: "claude-sonnet-5-5", modelName: "Claude Sonnet 5.5" });
+    const restrictedControls = {
+      currentModelId: "gemini-pro-orchestrator",
+      supportsThoughtLevel: false,
+      availableThoughtLevels: [],
+      availableModels: restrictedModels,
+    };
+    expect(resolveOrchestratorRoleThoughtLevels("planner", restrictedControls).map((c) => c.value)).toEqual([
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+    ]);
+    expect(resolveOrchestratorRoleThoughtLevels("executor", restrictedControls).map((c) => c.value)).toEqual([
+      "low",
+      "medium",
+      "high",
+    ]);
   });
 
   test("agy 1.5.20: custom model URLs support xhigh and max reasoning efforts and clamp safely", async () => {
@@ -1786,6 +1817,32 @@ describe("src/acp/client.ts Mock ACP 端到端协议测试", () => {
       sessionId: "sess-orig",
       cwd: "/work/repo",
       mcpServers: [{ name: "oma_todo", type: "http", url: "http://127.0.0.1:9999/mcp" }],
+    });
+
+    // agy 1.5.28 per-turn fork with messageId -> _meta.jetbrains.air.fork.messageId
+    const perTurnForked = await client.forkSession({
+      sessionId: "sess-orig",
+      cwd: "/work/repo",
+      messageId: "step-42-msg",
+    });
+    expect(perTurnForked.sessionId).toBe("sess-forked-1523");
+    const forkRequests = harness.sentToServer.filter(
+      (m): m is Extract<JsonRpcMessage, { method: string }> =>
+        "method" in m && m.method === "session/fork",
+    );
+    expect(forkRequests[1]?.params).toEqual({
+      sessionId: "sess-orig",
+      cwd: "/work/repo",
+      mcpServers: [],
+      _meta: {
+        jetbrains: {
+          air: {
+            fork: {
+              messageId: "step-42-msg",
+            },
+          },
+        },
+      },
     });
 
     let caughtErr: unknown;

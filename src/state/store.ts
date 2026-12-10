@@ -42,8 +42,10 @@ import type {
 import type { SettingsPageId } from '../commands/handlers';
 import { CommandRegistry, fuzzyMatchText, type SlashCommandDef } from '../commands/registry';
 import {
+  normalizeUsageIndicators,
   parseOrchestratorModelSpec,
   type AgyOrchestratorSettings,
+  type AgyUsageIndicator,
 } from '../config/agy_settings';
 import type { QueuedMessageBehavior, ToolDisplayMode } from '../config/config';
 import { DraftEngine, type DraftEngineOptions } from '../editor/draft';
@@ -223,6 +225,7 @@ export interface AgySafeSettingsSnapshot {
   readonly useG1Credits?: boolean;
   readonly showThinking?: boolean;
   readonly orchestrator?: AgyOrchestratorSettings;
+  readonly usageIndicators?: readonly AgyUsageIndicator[];
 }
 
 export interface SettingsEditingState {
@@ -533,6 +536,7 @@ export interface AppState {
   readonly agentVersion?: string;
   readonly tier?: TierInfo;
   readonly supportsLogout: boolean;
+  readonly supportsFork: boolean;
   readonly activeSwarmCount?: number;
   readonly recentModels: readonly string[];
   readonly hour12: boolean;
@@ -565,11 +569,14 @@ export interface AppState {
   readonly modelThoughtLevels: Readonly<Record<string, readonly ConfigOptionChoice[]>>;
   /** Persisted `agy` Orchestrator Planner / Executor configuration from `settings.json`. */
   readonly orchestratorSettings: AgyOrchestratorSettings;
+  /** Opt-in `agy` status line usage indicators from `settings.json` (`context` / `quota` / `reset`). */
+  readonly usageIndicators: readonly AgyUsageIndicator[];
   /** Current terminal viewport height in rows (used e.g. for Swarm Overview >= 28-row threshold). */
   readonly terminalRows: number;
   /** Raw `AGY_CLI_AUTO_COMPACT_OVERRIDE` value inherited from environment if configured. */
   readonly autoCompactOverrideRaw?: string;
   readonly usage: ContextUsageState | null;
+  readonly usageQuota: UsageQuotaSnapshot | null;
   readonly sessionMetrics: SessionMetricsSnapshot | null;
   readonly gitStatus: GitStatusSnapshot | null;
   readonly picker: PickerModalState | null;
@@ -609,6 +616,7 @@ export interface AppStoreOptions {
   readonly toolDisplayMode?: ToolDisplayMode;
   readonly queuedMessagesBehavior?: QueuedMessageBehavior;
   readonly orchestratorSettings?: AgyOrchestratorSettings;
+  readonly usageIndicators?: readonly AgyUsageIndicator[];
   readonly terminalRows?: number;
   readonly initialAgentVersion?: string;
   readonly autoCompactOverrideRaw?: string;
@@ -703,6 +711,7 @@ export class AppStore {
   private _agentVersion: string | undefined;
   private _tier: TierInfo | undefined;
   private _supportsLogout = false;
+  private _supportsFork = false;
   private _activeSwarmCount: number | undefined;
   private _swarmSnapshot: SwarmBoardSnapshot | null = null;
   private _hasSwarmHint = false;
@@ -740,6 +749,7 @@ export class AppStore {
   private _controls: SessionControlState;
   private _modelThoughtLevels: Record<string, readonly ConfigOptionChoice[]> = {};
   private _orchestratorSettings: AgyOrchestratorSettings;
+  private _usageIndicators: AgyUsageIndicator[];
   private _terminalRows: number;
   private readonly _autoCompactOverrideRaw: string | undefined;
   private _usage: ContextUsageState | null = null;
@@ -789,6 +799,7 @@ export class AppStore {
     this._lastVisibleToolDisplayMode =
       this._toolDisplayMode === 'hidden' ? 'compact' : this._toolDisplayMode;
     this._orchestratorSettings = options.orchestratorSettings ?? {};
+    this._usageIndicators = normalizeUsageIndicators(options.usageIndicators);
     this._terminalRows =
       typeof options.terminalRows === 'number' &&
       Number.isFinite(options.terminalRows) &&
@@ -864,6 +875,25 @@ export class AppStore {
       this._settings.agySettings = {
         ...this._settings.agySettings,
         orchestrator: this._orchestratorSettings,
+        usageIndicators: this._usageIndicators,
+      };
+    }
+    this.emit();
+  }
+
+  setUsageIndicators(indicators: readonly AgyUsageIndicator[]): void {
+    const normalized = normalizeUsageIndicators(indicators);
+    if (
+      normalized.length === this._usageIndicators.length &&
+      normalized.every((v, idx) => v === this._usageIndicators[idx])
+    ) {
+      return;
+    }
+    this._usageIndicators = normalized;
+    if (this._settings) {
+      this._settings.agySettings = {
+        ...this._settings.agySettings,
+        usageIndicators: normalized,
       };
     }
     this.emit();
@@ -1310,6 +1340,7 @@ export class AppStore {
       ...(effectiveAgentVersion ? { agentVersion: effectiveAgentVersion } : {}),
       ...(this._tier ? { tier: this._tier } : {}),
       supportsLogout: this._supportsLogout,
+      supportsFork: this._supportsFork,
       ...(this._activeSwarmCount !== undefined ? { activeSwarmCount: this._activeSwarmCount } : {}),
       recentModels: this._recentModels,
       hour12: this._hour12,
@@ -1339,11 +1370,13 @@ export class AppStore {
       controls: this._controls,
       modelThoughtLevels: this._modelThoughtLevels,
       orchestratorSettings: this._orchestratorSettings,
+      usageIndicators: this._usageIndicators,
       terminalRows: this._terminalRows,
       ...(this._autoCompactOverrideRaw
         ? { autoCompactOverrideRaw: this._autoCompactOverrideRaw }
         : {}),
       usage: this._usage,
+      usageQuota: this._usageQuota,
       sessionMetrics: this._sessionMetrics,
       gitStatus: this._gitStatus,
       picker: this._picker,
@@ -1401,7 +1434,7 @@ export class AppStore {
   setAgentInitializeInfo(
     info?: ImplementationInfo,
     promptCapabilities?: PromptCapabilities,
-    options?: { readonly supportsLogout?: boolean },
+    options?: { readonly supportsLogout?: boolean; readonly supportsFork?: boolean },
   ): void {
     this._agentInfo = info;
     if (info?.version) {
@@ -1410,6 +1443,9 @@ export class AppStore {
     this._promptCapabilities = promptCapabilities ?? {};
     if (options?.supportsLogout !== undefined) {
       this._supportsLogout = options.supportsLogout;
+    }
+    if (options?.supportsFork !== undefined) {
+      this._supportsFork = options.supportsFork;
     }
     this.emit();
   }
@@ -1888,10 +1924,15 @@ export class AppStore {
   }
 
   setUsageQuota(quota: UsageQuotaSnapshot | null, error?: string): void {
+    let quotaChanged = false;
     if (quota !== null) {
       this._usageQuota = quota;
+      quotaChanged = true;
     }
-    if (!this._infoOverlay || this._infoOverlay.kind !== 'usage') return;
+    if (!this._infoOverlay || this._infoOverlay.kind !== 'usage') {
+      if (quotaChanged) this.emit();
+      return;
+    }
     this._infoOverlay = {
       ...this._infoOverlay,
       quotaLoading: false,
@@ -1902,8 +1943,12 @@ export class AppStore {
   }
 
   clearUsageQuota(): void {
+    const hadQuota = this._usageQuota !== null;
     this._usageQuota = null;
-    if (!this._infoOverlay || this._infoOverlay.kind !== 'usage') return;
+    if (!this._infoOverlay || this._infoOverlay.kind !== 'usage') {
+      if (hadQuota) this.emit();
+      return;
+    }
     this._infoOverlay = {
       ...this._infoOverlay,
       quota: null,

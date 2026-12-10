@@ -34,6 +34,7 @@ import {
   resolveAcpOrchestratorModelIdForPlanner,
   resolveModeSelection,
   resolveModelSelection,
+  resolveOrchestratorDefaultRoleModel,
   resolveOrchestratorRoleThoughtLevels,
   resolveOrchestratorSingleAgentSelection,
   resolveThoughtLevel,
@@ -62,12 +63,15 @@ import {
   type SettingsPageId,
 } from '../commands/handlers';
 import {
+  AGY_USAGE_INDICATOR_VALUES,
   formatOrchestratorModelSpec,
   getAgySettingsPath,
   isAgySafeSettingKey,
   loadAgySettings,
+  normalizeUsageIndicators,
   parseOrchestratorModelSpec,
   saveAgySettings,
+  type AgyUsageIndicator,
 } from '../config/agy_settings';
 import {
   DEFAULT_CONFIG,
@@ -85,12 +89,14 @@ import {
   type ToolDisplayMode,
 } from '../config/config';
 import {
+  checkAgyAuthStatus,
   exportTranscriptMarkdown,
   fetchUsageQuota,
   listAgents,
   listMcpServers,
   listPlugins,
   removeMcpServer,
+  resolveAgyLoginArgs,
   scanLocalSkills,
   setMcpServerEnabled,
   setPluginEnabled,
@@ -248,7 +254,7 @@ import {
   normalizePasteText,
   shouldCollapsePaste,
 } from '../editor/paste';
-import { createOscWriter, type OscWriter } from '../termio/osc';
+import { createOscWriter, resolveOsc94Enabled, type OscWriter } from '../termio/osc';
 import { SafeTermOutput } from '../termio/output';
 import { buildAppView } from '../ui/AppView';
 import {
@@ -859,9 +865,12 @@ export class AppController {
   #configWriteBlockedReason: string | null = null;
   #configVerifiedWritable = false;
   #configSaveChain: Promise<void> = Promise.resolve();
+  #agySettingsSaveChain: Promise<void> = Promise.resolve();
   #anchorSaveChains = new Map<string, Promise<void>>();
   #pickerLoadToken = 0;
   #usageQuotaLoadToken = 0;
+  #backgroundQuotaFetchedAt = 0;
+  #backgroundQuotaInFlight = false;
   #attachmentSeq = 0;
   #pasteChipSeq = 0;
   readonly #osc5522?: Osc5522InputSplitter;
@@ -1075,6 +1084,7 @@ export class AppController {
   #createOscWriter(): OscWriter {
     return createOscWriter(this.#output, {
       osc7501: this.#config.ui.osc_7501,
+      osc94: resolveOsc94Enabled(process.env),
       reopenAnchor: this.#config.ui.reopen_anchor,
       osc7: true,
       now: this.#now,
@@ -1625,7 +1635,7 @@ export class AppController {
       this.store.setAgentInitializeInfo(
         initRes.agentInfo,
         initRes.agentCapabilities?.promptCapabilities,
-        { supportsLogout: client.supportsLogout }
+        { supportsLogout: client.supportsLogout, supportsFork: client.supportsFork }
       );
       if (this.store.getState().agentVersion !== prevAgentVersion) {
         this.scheduler.renderNow();
@@ -5157,8 +5167,12 @@ export class AppController {
       openAgents: async (query?: string) => {
         await this.#openPicker('agents', query ?? '');
       },
-      login: async () => {
-        await this.#handleAuthLogin();
+      login: async (options) => {
+        if (options?.statusOnly) {
+          await this.#handleAuthStatus();
+          return;
+        }
+        await this.#handleAuthLogin(options);
       },
       logout: () => {
         this.#openInfoOverlay('logout_confirm');
@@ -5874,6 +5888,7 @@ export class AppController {
     } else {
       this.osc.setStatusDone();
       this.#scheduleDoneToIdle();
+      void this.#maybeRefreshBackgroundUsageQuota();
     }
 
     this.#syncToolWatchTimer();
@@ -7085,10 +7100,11 @@ export class AppController {
       const candidates = filterOrchestratorRoleModels(kind, curState.controls.availableModels);
       const rawRoleSpec = curState.orchestratorSettings[kind]?.trim();
       const parsedRole = parseOrchestratorModelSpec(rawRoleSpec);
-      const fallbackRole =
-        kind === 'planner'
-          ? inferOrchestratorDefaultPlannerModel(curState.controls.currentModelId)
-          : inferOrchestratorDefaultExecutorModel(curState.controls.currentModelId);
+      const fallbackRole = resolveOrchestratorDefaultRoleModel(
+        kind,
+        curState.controls.currentModelId,
+        candidates
+      );
       const directFixed = rawRoleSpec
         ? candidates.find(
             c =>
@@ -7768,6 +7784,90 @@ export class AppController {
     }
   }
 
+  async #forkSessionFromTurn(turnIndex: number, messageId: string): Promise<void> {
+    const client = this.#acpClient;
+    const state = this.store.getState();
+    const trimmedMsgId = messageId.trim();
+    if (!trimmedMsgId) return;
+    if (!client || !this.#isAcpClientLive(client) || !state.sessionId) return;
+    if (state.connectionStatus !== 'ready' || state.isStreaming) {
+      this.store.pushToast('Wait for the current turn to finish before forking', 'info', {
+        ttl: 2500,
+      });
+      this.scheduler.renderNow();
+      return;
+    }
+    if (!client.supportsFork) {
+      this.store.pushToast('Current agy acp backend does not support session/fork', 'warning');
+      this.scheduler.renderNow();
+      return;
+    }
+
+    const oldSessionId = state.sessionId;
+    const cwd = state.cwd;
+    const forkEpoch = this.#beginSessionTransition('creating');
+    const { todoProvider: sessionTodoProvider, ...bootstrapOptions } =
+      this.#buildSessionBootstrapOptions(forkEpoch, client);
+    if (this.#lifecycle.phase === 'creating' && this.#lifecycle.epoch === forkEpoch) {
+      this.#lifecycle.provider = sessionTodoProvider;
+    }
+    try {
+      const forked = await client.forkSession({
+        sessionId: oldSessionId,
+        cwd,
+        messageId: trimmedMsgId,
+        ...bootstrapOptions,
+      });
+      if (
+        this.#shuttingDown ||
+        forkEpoch !== this.#lifecycle.epoch ||
+        !this.#isAcpClientLive(client)
+      ) {
+        return;
+      }
+
+      await client.closeSession(oldSessionId).catch(() => {});
+      this.#todoServer?.clearSession(oldSessionId);
+
+      const replayEpoch = this.#beginSessionTransition('replaying', forked.sessionId);
+      const loadedProvider = await this.#loadSessionWithReplay(
+        client,
+        forked.sessionId,
+        cwd,
+        undefined,
+        replayEpoch,
+        { restoreSavedControls: true, todoProviderOverride: sessionTodoProvider }
+      );
+      if (
+        !loadedProvider ||
+        this.#shuttingDown ||
+        replayEpoch !== this.#lifecycle.epoch ||
+        !this.#isAcpClientLive(client)
+      ) {
+        return;
+      }
+      this.#restoreOscAfterBlock();
+      this.osc.setWorkingDirectory(this.store.getState().cwd);
+      await this.#persistSessionAnchorAndOsc();
+      if (this.#shuttingDown || replayEpoch !== this.#lifecycle.epoch) return;
+      this.store.pushToast(
+        `Forked after turn ${turnIndex + 1} → ${forked.sessionId.slice(0, 8)}`,
+        'success',
+        { ttl: 2800 }
+      );
+      this.scheduler.renderNow();
+      this.syncFocus();
+    } catch (err) {
+      if (forkEpoch === this.#lifecycle.epoch) {
+        this.#resetLifecycleToIdle();
+        this.store.markSessionReady();
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      this.store.pushToast(`Failed to fork session: ${msg}`, 'error');
+      this.scheduler.renderNow();
+    }
+  }
+
   async #switchToSession(
     sessionId: string,
     meta?: ResumeSessionEntry
@@ -8391,12 +8491,19 @@ export class AppController {
       const loaded = await loadAgySettings({ path: this.#agySettingsPath });
       if (this.#shuttingDown) return;
       this.store.setOrchestratorSettings(loaded.settings.orchestrator);
+      this.store.setUsageIndicators(loaded.settings.usageIndicators);
       if (loaded.presentKeys.includes('showThinking')) {
         const show = loaded.settings.showThinking;
         this.store.setShowThinking(show);
         if (show) {
           this.store.setAutoCollapseThought(false);
         }
+      }
+      if (
+        loaded.settings.usageIndicators.includes('quota') ||
+        loaded.settings.usageIndicators.includes('reset')
+      ) {
+        void this.#maybeRefreshBackgroundUsageQuota(true);
       }
       this.scheduler.markDirty();
     } catch {
@@ -8594,14 +8701,12 @@ export class AppController {
     if (!isOrchestratorModelId(state.controls.currentModelId)) return null;
 
     const parsedRole = parseOrchestratorModelSpec(state.orchestratorSettings[role]);
-    const fallbackRole =
-      role === 'planner'
-        ? inferOrchestratorDefaultPlannerModel(state.controls.currentModelId)
-        : inferOrchestratorDefaultExecutorModel(state.controls.currentModelId);
-    const modelName =
-      parsedRole?.modelName ??
-      fallbackRole?.modelName ??
-      (role === 'planner' ? 'Gemini 4 Carbon' : 'Gemini 4 Hydrogen');
+    const fallbackRole = resolveOrchestratorDefaultRoleModel(
+      role,
+      state.controls.currentModelId,
+      state.controls.availableModels
+    );
+    const modelName = parsedRole?.modelName ?? fallbackRole.modelName;
     const choices = resolveOrchestratorRoleThoughtLevels(
       role,
       state.controls,
@@ -8861,6 +8966,7 @@ export class AppController {
       const loaded = await loadAgySettings({ path: this.#agySettingsPath });
       agySnapshot = loaded.settings;
       this.store.setOrchestratorSettings(loaded.settings.orchestrator);
+      this.store.setUsageIndicators(loaded.settings.usageIndicators);
     } catch {
       agySnapshot = {};
     }
@@ -9149,6 +9255,56 @@ export class AppController {
     }
 
     // 4. `agy` strict safe allowlist settings (`~/.gemini/antigravity-cli/settings.json`)
+    if (rowId.startsWith('agy.usageIndicator.')) {
+      const indicator = rowId.slice('agy.usageIndicator.'.length) as AgyUsageIndicator;
+      if (!AGY_USAGE_INDICATOR_VALUES.includes(indicator)) return;
+      const enabled = Boolean(value);
+      const prev = this.store.getState().usageIndicators;
+      const current = new Set(prev);
+      if (enabled) current.add(indicator);
+      else current.delete(indicator);
+      const next = normalizeUsageIndicators([...current]);
+      this.store.setUsageIndicators(next);
+      if (
+        enabled &&
+        (indicator === 'quota' || indicator === 'reset') &&
+        !this.store.getState().usageQuota
+      ) {
+        void this.#maybeRefreshBackgroundUsageQuota(true);
+      }
+      this.scheduler.renderNow();
+
+      const runSave = async (): Promise<void> => {
+        try {
+          const saved = await saveAgySettings(
+            { usageIndicators: this.store.getState().usageIndicators },
+            { path: this.#agySettingsPath }
+          );
+          if (this.store.getState().settings) {
+            this.store.setSettingsAgySettings({
+              ...saved.settings,
+              usageIndicators: this.store.getState().usageIndicators,
+            });
+          }
+          this.store.pushToast(
+            `Usage indicator "${indicator}" ${enabled ? 'enabled' : 'disabled'}`,
+            'info',
+            { ttl: 2200 }
+          );
+        } catch (err) {
+          this.store.setUsageIndicators(prev);
+          this.store.pushToast(
+            `Failed to save agy settings.json: ${err instanceof Error ? err.message : String(err)}`,
+            'error'
+          );
+        }
+        this.scheduler.renderNow();
+      };
+      this.#agySettingsSaveChain = this.#agySettingsSaveChain.then(runSave, runSave);
+      await this.#agySettingsSaveChain;
+      return;
+    }
+
     if (rowId.startsWith('agy.')) {
       const key = rowId.slice('agy.'.length);
       if (!isAgySafeSettingKey(key)) return;
@@ -9497,6 +9653,36 @@ export class AppController {
     this.syncFocus();
   }
 
+  async #maybeRefreshBackgroundUsageQuota(force = false): Promise<void> {
+    if (this.#shuttingDown || this.#backgroundQuotaInFlight) return;
+    const state = this.store.getState();
+    const indicators = state.usageIndicators;
+    if (!indicators.includes('quota') && !indicators.includes('reset')) {
+      return;
+    }
+    const now = this.#now();
+    if (!force && this.#backgroundQuotaFetchedAt > 0 && now - this.#backgroundQuotaFetchedAt < 60_000) {
+      return;
+    }
+    this.#backgroundQuotaInFlight = true;
+    try {
+      const res = await fetchUsageQuota(this.#resolveAgyBin(), {
+        execCommand: this.#ecosystemRunner,
+        cwd: state.cwd,
+      });
+      if (this.#shuttingDown) return;
+      if (res.ok && res.quota) {
+        this.#backgroundQuotaFetchedAt = this.#now();
+        this.store.setUsageQuota(res.quota);
+        this.scheduler.renderNow();
+      }
+    } catch {
+      // Background refresh is best-effort and stays silent on failure
+    } finally {
+      this.#backgroundQuotaInFlight = false;
+    }
+  }
+
   async #loadUsageQuota(loadToken: number): Promise<void> {
     const isStale = (): boolean =>
       this.#shuttingDown ||
@@ -9513,6 +9699,7 @@ export class AppController {
       });
       if (isStale()) return;
       if (res.ok && res.quota) {
+        this.#backgroundQuotaFetchedAt = this.#now();
         this.store.setUsageQuota(res.quota);
       } else {
         this.store.setUsageQuota(
@@ -9576,6 +9763,7 @@ export class AppController {
         abortError: new Error('Signed out'),
         resetStore: true,
       });
+      this.#backgroundQuotaFetchedAt = 0;
       this.store.clearUsageQuota();
       this.osc.setStatusBlocked('auth');
       this.store.setAuthRequired({
@@ -10507,7 +10695,9 @@ export class AppController {
       }
       if (this.#shuttingDown || reconnectSeq !== this.#reconnectSeq) return;
       this.store.setCrashError(null);
-      this.store.setAuthRequired(null);
+      this.#backgroundQuotaFetchedAt = 0;
+    this.store.clearUsageQuota();
+    this.store.setAuthRequired(null);
       if (previousSessionId === undefined) {
         this.store.resetSessionState({ keepCommands: true });
         this.#pendingPlanReviewCandidate = null;
@@ -10526,7 +10716,35 @@ export class AppController {
     }
   }
 
-  async #handleAuthLogin(): Promise<void> {
+  async #handleAuthStatus(): Promise<void> {
+    const status = await checkAgyAuthStatus(this.#resolveAgyBin(), {
+      execCommand: this.#ecosystemRunner,
+      cwd: this.store.getState().cwd,
+    });
+    if (!status.supported) {
+      this.store.pushToast(
+        'agy login --status requires agy 1.5.28 or newer',
+        'info',
+        { ttl: 3000 }
+      );
+    } else if (status.signedIn === true) {
+      this.store.pushToast('Authenticated (agy login --status: signed in)', 'success', {
+        ttl: 3000,
+      });
+    } else if (status.signedIn === false) {
+      this.store.pushToast('Not signed in (run /login to authenticate)', 'warning', {
+        ttl: 3500,
+      });
+    } else {
+      this.store.pushToast(
+        status.error ?? `Auth check exited with code ${status.exitCode}`,
+        'warning'
+      );
+    }
+    this.scheduler.renderNow();
+  }
+
+  async #handleAuthLogin(options?: { readonly noBrowser?: boolean }): Promise<void> {
     const wasRaw = Boolean((process.stdin as { isRaw?: boolean }).isRaw);
     this.osc.showCursor();
     this.surface.suspend();
@@ -10538,7 +10756,20 @@ export class AppController {
       if (this.#runLogin) {
         exitCode = await this.#runLogin();
       } else {
-        const proc = Bun.spawn([this.#resolveAgyBin(), 'acp', '--login'], {
+        const agyBin = this.#resolveAgyBin();
+        let loginArgs = resolveAgyLoginArgs(this.#getAgentVersion(), {
+          noBrowser: options?.noBrowser,
+        });
+        if (!this.#getAgentVersion()) {
+          const probe = await checkAgyAuthStatus(agyBin, {
+            execCommand: this.#ecosystemRunner,
+            cwd: this.store.getState().cwd,
+          });
+          if (probe.supported) {
+            loginArgs = options?.noBrowser ? ['login', '--no-browser'] : ['login'];
+          }
+        }
+        const proc = Bun.spawn([agyBin, ...loginArgs], {
           stdin: 'inherit',
           stdout: 'inherit',
           stderr: 'inherit',
@@ -10556,6 +10787,8 @@ export class AppController {
       this.#syncTerminalTitle({ hideCursor: true });
     }
 
+    this.#backgroundQuotaFetchedAt = 0;
+    this.store.clearUsageQuota();
     this.store.setAuthRequired(null);
     await this.#retryAfterCrash();
   }
@@ -12029,6 +12262,9 @@ export class AppController {
           onRetryTurn: turnIndex => {
             void this.#retryTurn(turnIndex);
           },
+          onForkTurn: (turnIndex, messageId) => {
+            void this.#forkSessionFromTurn(turnIndex, messageId);
+          },
           onEditAndResend: text => {
             this.store.draft.setText(text);
             this.store.closeSettings();
@@ -12082,7 +12318,9 @@ export class AppController {
             void this.#handleAuthLogin();
           },
           onDismissAuth: () => {
-            this.store.setAuthRequired(null);
+            this.#backgroundQuotaFetchedAt = 0;
+    this.store.clearUsageQuota();
+    this.store.setAuthRequired(null);
             this.scheduler.renderNow();
           },
         },
@@ -12159,6 +12397,9 @@ export class AppController {
           },
           onOpenContext: () => {
             this.#openInfoOverlay('context');
+          },
+          onOpenUsage: () => {
+            this.#openInfoOverlay('usage');
           },
           onCycleMode: () => {
             void this.cycleMode();

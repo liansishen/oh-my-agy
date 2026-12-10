@@ -47,6 +47,7 @@ import {
 } from '../src/config/config.ts';
 import {
   addMcpServer,
+  checkAgyAuthStatus,
   exportTranscriptMarkdown,
   fetchUsageQuota,
   formatQuotaPercent,
@@ -64,6 +65,7 @@ import {
   parseUsageQuotaOutput,
   probeAgyVersion,
   removeMcpServer,
+  resolveAgyLoginArgs,
   scanLocalSkills,
   setMcpServerEnabled,
   setPluginEnabled,
@@ -487,6 +489,7 @@ describe('src/config/agy_settings.ts strict safe allowlist persistence', () => {
       'useG1Credits',
       'showThinking',
       'orchestrator',
+      'usageIndicators',
     ]);
   });
 
@@ -524,6 +527,7 @@ describe('src/config/agy_settings.ts strict safe allowlist persistence', () => {
       useG1Credits: true,
       showThinking: false,
       orchestrator: {},
+      usageIndicators: [],
     });
     expect(loaded.presentKeys).toEqual(['toolPermission', 'useG1Credits']);
 
@@ -651,6 +655,20 @@ describe('src/config/agy_settings.ts strict safe allowlist persistence', () => {
     expect('showThinking' in rawAfterReset).toBe(false);
     expect('orchestrator' in rawAfterReset).toBe(false);
     expect(rawAfterReset['theme']).toBe('dark');
+
+    // agy 1.5.28 usageIndicators normalization & default deletion
+    const savedIndicators = await saveAgySettings(
+      { usageIndicators: ['reset', 'context', 'context'] },
+      { path: settingsPath },
+    );
+    expect(savedIndicators.updatedKeys).toEqual(['usageIndicators']);
+    expect(savedIndicators.settings.usageIndicators).toEqual(['context', 'reset']);
+    const reloadedIndicators = await loadAgySettings({ path: settingsPath });
+    expect(reloadedIndicators.settings.usageIndicators).toEqual(['context', 'reset']);
+    const clearedIndicators = await saveAgySettings({ usageIndicators: [] }, { path: settingsPath });
+    expect(clearedIndicators.deletedKeys).toEqual(['usageIndicators']);
+    const rawAfterIndicators = JSON.parse(await readFile(settingsPath, 'utf8')) as Record<string, unknown>;
+    expect('usageIndicators' in rawAfterIndicators).toBe(false);
   });
 
   test('parseAutoCompactOverride & formatAutoCompactSummary handle tokens, K/M shorthand, percentages, clamping & invalid inputs', () => {
@@ -1394,5 +1412,94 @@ describe('Usage quota parsing & fetching (agy -p /usage)', () => {
         },
       }),
     ).toBeUndefined();
+  });
+
+  test('agy 1.5.28: parseUsageQuotaOutput preserves buckets when remaining_fraction is omitted or text prints quota info unavailable', () => {
+    const jsonMissingFraction = JSON.stringify({
+      status: 'SUCCESS',
+      response: 'Gemini Models\tWeekly Limit Remaining\tquota info unavailable\t\n',
+      command: {
+        name: 'usage',
+        data: {
+          groups: [
+            {
+              name: 'Gemini Models',
+              buckets: [
+                {
+                  id: 'gemini-weekly',
+                  name: 'Weekly Limit Remaining',
+                  window: 'weekly',
+                  reset_time: '2026-12-15T00:00:00Z',
+                },
+              ],
+            },
+            {
+              name: 'Claude and GPT models',
+              buckets: [
+                {
+                  id: '3p-5h',
+                  name: 'Five Hour Limit Remaining',
+                  window: '5h',
+                  remaining_fraction: 0.85,
+                },
+              ],
+            },
+          ],
+        },
+      },
+    });
+    const parsedJson = parseUsageQuotaOutput(jsonMissingFraction);
+    expect(parsedJson?.groups).toHaveLength(2);
+    expect(parsedJson?.groups[0]?.buckets[0]).toMatchObject({
+      id: 'gemini-weekly',
+      window: 'weekly',
+      resetTime: '2026-12-15T00:00:00Z',
+    });
+    expect(parsedJson?.groups[0]?.buckets[0]?.remainingFraction).toBeUndefined();
+    expect(parsedJson?.groups[0]?.buckets[0]?.remainingPercent).toBeUndefined();
+    expect(parsedJson?.groups[1]?.buckets[0]?.remainingPercent).toBe(85);
+
+    const tsvUnavailable = JSON.stringify({
+      status: 'SUCCESS',
+      response: 'Gemini Models\tWeekly Limit Remaining\tquota info unavailable\t2026-12-15T00:00:00Z\n',
+    });
+    const parsedTsv = parseUsageQuotaOutput(tsvUnavailable);
+    expect(parsedTsv?.groups).toHaveLength(1);
+    expect(parsedTsv?.groups[0]?.buckets[0]?.remainingFraction).toBeUndefined();
+    expect(parsedTsv?.groups[0]?.buckets[0]?.resetTime).toBe('2026-12-15T00:00:00Z');
+
+    const plainUnavailable = [
+      'Quota:',
+      'Gemini Models          Weekly Limit Remaining     quota info unavailable',
+    ].join('\n');
+    const parsedPlain = parseUsageQuotaOutput(plainUnavailable);
+    expect(parsedPlain?.groups).toHaveLength(1);
+    expect(parsedPlain?.groups[0]?.buckets[0]?.name).toBe('Weekly Limit Remaining');
+    expect(parsedPlain?.groups[0]?.buckets[0]?.remainingPercent).toBeUndefined();
+  });
+
+  test('agy 1.5.28: resolveAgyLoginArgs and checkAgyAuthStatus integrate top-level agy login', async () => {
+    expect(resolveAgyLoginArgs('1.5.28')).toEqual(['login']);
+    expect(resolveAgyLoginArgs('1.5.28', { noBrowser: true })).toEqual(['login', '--no-browser']);
+    expect(resolveAgyLoginArgs('1.5.27')).toEqual(['acp', '--login']);
+    expect(resolveAgyLoginArgs(undefined)).toEqual(['acp', '--login']);
+
+    const signedIn = await checkAgyAuthStatus('/bin/agy', {
+      execCommand: async (cmd) => {
+        expect(cmd).toEqual(['/bin/agy', 'login', '--status']);
+        return { exitCode: 0, stdout: 'Signed in\n', stderr: '' };
+      },
+    });
+    expect(signedIn).toEqual({ supported: true, signedIn: true, exitCode: 0 });
+
+    const signedOut = await checkAgyAuthStatus('agy', {
+      execCommand: async () => ({ exitCode: 1, stdout: '', stderr: '' }),
+    });
+    expect(signedOut).toEqual({ supported: true, signedIn: false, exitCode: 1 });
+
+    const unsupported = await checkAgyAuthStatus('agy', {
+      execCommand: async () => ({ exitCode: 2, stdout: '', stderr: 'unknown command "login"' }),
+    });
+    expect(unsupported.supported).toBe(false);
   });
 });

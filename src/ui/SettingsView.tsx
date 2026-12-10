@@ -16,10 +16,12 @@ import {
   AGY_ARTIFACT_REVIEW_POLICY_VALUES,
   AGY_TOOL_PERMISSION_VALUES,
   DEFAULT_AGY_SAFE_SETTINGS,
+  normalizeUsageIndicators,
   parseOrchestratorModelSpec,
 } from '../config/agy_settings';
 import {
   DEFAULT_CONFIG,
+  isSemverAtLeast,
   resolveEffectiveTodoProvider,
   supportsNativeUpdateSteps,
   type OmaConfig,
@@ -427,9 +429,53 @@ function buildPageSections(
       },
     ];
 
+    const activeIndicators = normalizeUsageIndicators(
+      agy.usageIndicators ?? state.usageIndicators
+    );
+    const hasCtxIndicator = activeIndicators.includes('context');
+    const hasQuotaIndicator = activeIndicators.includes('quota');
+    const hasResetIndicator = activeIndicators.includes('reset');
+
+    const usageIndicatorRows: PrefsRow[] = [
+      {
+        id: 'agy.usageIndicator.context',
+        label: 'Status Line: Context Window',
+        hint: 'Show context window usage (e.g. ctx 420k/512k) in bottom status bar (agy settings.json)',
+        changed: hasCtxIndicator,
+        defaultLabel: 'Off',
+        control: {
+          k: 'switch',
+          on: hasCtxIndicator,
+        },
+      },
+      {
+        id: 'agy.usageIndicator.quota',
+        label: 'Status Line: Model Quota',
+        hint: 'Show active model remaining quota percentage in bottom status bar (agy settings.json)',
+        changed: hasQuotaIndicator,
+        defaultLabel: 'Off',
+        control: {
+          k: 'switch',
+          on: hasQuotaIndicator,
+        },
+      },
+      {
+        id: 'agy.usageIndicator.reset',
+        label: 'Status Line: Quota Reset Time',
+        hint: 'Show countdown until active model quota resets in bottom status bar (agy settings.json)',
+        changed: hasResetIndicator,
+        defaultLabel: 'Off',
+        control: {
+          k: 'switch',
+          on: hasResetIndicator,
+        },
+      },
+    ];
+
     return [
       { id: 'ui-transcript', title: 'Transcript & Layout', rows: transcriptRows },
       { id: 'ui-terminal', title: 'Terminal Integration', rows: terminalRows },
+      { id: 'ui-usage-indicators', title: 'Usage Indicators', rows: usageIndicatorRows },
     ];
   }
 
@@ -709,7 +755,9 @@ function buildPageSections(
     {
       id: 'eco.login',
       label: 'Account Sign In',
-      hint: 'Authenticate or switch account via official agy acp --login',
+      hint: isSemverAtLeast(state.agentVersion, 1, 5, 28)
+        ? 'Authenticate or switch account via official agy login'
+        : 'Authenticate or switch account via official agy acp --login',
       control: { k: 'action', act: 'login', label: 'Run /login' },
     },
     {

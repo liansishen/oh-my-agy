@@ -17,10 +17,9 @@ import {
   clampThoughtLevelForChoices,
   filterOrchestratorRoleModels,
   formatShortOrchestratorModelName,
-  inferOrchestratorDefaultExecutorModel,
-  inferOrchestratorDefaultPlannerModel,
   isOrchestratorModelId,
   ORCHESTRATOR_PICKER_ID,
+  resolveOrchestratorDefaultRoleModel,
   resolveOrchestratorRoleThoughtLevels,
   resolveOrchestratorSingleAgentSelection,
   resolveThoughtLevelsForModel,
@@ -478,11 +477,11 @@ export function computePickerData(
       const parsed = parseOrchestratorModelSpec(state.orchestratorSettings[role]);
       const fullName =
         parsed?.modelName ??
-        (role === 'planner'
-          ? (inferOrchestratorDefaultPlannerModel(state.controls.currentModelId)?.modelName ??
-              'Gemini 4 Carbon')
-          : (inferOrchestratorDefaultExecutorModel(state.controls.currentModelId)?.modelName ??
-              'Gemini 4 Hydrogen'));
+        resolveOrchestratorDefaultRoleModel(
+          role,
+          state.controls.currentModelId,
+          rawChoices
+        ).modelName;
       const short = formatShortOrchestratorModelName(fullName) || fullName;
       const lvl = parsed?.thoughtLevel ?? 'high';
       const lvlLabel = lvl === 'xhigh' ? 'Extra' : lvl.charAt(0).toUpperCase() + lvl.slice(1);

@@ -1,7 +1,7 @@
 import { node, type EditEvent, type JSX, type SpanData } from '@stencil-hq/tern';
 import { toFileUri } from '../acp/path';
 import { formatAutoReviewBadgeText, isAutoReviewEscalated } from '../acp/protocol';
-import type { ToolDisplayMode } from '../config/config';
+import { isSemverAtLeast, type ToolDisplayMode } from '../config/config';
 import type { ApprovalAction } from '../state/approval';
 import type { AppState } from '../state/store';
 import { WELCOME_LOGO_HEIGHT, WELCOME_LOGO_WIDTH } from './assets';
@@ -44,6 +44,8 @@ export interface TranscriptCallbacks {
   readonly onDismissAuth: () => void;
   /** Retry a turn from the `omp.error` action bar or user message context menu. */
   readonly onRetryTurn?: (turnIndex: number) => void;
+  /** Fork a new ACP session right after the assistant reply in a completed turn (`agy 1.5.28+`). */
+  readonly onForkTurn?: (turnIndex: number, messageId: string) => void;
   /** Load a previous user message back into the editor for edit & resend. */
   readonly onEditAndResend?: (text: string) => void;
   /** Copy error text from an `omp.error` card. */
@@ -1719,12 +1721,23 @@ export function TranscriptView(props: TranscriptViewProps): JSX.Element {
                     { id: 'copy-message', label: 'Copy message', icon: 'copy' },
                     { id: 'edit-resend', label: 'Edit & resend', icon: 'pencil' },
                     { id: 'retry-turn', label: 'Retry turn', icon: 'restart' },
+                    ...(state.supportsFork &&
+                    turn.status !== 'streaming' &&
+                    turn.forkMessageId &&
+                    callbacks.onForkTurn
+                      ? [{ id: 'fork-turn', label: 'Fork session from here', icon: 'git-branch' as const }]
+                      : []),
                   ],
                 }}
                 onMenu={{
                   'copy-message': () => callbacks.onCopyMessage(turn.user!.text),
                   'edit-resend': () => callbacks.onEditAndResend?.(turn.user!.text),
                   'retry-turn': () => callbacks.onRetryTurn?.(turn.index),
+                  'fork-turn': () => {
+                    if (turn.forkMessageId) {
+                      callbacks.onForkTurn?.(turn.index, turn.forkMessageId);
+                    }
+                  },
                 }}
               >
                 <row key="tools" gap="xs" align="center" role="omp.user.tools">
@@ -1784,8 +1797,34 @@ export function TranscriptView(props: TranscriptViewProps): JSX.Element {
             const nodeKey = `${turnPrefix}${group.key}`;
             if (isEvicted(nodeKey)) return;
             const isFinalAssistantGroup = groupIdx === lastAssistantGroupIdx;
+            const canForkAssistant = Boolean(
+              isFinalAssistantGroup &&
+                turn.status !== 'streaming' &&
+                state.supportsFork &&
+                turn.forkMessageId &&
+                callbacks.onForkTurn
+            );
             turnNodes.push(
-              <col key={nodeKey} role="omp.assistant">
+              <col
+                key={nodeKey}
+                role="omp.assistant"
+                {...(canForkAssistant
+                  ? {
+                      actions: {
+                        menu: [
+                          { id: 'fork-turn', label: 'Fork session from here', icon: 'git-branch' },
+                        ],
+                      },
+                      onMenu: {
+                        'fork-turn': () => {
+                          if (turn.forkMessageId) {
+                            callbacks.onForkTurn?.(turn.index, turn.forkMessageId);
+                          }
+                        },
+                      },
+                    }
+                  : {})}
+              >
                 {group.refs.map(ref => {
                   if (ref.kind === 'thought') {
                     const thought = turn.thoughts.find(t => t.id === ref.id);
@@ -2043,7 +2082,11 @@ export function TranscriptView(props: TranscriptViewProps): JSX.Element {
             <row key="actions" gap="sm">
               <button
                 key="login"
-                text="Login (agy acp --login)"
+                text={
+                  isSemverAtLeast(state.agentVersion, 1, 5, 28)
+                    ? 'Login (agy login)'
+                    : 'Login (agy acp --login)'
+                }
                 icon="log-in"
                 variant="primary"
                 size="sm"

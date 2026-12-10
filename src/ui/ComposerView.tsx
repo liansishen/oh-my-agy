@@ -12,14 +12,22 @@ import {
 } from '@stencil-hq/tern';
 import {
   formatShortOrchestratorModelName,
-  inferOrchestratorDefaultExecutorModel,
-  inferOrchestratorDefaultPlannerModel,
   isOrchestratorModelId,
+  resolveOrchestratorDefaultRoleModel,
 } from '../acp/model';
 import type { SlashCommandDef } from '../commands/registry';
-import { parseOrchestratorModelSpec } from '../config/agy_settings';
+import {
+  parseOrchestratorModelSpec,
+  type AgyUsageIndicator,
+} from '../config/agy_settings';
 import type { DraftState } from '../editor/draft';
 import { buildPasteChipPreview } from '../editor/paste';
+import {
+  formatQuotaResetCountdown,
+  type UsageQuotaBucket,
+  type UsageQuotaGroup,
+  type UsageQuotaSnapshot,
+} from '../ecosystem/cli';
 import type { GitStatusSnapshot } from '../state/git_status';
 import {
   formatTpsText,
@@ -102,6 +110,7 @@ export interface ComposerCallbacks {
   readonly onOpenPlannerPicker?: () => void;
   readonly onOpenExecutorPicker?: () => void;
   readonly onOpenContext: () => void;
+  readonly onOpenUsage?: () => void;
   readonly onCycleMode: () => void;
   readonly onCycleThinking?: () => void;
   readonly onCyclePlannerThinking?: () => void;
@@ -334,13 +343,12 @@ function resolveOrchestratorRoleCapsuleDisplay(
   }
   const rawSpec = state.orchestratorSettings[role]?.trim();
   const parsed = parseOrchestratorModelSpec(rawSpec);
-  const fallback =
-    role === 'planner'
-      ? (inferOrchestratorDefaultPlannerModel(state.controls.currentModelId)?.modelName ??
-          'Gemini 4 Carbon')
-      : (inferOrchestratorDefaultExecutorModel(state.controls.currentModelId)?.modelName ??
-          'Gemini 4 Hydrogen');
-  const fullName = parsed?.modelName || fallback;
+  const fallback = resolveOrchestratorDefaultRoleModel(
+    role,
+    state.controls.currentModelId,
+    state.controls.availableModels
+  );
+  const fullName = parsed?.modelName || fallback.modelName;
   const shortName = formatShortOrchestratorModelName(fullName) || fullName;
   const thoughtLevel = normalizeEffortLevel(parsed?.thoughtLevel ?? 'high');
   const thoughtDisplay = formatEffortDisplayName(thoughtLevel);
@@ -1240,9 +1248,14 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
             gitStatus: state.gitStatus,
             sessionMetrics: state.sessionMetrics,
             usage: state.usage,
+            usageIndicators: state.usageIndicators,
+            usageQuota: state.usageQuota,
+            currentModelId: state.controls.currentModelId,
+            currentModelName: state.controls.currentModelName,
             isCtrlCArmed,
             onCycleMode: callbacks.onCycleMode,
             onOpenContext: callbacks.onOpenContext,
+            onOpenUsage: callbacks.onOpenUsage,
             onOpenGit: callbacks.onOpenGit,
           })}
 
@@ -1500,10 +1513,105 @@ interface ComposerExtrasParams {
   readonly gitStatus: GitStatusSnapshot | null;
   readonly sessionMetrics: SessionMetricsSnapshot | null;
   readonly usage: AppState['usage'];
+  readonly usageIndicators?: readonly AgyUsageIndicator[];
+  readonly usageQuota?: UsageQuotaSnapshot | null;
+  readonly currentModelId?: string | null;
+  readonly currentModelName?: string | null;
   readonly isCtrlCArmed: boolean;
   readonly onCycleMode: () => void;
   readonly onOpenContext: () => void;
+  readonly onOpenUsage?: () => void;
   readonly onOpenGit?: () => void;
+}
+
+function selectActiveQuotaGroup(
+  groups: readonly UsageQuotaGroup[],
+  currentModelId?: string | null,
+  currentModelName?: string | null,
+): UsageQuotaGroup | undefined {
+  if (groups.length === 0) return undefined;
+  const needles = [currentModelName, currentModelId]
+    .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+    .map(v => v.trim().toLowerCase());
+  for (const needle of needles) {
+    const byDesc = groups.find(g => g.description?.toLowerCase().includes(needle));
+    if (byDesc) return byDesc;
+  }
+  const combined = needles.join(' ');
+  if (/(claude|opus|sonnet|gpt|oss)/.test(combined)) {
+    const byThirdParty = groups.find(g => /claude|gpt/i.test(g.name));
+    if (byThirdParty) return byThirdParty;
+  }
+  if (/(gemini|orchestrator|neon|carbon|argon|hydrogen|flash)/.test(combined)) {
+    const byGemini = groups.find(g => /gemini/i.test(g.name));
+    if (byGemini) return byGemini;
+  }
+  return groups[0];
+}
+
+function selectPrimaryQuotaBucket(group: UsageQuotaGroup): UsageQuotaBucket | undefined {
+  if (group.buckets.length === 0) return undefined;
+  const known = group.buckets.filter(b => typeof b.remainingFraction === 'number');
+  if (known.length === 0) return group.buckets[0];
+  let best = known[0]!;
+  for (const b of known.slice(1)) {
+    if (b.remainingFraction! < best.remainingFraction!) {
+      best = b;
+    } else if (b.remainingFraction! === best.remainingFraction! && b.window === '5h') {
+      best = b;
+    }
+  }
+  return best;
+}
+
+function buildQuotaStatusSegment(params: {
+  readonly showQuota: boolean;
+  readonly showReset: boolean;
+  readonly usageQuota: UsageQuotaSnapshot | null | undefined;
+  readonly currentModelId?: string | null;
+  readonly currentModelName?: string | null;
+}): { readonly text: string; readonly tone: ModeSemanticTone; readonly title: string } | null {
+  if ((!params.showQuota && !params.showReset) || !params.usageQuota) return null;
+  const group = selectActiveQuotaGroup(
+    params.usageQuota.groups,
+    params.currentModelId,
+    params.currentModelName,
+  );
+  if (!group) return null;
+  const bucket = selectPrimaryQuotaBucket(group);
+  if (!bucket) return null;
+
+  const hasPct = typeof bucket.remainingPercent === 'number';
+  const pctText = hasPct ? `${Math.round(bucket.remainingPercent!)}%` : 'quota n/a';
+  const resetText =
+    bucket.resetAtMs !== undefined || bucket.resetTime
+      ? formatQuotaResetCountdown(bucket)
+      : undefined;
+
+  const parts: string[] = [];
+  if (params.showQuota) {
+    parts.push(pctText);
+  }
+  if (params.showReset && resetText && resetText !== '—') {
+    parts.push(params.showQuota ? resetText : `resets ${resetText}`);
+  }
+  if (parts.length === 0) return null;
+
+  const frac = bucket.remainingFraction;
+  const tone: ModeSemanticTone =
+    typeof frac === 'number'
+      ? frac <= 0.1
+        ? 'warning'
+        : frac <= 0.3
+          ? 'warning'
+          : 'success'
+      : 'muted';
+
+  return {
+    text: parts.join(' · '),
+    tone,
+    title: `${group.name} (${bucket.name}) — click to open /usage`,
+  };
 }
 
 function renderComposerExtras(params: ComposerExtrasParams): JSX.Element {
@@ -1513,11 +1621,26 @@ function renderComposerExtras(params: ComposerExtrasParams): JSX.Element {
     gitStatus,
     sessionMetrics,
     usage,
+    usageIndicators,
+    usageQuota,
+    currentModelId,
+    currentModelName,
     isCtrlCArmed,
     onCycleMode,
     onOpenContext,
+    onOpenUsage,
     onOpenGit,
   } = params;
+
+  const indicatorSet = new Set(usageIndicators ?? []);
+  const showContextIndicator = indicatorSet.has('context') && Boolean(usage && usage.size > 0);
+  const quotaSeg = buildQuotaStatusSegment({
+    showQuota: indicatorSet.has('quota'),
+    showReset: indicatorSet.has('reset'),
+    usageQuota,
+    currentModelId,
+    currentModelName,
+  });
 
   const modeTone = resolveModeTone(modeId);
   const tpsText = formatTpsText(sessionMetrics?.currentTps);
@@ -1584,6 +1707,38 @@ function renderComposerExtras(params: ComposerExtrasParams): JSX.Element {
           hovercard={buildTokenHovercard(sessionMetrics, usage)}
           actions={{ click: 'status.context' }}
           onClick={() => onOpenContext()}
+        />
+      ) : null}
+      {showContextIndicator && usage ? (
+        <seg
+          key="ctx"
+          role="omp.composer.fact"
+          side="right"
+          priority={6}
+          tone={usage.percent >= 90 ? 'warning' : usage.percent >= 70 ? 'warning' : 'muted'}
+          spans={[
+            {
+              t: `ctx ${formatCompactTokens(usage.used)}/${formatCompactTokens(usage.size)}`,
+              s: usage.percent >= 90 ? 'warning' : 'muted',
+            },
+          ]}
+          title={`Context window: ${usage.used.toLocaleString('en-US')} / ${usage.size.toLocaleString('en-US')} (${formatExactPercent(usage.percent)}) — click for /context`}
+          actions={{ click: 'status.context.indicator' }}
+          onClick={() => onOpenContext()}
+        />
+      ) : null}
+      {quotaSeg ? (
+        <seg
+          key="quota"
+          role="omp.composer.fact"
+          side="right"
+          priority={6}
+          tone={quotaSeg.tone}
+          icon="stats"
+          spans={[{ t: quotaSeg.text, s: quotaSeg.tone }]}
+          title={quotaSeg.title}
+          actions={{ click: 'status.usage' }}
+          onClick={() => (onOpenUsage ? onOpenUsage() : onOpenContext())}
         />
       ) : null}
       {isCtrlCArmed ? (

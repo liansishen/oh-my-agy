@@ -15125,4 +15125,195 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
 
     await ctx.shutdown();
   });
+
+  test('agy 1.5.28: usageIndicators status bar, unavailable quota overlay, and messageId per-turn fork', async () => {
+    const tmp = makeTempDir();
+    const previewStore = new PreviewStore({ sessionsDir: join(tmp, 'sessions') });
+    const host = new FakeTernHost();
+    const agySettingsPath = join(tmp, 'agy-settings.json');
+    const ecosystemRunner: ExecCommandFn = async (cmd) => {
+      if (cmd[1] === 'usage') {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            status: 'SUCCESS',
+            command: {
+              name: 'usage',
+              data: {
+                groups: [
+                  {
+                    name: 'Gemini Models',
+                    description: 'Models within this group: Gemini 4 Neon, Gemini 4 Carbon',
+                    buckets: [
+                      {
+                        id: 'gemini-5h',
+                        name: 'Five Hour Limit Remaining',
+                        window: '5h',
+                        remaining_fraction: 0.64,
+                        reset_time: new Date(Date.now() + 90 * 60_000).toISOString(),
+                      },
+                    ],
+                  },
+                  {
+                    name: 'Claude and GPT models',
+                    buckets: [
+                      {
+                        id: '3p-weekly',
+                        name: 'Weekly Limit Remaining',
+                        window: 'weekly',
+                      },
+                    ],
+                  },
+                ],
+              },
+            },
+          }),
+          stderr: '',
+        };
+      }
+      return { exitCode: 0, stdout: '', stderr: '' };
+    };
+
+    const ctx = await createTestController({
+      tmp,
+      tag: 'agy-1528-ui',
+      host,
+      previewStore,
+      agentVersion: '1.5.28',
+      newSessionId: 'sess-1528-root',
+      forkSessionId: 'sess-1528-branch',
+      onPrompt: (rec, msg, h) => {
+        h.sendUpdate(rec.sessionId, {
+          sessionUpdate: 'usage_update',
+          used: 420_000,
+          size: 1_000_000,
+        });
+        h.sendUpdate(rec.sessionId, {
+          sessionUpdate: 'agent_message_chunk',
+          messageId: 'step-7-msg',
+          content: { type: 'text', text: 'Branchable reply' },
+        });
+        h.reply(msg.id, { stopReason: 'end_turn' });
+        return true;
+      },
+      replayUpdates: (sid) =>
+        sid === 'sess-1528-branch'
+          ? [
+              {
+                sessionUpdate: 'user_message_chunk',
+                content: { type: 'text', text: 'turn 1' },
+              },
+              {
+                sessionUpdate: 'agent_message_chunk',
+                messageId: 'step-7-msg',
+                content: { type: 'text', text: 'Branchable reply' },
+              },
+            ]
+          : [],
+      controllerOptions: {
+        agySettingsPath,
+        ecosystemRunner,
+      },
+    });
+    await ctx.boot();
+
+    // 1. Complete a turn carrying usage_update + messageId
+    await ctx.controller.submitInput('turn 1');
+    await waitFor(() => ctx.controller.store.transcript.turns[0]?.status === 'done');
+    expect(ctx.controller.store.transcript.turns[0]?.forkMessageId).toBe('step-7-msg');
+
+    // 2. Toggle usageIndicators (`context`, `quota`, `reset`) via /settings and verify status bar + persistence
+    await ctx.controller.submitInput('/settings interface');
+    await waitFor(() => ctx.controller.store.getState().settings?.page === 'interface');
+    host.input.emitTspEvent({
+      ev: 'change',
+      sf: 'oma',
+      id: 'layer.settings',
+      item: 'agy.usageIndicator.context',
+      value: true,
+    });
+    host.input.emitTspEvent({
+      ev: 'change',
+      sf: 'oma',
+      id: 'layer.settings',
+      item: 'agy.usageIndicator.quota',
+      value: true,
+    });
+    host.input.emitTspEvent({
+      ev: 'change',
+      sf: 'oma',
+      id: 'layer.settings',
+      item: 'agy.usageIndicator.reset',
+      value: true,
+    });
+
+    await waitFor(() => Boolean(ctx.controller.store.getState().usageQuota));
+    await waitFor(() => ctx.controller.store.getState().usageIndicators.length === 3);
+    const savedSettings = JSON.parse(readFileSync(agySettingsPath, 'utf8')) as Record<string, unknown>;
+    expect(savedSettings['usageIndicators']).toEqual(['context', 'quota', 'reset']);
+
+    await ctx.controller.handleKey({
+      name: 'escape',
+      ctrl: false,
+      alt: false,
+      shift: false,
+      meta: false,
+    });
+    await waitFor(() => !ctx.controller.store.getState().settings);
+
+    const statusSegs = Array.from(replayWire(host).values()).filter(
+      n => n.p['role'] === 'omp.composer.fact',
+    );
+    const segTexts = statusSegs.map(n =>
+      ((n.p['spans'] as Array<{ t?: string }> | undefined) ?? []).map(s => s.t ?? '').join(''),
+    );
+    expect(segTexts.some(t => t.startsWith('ctx 420k/'))).toBe(true);
+    expect(segTexts.some(t => /^64% · in /.test(t))).toBe(true);
+
+    // 3. Open /usage and confirm unavailable bucket renders without error
+    await ctx.controller.submitInput('/usage');
+    await waitFor(() => ctx.controller.store.getState().infoOverlay?.kind === 'usage');
+    const unavailableNodes = Array.from(replayWire(host).values()).filter(
+      n => n.p['role'] === 'oma.usage.unavailable',
+    );
+    expect(unavailableNodes.length).toBe(1);
+    await ctx.controller.handleKey({
+      name: 'escape',
+      ctrl: false,
+      alt: false,
+      shift: false,
+      meta: false,
+    });
+    await waitFor(() => !ctx.controller.store.getState().infoOverlay);
+
+    // 4. Trigger per-turn fork from assistant context menu -> sends _meta.jetbrains.air.fork.messageId
+    const assistantCols = Array.from(replayWire(host).values()).filter(
+      n => n.p['role'] === 'omp.assistant',
+    );
+    const forkableCol = assistantCols.find(n => Boolean(n.p['actions']));
+    expect(forkableCol).toBeDefined();
+    host.input.emitTspEvent({
+      ev: 'action',
+      sf: 'oma',
+      id: forkableCol!.id,
+      act: 'fork-turn',
+    });
+
+    await waitFor(() => ctx.controller.store.getState().sessionId === 'sess-1528-branch');
+    expect(ctx.acp.forkParams.length).toBe(1);
+    expect(ctx.acp.forkParams[0]).toMatchObject({
+      sessionId: 'sess-1528-root',
+      _meta: {
+        jetbrains: {
+          air: {
+            fork: {
+              messageId: 'step-7-msg',
+            },
+          },
+        },
+      },
+    });
+
+    await ctx.shutdown();
+  });
 });

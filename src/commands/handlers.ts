@@ -43,7 +43,7 @@ export type CommandAction =
   | { readonly type: 'open_plugins'; readonly args?: string }
   | { readonly type: 'open_skills'; readonly query?: string }
   | { readonly type: 'open_agents'; readonly query?: string }
-  | { readonly type: 'login' }
+  | { readonly type: 'login'; readonly noBrowser?: boolean; readonly statusOnly?: boolean }
   | { readonly type: 'logout' }
   | { readonly type: 'export_transcript'; readonly path?: string }
   | { readonly type: 'copy_last_assistant'; readonly index?: number }
@@ -92,7 +92,7 @@ export interface CommandActionExecutor {
   openPlugins?(args?: string): void | Promise<void>;
   openSkills?(query?: string): void | Promise<void>;
   openAgents?(query?: string): void | Promise<void>;
-  login?(): void | Promise<void>;
+  login?(options?: { readonly noBrowser?: boolean; readonly statusOnly?: boolean }): void | Promise<void>;
   logout?(): void | Promise<void>;
   exportTranscript?(path?: string): void | Promise<void>;
   copyLastAssistant?(index?: number): void | Promise<void>;
@@ -404,8 +404,15 @@ function buildBuiltinAction(
       return parsed.argsText.length > 0
         ? { type: 'open_agents', query: parsed.argsText }
         : { type: 'open_agents' };
-    case 'login':
-      return { type: 'login' };
+    case 'login': {
+      const noBrowser = parsed.args.some(a => a === '--no-browser');
+      const statusOnly = parsed.args.some(a => a === '--status');
+      return {
+        type: 'login',
+        ...(noBrowser ? { noBrowser: true } : {}),
+        ...(statusOnly ? { statusOnly: true } : {}),
+      };
+    }
     case 'logout':
       return { type: 'logout' };
     case 'export':
@@ -475,7 +482,14 @@ export async function executeCommandAction(
       await executor.openAgents?.(action.query);
       return;
     case 'login':
-      await executor.login?.();
+      await executor.login?.(
+        action.noBrowser || action.statusOnly
+          ? {
+              ...(action.noBrowser ? { noBrowser: true } : {}),
+              ...(action.statusOnly ? { statusOnly: true } : {}),
+            }
+          : undefined,
+      );
       return;
     case 'logout':
       await executor.logout?.();

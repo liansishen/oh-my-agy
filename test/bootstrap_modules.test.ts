@@ -55,7 +55,9 @@ import {
   encodeOsc7501Error,
   encodeOsc7501Idle,
   encodeOsc7501Working,
+  encodeOsc94,
   encodeReopenAnchor,
+  resolveOsc94Enabled,
 } from '../src/termio/osc.ts';
 import { SafeTermOutput, type RawTermTarget } from '../src/termio/output.ts';
 
@@ -202,6 +204,43 @@ describe('OSC 7501 / OSC 1337 / OSC 7 encoding & OscWriter', () => {
     safeOut.close();
     expect(writer.setStatusWorking()).toBe(false);
     expect(writes.length).toBe(7);
+  });
+
+  test('agy 1.5.28: OSC 9;4 attention indicators honor AGY_CLI_OSC94 and clear on idle/done', () => {
+    expect(encodeOsc94(4, 100)).toBe('\x1b]9;4;4;100\x1b\\');
+    expect(encodeOsc94(2, 100)).toBe('\x1b]9;4;2;100\x1b\\');
+    expect(encodeOsc94(0, 50)).toBe('\x1b]9;4;0;0\x1b\\');
+
+    expect(resolveOsc94Enabled({ AGY_CLI_OSC94: 'on' })).toBe(true);
+    expect(resolveOsc94Enabled({ AGY_CLI_OSC94: 'off', TERM_PROGRAM: 'ghostty' })).toBe(false);
+    expect(resolveOsc94Enabled({ TERM_PROGRAM: 'ghostty' })).toBe(true);
+    expect(resolveOsc94Enabled({ TERM_PROGRAM: 'ghostty', TMUX: '/tmp/tmux' })).toBe(false);
+    expect(resolveOsc94Enabled({ WT_SESSION: '1' })).toBe(true);
+
+    const writes: string[] = [];
+    const safeOut = new SafeTermOutput({
+      write(data) {
+        writes.push(String(data));
+      },
+    });
+    const writer = createOscWriter(safeOut, {
+      osc7501: false,
+      osc94: true,
+      reopenAnchor: false,
+      osc7: false,
+    });
+
+    expect(writer.setStatusIdle()).toBe(false);
+    expect(writer.setStatusBlocked('permission')).toBe(true);
+    expect(writer.setStatusDone()).toBe(true);
+    expect(writer.setStatusError()).toBe(true);
+    expect(writer.clearProgress()).toBe(true);
+    expect(writes).toEqual([
+      '\x1b]9;4;4;100\x1b\\',
+      '\x1b]9;4;0;0\x1b\\',
+      '\x1b]9;4;2;100\x1b\\',
+      '\x1b]9;4;0;0\x1b\\',
+    ]);
   });
 });
 

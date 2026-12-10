@@ -10,6 +10,64 @@ export const HIDE_CURSOR = '\x1b[?25l';
 /** DECTCEM sequence to restore the native terminal cursor (`ESC [ ? 25 h`). */
 export const SHOW_CURSOR = '\x1b[?25h';
 
+export type Osc94State = 0 | 1 | 2 | 3 | 4;
+
+/**
+ * Encodes an OSC 9;4 terminal progress bar sequence terminated by ST (`ESC \`).
+ * - `0`: clear/hide progress bar
+ * - `1`: normal progress
+ * - `2`: error state
+ * - `3`: indeterminate
+ * - `4`: paused/attention needed (warning)
+ */
+export function encodeOsc94(state: Osc94State, progress = 0): string {
+  if (state === 0) {
+    return `${ESC}]9;4;0;0${ST}`;
+  }
+  const clamped = Number.isFinite(progress)
+    ? Math.max(0, Math.min(100, Math.round(progress)))
+    : 0;
+  return `${ESC}]9;4;${state};${clamped}${ST}`;
+}
+
+/**
+ * Resolves whether OSC 9;4 attention indicators should be enabled for the current terminal.
+ * `AGY_CLI_OSC94=on|off` overrides auto-detection (matching `agy 1.5.28`).
+ */
+export function resolveOsc94Enabled(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): boolean {
+  const override = env['AGY_CLI_OSC94']?.trim().toLowerCase();
+  if (override === 'on' || override === 'true' || override === '1') {
+    return true;
+  }
+  if (override === 'off' || override === 'false' || override === '0') {
+    return false;
+  }
+  if (env['TMUX'] || env['STY']) {
+    return false;
+  }
+  if (
+    env['WT_SESSION'] ||
+    env['GHOSTTY_RESOURCES_DIR'] ||
+    env['WEZTERM_EXECUTABLE'] ||
+    env['WEZTERM_PANE']
+  ) {
+    return true;
+  }
+  const termProgram = env['TERM_PROGRAM']?.trim().toLowerCase() ?? '';
+  return (
+    termProgram === 'ghostty' ||
+    termProgram === 'wezterm' ||
+    termProgram === 'iterm.app' ||
+    termProgram === 'vscode' ||
+    termProgram === 'mintty' ||
+    termProgram === 'rio' ||
+    termProgram === 'contour' ||
+    termProgram === 'tabby'
+  );
+}
+
 export type OscBlockedKind = 'permission' | 'question' | 'auth' | (string & {});
 
 export type Osc7501Status =
@@ -168,6 +226,8 @@ const DEFAULT_CURSOR_REASSERT_MIN_INTERVAL_MS = 200;
 export interface OscWriterOptions {
   /** Enable OSC 7501 status reporting. Default `true`. */
   readonly osc7501?: boolean;
+  /** Enable OSC 9;4 attention progress indicators. Default `false` (enable via `resolveOsc94Enabled()`). */
+  readonly osc94?: boolean;
   /** Enable OSC 1337 reopen anchor reporting. Default `true`. */
   readonly reopenAnchor?: boolean;
   /** Enable OSC 7 working directory reporting. Default `true`. */
@@ -179,22 +239,25 @@ export interface OscWriterOptions {
 }
 
 /**
- * High-level emitter for OSC 7501, OSC 1337 SetUserVar, OSC 7, OSC 2, and
+ * High-level emitter for OSC 7501, OSC 9;4, OSC 1337 SetUserVar, OSC 7, OSC 2, and
  * DECTCEM cursor-suppression sequences over a {@link TermOutput} (typically {@link SafeTermOutput}).
  */
 export class OscWriter {
   readonly #output: TermOutput;
   readonly #osc7501: boolean;
+  readonly #osc94: boolean;
   readonly #reopenAnchor: boolean;
   readonly #osc7: boolean;
   readonly #hostname: string | undefined;
   readonly #now: () => number;
+  #osc94Active = false;
   #cursorHiddenDesired = false;
   #lastCursorHideAt = -Infinity;
 
   constructor(output: TermOutput, options: OscWriterOptions = {}) {
     this.#output = output;
     this.#osc7501 = options.osc7501 ?? true;
+    this.#osc94 = options.osc94 ?? false;
     this.#reopenAnchor = options.reopenAnchor ?? true;
     this.#osc7 = options.osc7 ?? true;
     this.#hostname = options.hostname;
@@ -211,9 +274,33 @@ export class OscWriter {
     return result !== false;
   }
 
+  #emitOsc94ForStatus(status: Osc7501Status): boolean {
+    if (!this.#osc94) return false;
+    if (status.state === 'blocked') {
+      this.#osc94Active = true;
+      return this.#emit(encodeOsc94(4, 100));
+    }
+    if (status.state === 'error') {
+      this.#osc94Active = true;
+      return this.#emit(encodeOsc94(2, 100));
+    }
+    if (this.#osc94Active) {
+      this.#osc94Active = false;
+      return this.#emit(encodeOsc94(0, 0));
+    }
+    return false;
+  }
+
+  clearProgress(): boolean {
+    if (!this.#osc94) return false;
+    this.#osc94Active = false;
+    return this.#emit(encodeOsc94(0, 0));
+  }
+
   setStatus(status: Osc7501Status): boolean {
-    if (!this.#osc7501) return false;
-    return this.#emit(encodeOsc7501(status));
+    const emitted7501 = this.#osc7501 ? this.#emit(encodeOsc7501(status)) : false;
+    const emitted94 = this.#emitOsc94ForStatus(status);
+    return emitted7501 || emitted94;
   }
 
   setStatusIdle(): boolean {
