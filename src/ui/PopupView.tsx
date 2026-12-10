@@ -1,4 +1,5 @@
 import type { IconName, JSX, SpanData } from '@stencil-hq/tern';
+import type { SupportedLocale } from '../i18n';
 import {
   EDITOR_NODE_ID,
   MAX_COMPLETION_ITEMS,
@@ -12,6 +13,7 @@ export interface PopupCallbacks {
 }
 
 export interface PopupViewProps {
+  readonly locale?: SupportedLocale;
   readonly completion: CompletionPopupState;
   readonly callbacks: PopupCallbacks;
 }
@@ -74,7 +76,7 @@ function formatCompletionLabel(entry: CompletionPopupItem): string | readonly (s
  * - `detail` and live right-side status `value` wrapped in `muted` spans
  */
 export function PopupView(props: PopupViewProps): JSX.Element | null {
-  const { completion, callbacks } = props;
+  const { locale = 'en', completion, callbacks } = props;
   if (!completion.open || completion.items.length === 0) {
     return null;
   }
@@ -88,7 +90,7 @@ export function PopupView(props: PopupViewProps): JSX.Element | null {
           key="list"
           selected={completion.selectedNodeId ?? undefined}
           max={{ lines: MAX_COMPLETION_ITEMS }}
-          empty="No matches"
+          empty={locale === 'zh-CN' ? '无匹配项' : 'No matches'}
           onSelect={ev => callbacks.onSelect(ev.item)}
           onActivate={ev => callbacks.onActivate(ev.item)}
         >

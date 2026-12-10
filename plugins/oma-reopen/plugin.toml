@@ -5,3 +5,8 @@ version = "0.1.0"
 description = "Restore oma sessions when Tern rebuilds panes after a restart."
 icon = "history"
 host = "host.luau"
+default_locale = "en"
+
+[l10n.zh-CN]
+name = "Oh My Agy 会话恢复"
+description = "在 Tern 重启重建窗格后自动恢复 oma 会话。"

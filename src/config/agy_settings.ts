@@ -18,9 +18,29 @@ export const AGY_SAFE_SETTING_KEYS = [
   'useG1Credits',
   'showThinking',
   'orchestrator',
+  'usageIndicators',
 ] as const;
 
 export type AgySafeSettingKey = (typeof AGY_SAFE_SETTING_KEYS)[number];
+
+export const AGY_USAGE_INDICATOR_VALUES = ['context', 'quota', 'reset'] as const;
+
+export type AgyUsageIndicator = (typeof AGY_USAGE_INDICATOR_VALUES)[number];
+
+const USAGE_INDICATOR_SET: ReadonlySet<string> = new Set(AGY_USAGE_INDICATOR_VALUES);
+
+export function normalizeUsageIndicators(raw: unknown): AgyUsageIndicator[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<AgyUsageIndicator>();
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim().toLowerCase();
+    if (USAGE_INDICATOR_SET.has(trimmed)) {
+      seen.add(trimmed as AgyUsageIndicator);
+    }
+  }
+  return AGY_USAGE_INDICATOR_VALUES.filter((v) => seen.has(v));
+}
 
 export interface AgyOrchestratorSettings {
   readonly planner?: string;
@@ -51,6 +71,7 @@ export interface AgySafeSettings {
   readonly useG1Credits: boolean;
   readonly showThinking: boolean;
   readonly orchestrator: AgyOrchestratorSettings;
+  readonly usageIndicators: readonly AgyUsageIndicator[];
 }
 
 export const DEFAULT_AGY_SAFE_SETTINGS: AgySafeSettings = Object.freeze({
@@ -61,6 +82,7 @@ export const DEFAULT_AGY_SAFE_SETTINGS: AgySafeSettings = Object.freeze({
   useG1Credits: false,
   showThinking: false,
   orchestrator: Object.freeze({}),
+  usageIndicators: Object.freeze([]) as readonly AgyUsageIndicator[],
 });
 
 /**
@@ -281,6 +303,23 @@ function extractSafeSettings(
     }
   }
 
+  let usageIndicators: readonly AgyUsageIndicator[] = DEFAULT_AGY_SAFE_SETTINGS.usageIndicators;
+  if ('usageIndicators' in raw && raw['usageIndicators'] !== undefined) {
+    presentKeys.push('usageIndicators');
+    const v = raw['usageIndicators'];
+    if (Array.isArray(v)) {
+      usageIndicators = normalizeUsageIndicators(v);
+      const invalidCount = v.filter(
+        (item) => typeof item !== 'string' || !USAGE_INDICATOR_SET.has(item.trim().toLowerCase()),
+      ).length;
+      if (invalidCount > 0) {
+        warnings.push('usageIndicators: ignored invalid option(s)');
+      }
+    } else {
+      warnings.push('usageIndicators: expected array, using default');
+    }
+  }
+
   return {
     settings: {
       toolPermission,
@@ -290,6 +329,7 @@ function extractSafeSettings(
       useG1Credits,
       showThinking,
       orchestrator,
+      usageIndicators,
     },
     presentKeys,
   };
@@ -313,6 +353,12 @@ function validateSafeSettingValue(key: AgySafeSettingKey, value: unknown): boole
         if (v !== undefined && typeof v !== 'string') return false;
       }
       return true;
+    }
+    case 'usageIndicators': {
+      if (!Array.isArray(value)) return false;
+      return value.every(
+        (item) => typeof item === 'string' && USAGE_INDICATOR_SET.has(item.trim().toLowerCase()),
+      );
     }
   }
 }
@@ -447,6 +493,25 @@ export async function saveAgySettings(
         deletedKeys.push(key);
       } else {
         existing[key] = cleaned;
+        updatedKeys.push(key);
+      }
+      continue;
+    }
+    if (key === 'usageIndicators') {
+      if (value === null) {
+        if (key in existing) delete existing[key];
+        deletedKeys.push(key);
+        continue;
+      }
+      if (!validateSafeSettingValue(key, value)) {
+        throw new Error(`Invalid value for agy setting "${key}": ${String(value)}`);
+      }
+      const normalized = normalizeUsageIndicators(value);
+      if (normalized.length === 0) {
+        if (key in existing) delete existing[key];
+        deletedKeys.push(key);
+      } else {
+        existing[key] = normalized;
         updatedKeys.push(key);
       }
       continue;

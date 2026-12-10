@@ -180,6 +180,7 @@ export interface UserMessageItem {
 export interface ThoughtBlock {
   readonly id: string;
   text: string;
+  messageId?: string;
   status: 'running' | 'done';
   readonly startedAt: number;
   endedAt?: number;
@@ -288,6 +289,7 @@ export interface SubagentEntry {
 export interface AssistantSegment {
   readonly id: string;
   text: string;
+  messageId?: string;
   readonly startedAt?: number;
   updatedAt?: number;
 }
@@ -388,6 +390,8 @@ export interface TranscriptTurn {
   readonly notices: NoticeItem[];
   /** Concatenated assistant reply text for `/copy` and session preview summaries. */
   assistantText: string;
+  /** Latest step-keyed `messageId` emitted by `agy 1.5.28+` for per-turn `session/fork`. */
+  forkMessageId?: string;
   status: 'streaming' | 'done' | 'cancelled' | 'error';
   stopReason?: StopReason;
   errorMessage?: string;
@@ -3001,8 +3005,17 @@ export class TranscriptStore {
 
       case 'agent_thought_chunk': {
         const chunkText = extractContentText(update.content);
-        if (!chunkText) return { handled: true };
+        const msgId = typeof update.messageId === 'string' ? update.messageId.trim() : '';
+        if (!chunkText) {
+          if (msgId && this.activeTurn) {
+            this.activeTurn.forkMessageId = msgId;
+          }
+          return { handled: true };
+        }
         const turn = this.ensureActiveTurn(isReplaying);
+        if (msgId) {
+          turn.forkMessageId = msgId;
+        }
         const lastRef = turn.timeline[turn.timeline.length - 1];
         const lastThought =
           lastRef?.kind === 'thought'
@@ -3017,12 +3030,14 @@ export class TranscriptStore {
             excludeThoughtId: lastThought.id,
           });
           lastThought.text += chunkText;
+          if (msgId) lastThought.messageId = msgId;
         } else {
           // Close any earlier running thought blocks before starting a new one
           this.finalizeRunningThoughts(turn, { autoCollapseThought, expandAllTools });
           const thought: ThoughtBlock = {
             id: `th-${this._idSeq++}`,
             text: chunkText,
+            ...(msgId ? { messageId: msgId } : {}),
             status: 'running',
             startedAt: this._now(),
             ...(isReplaying ? { replayed: true } : {}),
@@ -3037,7 +3052,11 @@ export class TranscriptStore {
 
       case 'agent_message_chunk': {
         const chunkText = extractContentText(update.content);
+        const msgId = typeof update.messageId === 'string' ? update.messageId.trim() : '';
         if (!chunkText) {
+          if (msgId && this.activeTurn) {
+            this.activeTurn.forkMessageId = msgId;
+          }
           if (this.activeTurn) {
             this.finalizeRunningThoughts(this.activeTurn, {
               autoCollapseThought,
@@ -3047,6 +3066,9 @@ export class TranscriptStore {
           return { handled: true };
         }
         const turn = this.ensureActiveTurn(isReplaying);
+        if (msgId) {
+          turn.forkMessageId = msgId;
+        }
 
         // Complete any running thoughts; auto-collapse when configured & not manually toggled
         this.finalizeRunningThoughts(turn, { autoCollapseThought, expandAllTools });
@@ -3061,10 +3083,12 @@ export class TranscriptStore {
         if (lastSeg) {
           lastSeg.text += chunkText;
           lastSeg.updatedAt = now;
+          if (msgId) lastSeg.messageId = msgId;
         } else {
           const seg: AssistantSegment = {
             id: `msg-${this._idSeq++}`,
             text: chunkText,
+            ...(msgId ? { messageId: msgId } : {}),
             startedAt: now,
             updatedAt: now,
           };

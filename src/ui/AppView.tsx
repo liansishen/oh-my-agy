@@ -238,6 +238,7 @@ export function buildAppView(props: AppViewProps): ViewInput {
     }));
     layerChildren.push(
       <PlanReviewView
+        locale={state.locale}
         planReview={state.planReview}
         approvalChoices={approvalChoices}
         modelOptions={modelOptions}
@@ -263,6 +264,7 @@ export function buildAppView(props: AppViewProps): ViewInput {
   } else if (state.gitOverlay) {
     layerChildren.push(
       <GitOverlayView
+        locale={state.locale}
         git={state.gitOverlay}
         callbacks={callbacks.git ?? NOOP_GIT_CALLBACKS}
       />
@@ -284,6 +286,7 @@ export function buildAppView(props: AppViewProps): ViewInput {
   } else if (state.helpOpen) {
     layerChildren.push(
       <HelpOverlayView
+        locale={state.locale}
         commands={commands}
         onClose={callbacks.picker.onCloseHelp}
       />
@@ -310,6 +313,7 @@ export function buildAppView(props: AppViewProps): ViewInput {
   if (!hasBlockingModal && !settingsBlocksCompletion && state.completion.open) {
     layerChildren.push(
       <PopupView
+        locale={state.locale}
         completion={state.completion}
         callbacks={callbacks.popup}
       />

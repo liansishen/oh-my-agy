@@ -17,16 +17,16 @@ import {
   clampThoughtLevelForChoices,
   filterOrchestratorRoleModels,
   formatShortOrchestratorModelName,
-  inferOrchestratorDefaultExecutorModel,
-  inferOrchestratorDefaultPlannerModel,
   isOrchestratorModelId,
   ORCHESTRATOR_PICKER_ID,
+  resolveOrchestratorDefaultRoleModel,
   resolveOrchestratorRoleThoughtLevels,
   resolveOrchestratorSingleAgentSelection,
   resolveThoughtLevelsForModel,
 } from '../acp/model';
 import { sameDir } from '../acp/path';
 import { fuzzyMatchText, type SlashCommandDef } from '../commands/registry';
+import { createTranslator, type SupportedLocale } from '../i18n';
 import {
   formatAutoCompactSummary,
   parseOrchestratorModelSpec,
@@ -291,6 +291,9 @@ export function computePickerData(
   trafficEntries: readonly TrafficEntry[],
   nowMs = Date.now()
 ): ComputedPickerData {
+  const locale = state.locale ?? 'en';
+  const isZh = locale === 'zh-CN';
+  const tr = createTranslator(locale);
   const query = picker.query.trim();
 
   // -------------------------------------------------------------------------
@@ -433,11 +436,15 @@ export function computePickerData(
       size: 'lg',
       layout: 'cards',
       preview: 'side',
-      noun: 'sessions',
+      noun: isZh ? '会话' : 'sessions',
       placeholder:
         picker.scope === 'all-folders'
-          ? 'Search sessions across all projects…'
-          : `Search sessions in ${folderBase}…`,
+          ? isZh
+            ? '搜索所有项目中的会话…'
+            : 'Search sessions across all projects…'
+          : isZh
+            ? `搜索 ${folderBase} 中的会话…`
+            : `Search sessions in ${folderBase}…`,
       columns: [
         { id: 'when', format: 'time' },
         { id: 'size', format: 'dim' },
@@ -449,19 +456,32 @@ export function computePickerData(
       current: state.sessionId ? [state.sessionId] : undefined,
       hits: Object.keys(hitsMap).length > 0 ? hitsMap : undefined,
       actions: [
-        { id: 'resume', label: 'Resume', keys: ['enter'], primary: true },
+        { id: 'resume', label: isZh ? '恢复' : 'Resume', keys: ['enter'], primary: true },
         {
           id: 'scope',
-          label: picker.scope === 'this-folder' ? 'All projects' : 'This folder',
+          label:
+            picker.scope === 'this-folder'
+              ? isZh
+                ? '全部项目'
+                : 'All projects'
+              : isZh
+                ? '当前目录'
+                : 'This folder',
           keys: ['tab'],
         },
-        { id: 'close', label: 'Close', keys: ['esc'], end: true },
+        { id: 'close', label: tr('common.close'), keys: ['esc'], end: true },
       ],
       empty: picker.loading
-        ? 'Loading sessions…'
+        ? isZh
+          ? '正在加载会话列表…'
+          : 'Loading sessions…'
         : picker.scope === 'this-folder'
-          ? 'No sessions in this folder (press Tab for All projects)'
-          : 'No matching sessions',
+          ? isZh
+            ? '当前目录暂无会话（按 Tab 切换至全部项目）'
+            : 'No sessions in this folder (press Tab for All projects)'
+          : isZh
+            ? '未找到匹配的会话'
+            : 'No matching sessions',
       selectedSession: selectedId ? byId.get(selectedId) : undefined,
     };
   }
@@ -478,11 +498,11 @@ export function computePickerData(
       const parsed = parseOrchestratorModelSpec(state.orchestratorSettings[role]);
       const fullName =
         parsed?.modelName ??
-        (role === 'planner'
-          ? (inferOrchestratorDefaultPlannerModel(state.controls.currentModelId)?.modelName ??
-              'Gemini 4 Carbon')
-          : (inferOrchestratorDefaultExecutorModel(state.controls.currentModelId)?.modelName ??
-              'Gemini 4 Hydrogen'));
+        resolveOrchestratorDefaultRoleModel(
+          role,
+          state.controls.currentModelId,
+          rawChoices
+        ).modelName;
       const short = formatShortOrchestratorModelName(fullName) || fullName;
       const lvl = parsed?.thoughtLevel ?? 'high';
       const lvlLabel = lvl === 'xhigh' ? 'Extra' : lvl.charAt(0).toUpperCase() + lvl.slice(1);
@@ -755,11 +775,15 @@ export function computePickerData(
         ? {
             title:
               picker.kind === 'planner'
-                ? 'Orchestrator · Planner'
-                : 'Orchestrator · Executor',
+                ? tr('picker.planner.title')
+                : tr('picker.executor.title'),
           }
         : autoCompact?.isOverride
-          ? { subtitle: `Auto-compact: ${autoCompact.compactLabel} (override)` }
+          ? {
+              subtitle: isZh
+                ? `自动压缩：${autoCompact.compactLabel}（已覆盖）`
+                : `Auto-compact: ${autoCompact.compactLabel} (override)`,
+            }
           : {}),
       icon: isOrchestratorRole ? 'plan' : 'cpu',
       size: 'md',
@@ -770,13 +794,19 @@ export function computePickerData(
       density: 'snug',
       scopeStyle: 'rail',
       level,
-      noun: 'models',
+      noun: isZh ? '模型' : 'models',
       placeholder:
         picker.kind === 'planner'
-          ? 'Search planner models…'
+          ? isZh
+            ? '搜索 Planner 模型…'
+            : 'Search planner models…'
           : picker.kind === 'executor'
-            ? 'Search executor models…'
-            : 'Search, @ for roles…',
+            ? isZh
+              ? '搜索 Executor 模型…'
+              : 'Search executor models…'
+            : isZh
+              ? '搜索模型，输入 @ 筛选编排角色…'
+              : 'Search, @ for roles…',
       items,
       order,
       visibleIds,
@@ -838,13 +868,17 @@ export function computePickerData(
     );
 
     return {
-      title: isOrch ? 'Thinking level · Planner' : 'Thinking level',
+      title: isOrch
+        ? isZh
+          ? '思考深度 · Planner'
+          : 'Thinking level · Planner'
+        : tr('picker.thought.title'),
       icon: 'brain',
       size: 'md',
       layout: 'rows',
       preview: 'none',
-      noun: 'levels',
-      placeholder: 'Filter thinking levels…',
+      noun: isZh ? '档位' : 'levels',
+      placeholder: isZh ? '筛选思考深度…' : 'Filter thinking levels…',
       columns: [{ id: 'depth', format: 'bar' }],
       items,
       visibleIds,
@@ -852,13 +886,17 @@ export function computePickerData(
       current: currentThoughtVal ? [currentThoughtVal] : undefined,
       hits: Object.keys(hitsMap).length > 0 ? hitsMap : undefined,
       actions: [
-        { id: 'select', label: 'Apply', keys: ['enter'], primary: true },
-        { id: 'close', label: 'Close', keys: ['esc'], end: true },
+        { id: 'select', label: isZh ? '应用' : 'Apply', keys: ['enter'], primary: true },
+        { id: 'close', label: tr('common.close'), keys: ['esc'], end: true },
       ],
       empty:
         state.controls.supportsThoughtLevel || isOrch
-          ? 'No matching thinking levels'
-          : 'Current model does not support thought_level',
+          ? isZh
+            ? '没有匹配的思考深度'
+            : 'No matching thinking levels'
+          : isZh
+            ? '当前模型不支持 thought_level'
+            : 'Current model does not support thought_level',
     };
   }
 
@@ -894,23 +932,23 @@ export function computePickerData(
     );
 
     return {
-      title: 'Permission Mode',
+      title: isZh ? tr('picker.mode.title') : 'Permission Mode',
       icon: 'shield',
       size: 'md',
       layout: 'rows',
       preview: 'none',
-      noun: 'modes',
-      placeholder: 'Filter modes…',
+      noun: isZh ? '模式' : 'modes',
+      placeholder: isZh ? '筛选权限模式…' : 'Filter modes…',
       items,
       visibleIds,
       selectedId,
       current: state.controls.currentModeId ? [state.controls.currentModeId] : undefined,
       hits: Object.keys(hitsMap).length > 0 ? hitsMap : undefined,
       actions: [
-        { id: 'select', label: 'Apply', keys: ['enter'], primary: true },
-        { id: 'close', label: 'Close', keys: ['esc'], end: true },
+        { id: 'select', label: isZh ? '应用' : 'Apply', keys: ['enter'], primary: true },
+        { id: 'close', label: tr('common.close'), keys: ['esc'], end: true },
       ],
-      empty: 'No matching permission modes',
+      empty: isZh ? '没有匹配的权限模式' : 'No matching permission modes',
     };
   }
 
@@ -964,37 +1002,49 @@ export function computePickerData(
     const selectedMcp = selectedId ? byId.get(selectedId) : undefined;
 
     return {
-      title: 'MCP Servers',
-      subtitle: `${enabledCount} enabled · ${allServers.length} total`,
+      title: isZh ? tr('picker.mcp.title') : 'MCP Servers',
+      subtitle: isZh
+        ? `${enabledCount} 已启用 · 共 ${allServers.length} 个`
+        : `${enabledCount} enabled · ${allServers.length} total`,
       icon: 'mcp',
       size: 'lg',
       layout: 'rows',
       preview: 'side',
-      noun: 'servers',
-      placeholder: 'Filter MCP servers…',
+      noun: isZh ? '服务器' : 'servers',
+      placeholder: isZh ? '筛选 MCP 服务器…' : 'Filter MCP servers…',
       items,
       visibleIds,
       selectedId,
       hits: Object.keys(hitsMap).length > 0 ? hitsMap : undefined,
       scopes: [
-        { id: 'all', label: 'All', icon: 'layers', count: allServers.length },
-        { id: 'enabled', label: 'Enabled', icon: 'check', dot: 'success', count: enabledCount },
-        { id: 'disabled', label: 'Disabled', icon: 'slash-circle', dot: 'muted', count: disabledCount },
+        { id: 'all', label: tr('common.all'), icon: 'layers', count: allServers.length },
+        { id: 'enabled', label: isZh ? '已启用' : 'Enabled', icon: 'check', dot: 'success', count: enabledCount },
+        { id: 'disabled', label: isZh ? '已禁用' : 'Disabled', icon: 'slash-circle', dot: 'muted', count: disabledCount },
       ],
       actions: [
         {
           id: 'toggle',
-          label: selectedMcp?.enabled ? 'Disable' : 'Enable',
+          label: selectedMcp?.enabled
+            ? isZh
+              ? '禁用'
+              : 'Disable'
+            : isZh
+              ? '启用'
+              : 'Enable',
           keys: ['enter'],
           primary: true,
-          disabled: selectedMcp ? undefined : 'No server selected',
+          disabled: selectedMcp ? undefined : isZh ? '未选中服务器' : 'No server selected',
         },
-        { id: 'refresh', label: 'Refresh', keys: ['ctrl+r'] },
-        { id: 'close', label: 'Close', keys: ['esc'], end: true },
+        { id: 'refresh', label: tr('common.refresh'), keys: ['ctrl+r'] },
+        { id: 'close', label: tr('common.close'), keys: ['esc'], end: true },
       ],
       empty: picker.loading
-        ? 'Loading MCP servers via agy mcp list…'
-        : 'No MCP servers configured',
+        ? isZh
+          ? '正在通过 agy mcp list 加载 MCP 服务器…'
+          : 'Loading MCP servers via agy mcp list…'
+        : isZh
+          ? '未配置 MCP 服务器'
+          : 'No MCP servers configured',
       selectedMcp,
     };
   }
@@ -1048,37 +1098,49 @@ export function computePickerData(
     const selectedPlugin = selectedId ? byId.get(selectedId) : undefined;
 
     return {
-      title: 'Plugins',
-      subtitle: `${enabledCount} enabled · ${allPlugins.length} installed`,
+      title: tr('picker.plugins.title'),
+      subtitle: isZh
+        ? `${enabledCount} 已启用 · 共安装 ${allPlugins.length} 个`
+        : `${enabledCount} enabled · ${allPlugins.length} installed`,
       icon: 'package',
       size: 'lg',
       layout: 'rows',
       preview: 'side',
-      noun: 'plugins',
-      placeholder: 'Filter plugins…',
+      noun: isZh ? '插件' : 'plugins',
+      placeholder: isZh ? '筛选插件…' : 'Filter plugins…',
       items,
       visibleIds,
       selectedId,
       hits: Object.keys(hitsMap).length > 0 ? hitsMap : undefined,
       scopes: [
-        { id: 'all', label: 'All', icon: 'layers', count: allPlugins.length },
-        { id: 'enabled', label: 'Enabled', icon: 'check', dot: 'success', count: enabledCount },
-        { id: 'disabled', label: 'Disabled', icon: 'slash-circle', dot: 'muted', count: disabledCount },
+        { id: 'all', label: tr('common.all'), icon: 'layers', count: allPlugins.length },
+        { id: 'enabled', label: isZh ? '已启用' : 'Enabled', icon: 'check', dot: 'success', count: enabledCount },
+        { id: 'disabled', label: isZh ? '已禁用' : 'Disabled', icon: 'slash-circle', dot: 'muted', count: disabledCount },
       ],
       actions: [
         {
           id: 'toggle',
-          label: selectedPlugin?.enabled ? 'Disable' : 'Enable',
+          label: selectedPlugin?.enabled
+            ? isZh
+              ? '禁用'
+              : 'Disable'
+            : isZh
+              ? '启用'
+              : 'Enable',
           keys: ['enter'],
           primary: true,
-          disabled: selectedPlugin ? undefined : 'No plugin selected',
+          disabled: selectedPlugin ? undefined : isZh ? '未选中插件' : 'No plugin selected',
         },
-        { id: 'refresh', label: 'Refresh', keys: ['ctrl+r'] },
-        { id: 'close', label: 'Close', keys: ['esc'], end: true },
+        { id: 'refresh', label: tr('common.refresh'), keys: ['ctrl+r'] },
+        { id: 'close', label: tr('common.close'), keys: ['esc'], end: true },
       ],
       empty: picker.loading
-        ? 'Loading plugins via agy plugin list --json…'
-        : 'No plugins installed',
+        ? isZh
+          ? '正在通过 agy plugin list --json 加载插件…'
+          : 'Loading plugins via agy plugin list --json…'
+        : isZh
+          ? '尚未安装插件'
+          : 'No plugins installed',
       selectedPlugin,
     };
   }
@@ -1130,34 +1192,36 @@ export function computePickerData(
     const selectedSkill = selectedId ? byId.get(selectedId) : undefined;
 
     return {
-      title: 'Skills',
-      subtitle: `${allSkills.length} ${allSkills.length === 1 ? 'skill' : 'skills'} available`,
+      title: tr('picker.skills.title'),
+      subtitle: isZh
+        ? `共 ${allSkills.length} 个可用技能`
+        : `${allSkills.length} ${allSkills.length === 1 ? 'skill' : 'skills'} available`,
       icon: 'skill',
       size: 'lg',
       layout: 'rows',
       preview: 'side',
-      noun: 'skills',
-      placeholder: 'Search skills…',
+      noun: isZh ? '技能' : 'skills',
+      placeholder: isZh ? '搜索技能…' : 'Search skills…',
       items,
       visibleIds,
       selectedId,
       hits: Object.keys(hitsMap).length > 0 ? hitsMap : undefined,
       scopes: [
-        { id: 'all', label: 'All', icon: 'layers', count: allSkills.length },
-        { id: 'workspace', label: 'Workspace', icon: 'folder', count: countSource('workspace') },
-        { id: 'user', label: 'User', icon: 'user', count: countSource('user') },
+        { id: 'all', label: tr('common.all'), icon: 'layers', count: allSkills.length },
+        { id: 'workspace', label: isZh ? '工作区' : 'Workspace', icon: 'folder', count: countSource('workspace') },
+        { id: 'user', label: isZh ? '用户级' : 'User', icon: 'user', count: countSource('user') },
         { id: 'acp', label: 'ACP', icon: 'skill', count: countSource('acp') },
         ...(countSource('plugin') > 0
-          ? [{ id: 'plugin', label: 'Plugin', icon: 'package' as IconName, count: countSource('plugin') }]
+          ? [{ id: 'plugin', label: isZh ? '插件' : 'Plugin', icon: 'package' as IconName, count: countSource('plugin') }]
           : []),
       ],
       actions: [
         {
           id: 'select',
-          label: 'Insert /skill',
+          label: isZh ? '插入 /skill' : 'Insert /skill',
           keys: ['enter'],
           primary: true,
-          disabled: selectedSkill ? undefined : 'No skill selected',
+          disabled: selectedSkill ? undefined : isZh ? '未选中技能' : 'No skill selected',
         },
         { id: 'refresh', label: 'Refresh', keys: ['ctrl+r'] },
         { id: 'close', label: 'Close', keys: ['esc'], end: true },
@@ -1230,29 +1294,37 @@ export function computePickerData(
     const selectedAgent = selectedId ? byId.get(selectedId) : undefined;
 
     return {
-      title: 'Agents',
-      subtitle: `${allAgents.length} ${allAgents.length === 1 ? 'agent' : 'agents'}`,
+      title: tr('picker.agents.title'),
+      subtitle: isZh
+        ? `共 ${allAgents.length} 个 Agent`
+        : `${allAgents.length} ${allAgents.length === 1 ? 'agent' : 'agents'}`,
       icon: 'agents',
       size: 'lg',
       layout: 'rows',
       preview: 'side',
       noun: 'agents',
-      placeholder: 'Filter agents…',
+      placeholder: isZh ? '筛选 Agent…' : 'Filter agents…',
       items,
       visibleIds,
       selectedId,
       hits: Object.keys(hitsMap).length > 0 ? hitsMap : undefined,
       scopes: [
-        { id: 'all', label: 'All', icon: 'layers', count: allAgents.length },
-        { id: 'session', label: 'Session', icon: 'users', count: sessionCount },
-        { id: 'custom', label: 'Custom', icon: 'agent', count: customCount },
-        { id: 'builtin', label: 'Built-in', icon: 'cpu', count: builtinCount },
+        { id: 'all', label: tr('common.all'), icon: 'layers', count: allAgents.length },
+        { id: 'session', label: isZh ? '当前会话' : 'Session', icon: 'users', count: sessionCount },
+        { id: 'custom', label: isZh ? '自定义' : 'Custom', icon: 'agent', count: customCount },
+        { id: 'builtin', label: isZh ? '内置' : 'Built-in', icon: 'cpu', count: builtinCount },
       ],
       actions: [
-        { id: 'refresh', label: 'Refresh', keys: ['ctrl+r'] },
-        { id: 'close', label: 'Close', keys: ['esc'], end: true },
+        { id: 'refresh', label: tr('common.refresh'), keys: ['ctrl+r'] },
+        { id: 'close', label: tr('common.close'), keys: ['esc'], end: true },
       ],
-      empty: picker.loading ? 'Loading agents…' : 'No agents found',
+      empty: picker.loading
+        ? isZh
+          ? '正在加载 Agent…'
+          : 'Loading agents…'
+        : isZh
+          ? '未找到 Agent'
+          : 'No agents found',
       selectedAgent,
     };
   }
@@ -1516,29 +1588,29 @@ export function computePickerData(
   const selectedId = resolveSelectedId(picker.selectedId, visibleIds);
 
   return {
-    title: 'ACP & Tern Traffic Log',
+    title: isZh ? tr('picker.log.title') : 'ACP & Tern Traffic Log',
     icon: 'terminal',
     size: 'lg',
     layout: 'rows',
     preview: 'side',
-    noun: 'events',
-    placeholder: 'Filter traffic…',
+    noun: isZh ? '条日志' : 'events',
+    placeholder: isZh ? '筛选通信流量…' : 'Filter traffic…',
     items,
     visibleIds,
     selectedId,
     scopes: [
-      { id: 'all', label: 'All', icon: 'terminal', count: countDir('all') },
+      { id: 'all', label: tr('common.all'), icon: 'terminal', count: countDir('all') },
       { id: 'out', label: 'C→S', icon: 'arrow-up', count: countDir('out') },
       { id: 'in', label: 'S→C', icon: 'arrow-down', count: countDir('in') },
       { id: 'stderr', label: 'stderr', icon: 'warn', count: countDir('stderr') },
       { id: 'tern-error', label: 'Tern Err', icon: 'x-circle', count: countDir('tern-error') },
     ],
     actions: [
-      { id: 'export', label: 'Export JSONL', primary: true },
-      { id: 'clear-log', label: 'Clear', danger: true },
-      { id: 'close', label: 'Close', keys: ['esc'], end: true },
+      { id: 'export', label: isZh ? '导出 JSONL' : 'Export JSONL', primary: true },
+      { id: 'clear-log', label: isZh ? '清空' : 'Clear', danger: true },
+      { id: 'close', label: tr('common.close'), keys: ['esc'], end: true },
     ],
-    empty: 'No traffic entries recorded',
+    empty: isZh ? '暂无通信流量记录' : 'No traffic entries recorded',
     selectedLog: selectedId ? byId.get(selectedId) : undefined,
   };
 }
@@ -2151,6 +2223,7 @@ export function PickerView(props: PickerViewProps): JSX.Element {
 }
 
 export interface HelpOverlayViewProps {
+  readonly locale?: SupportedLocale;
   readonly commands: readonly SlashCommandDef[];
   readonly onClose: () => void;
 }
@@ -2208,82 +2281,144 @@ function clampHelpDesc(text: string, maxLen = 28): string {
  * + `omp.hotkeys.group` / `omp.hotkeys.table` + `omp.actions` / `omp.btn`.
  */
 export function HelpOverlayView(props: HelpOverlayViewProps): JSX.Element {
-  const { commands, onClose } = props;
+  const { locale = 'en', commands, onClose } = props;
+  const isZh = locale === 'zh-CN';
+  const tr = createTranslator(locale);
 
   const shortcutRows: readonly TableRow[] = [
-    { id: 'send', cells: { keys: keycapSpans(['enter']), action: 'Send message / run command' } },
+    {
+      id: 'send',
+      cells: {
+        keys: keycapSpans(['enter']),
+        action: isZh ? '发送消息 / 执行命令' : 'Send message / run command',
+      },
+    },
     {
       id: 'newline',
-      cells: { keys: keycapSpans(['shift+enter', 'alt+enter']), action: 'Insert newline' },
+      cells: {
+        keys: keycapSpans(['shift+enter', 'alt+enter']),
+        action: isZh ? '插入换行' : 'Insert newline',
+      },
     },
     {
       id: 'steer',
-      cells: { keys: keycapSpans(['ctrl+enter', 'ctrl+g']), action: 'Steer / toggle queue vs immediate' },
+      cells: {
+        keys: keycapSpans(['ctrl+enter', 'ctrl+g']),
+        action: isZh ? '实时引导 / 切换排队策略' : 'Steer / toggle queue vs immediate',
+      },
     },
     {
       id: 'queue',
-      cells: { keys: keycapSpans(['ctrl+q']), action: 'Queue message after current turn' },
+      cells: {
+        keys: keycapSpans(['ctrl+q']),
+        action: isZh ? '排队并在当前轮结束后发送' : 'Queue message after current turn',
+      },
     },
     {
       id: 'dequeue',
-      cells: { keys: keycapSpans(['alt+up', 'shift+up']), action: 'Edit last queued message' },
+      cells: {
+        keys: keycapSpans(['alt+up', 'shift+up']),
+        action: isZh ? '编辑上一条排队消息' : 'Edit last queued message',
+      },
     },
     {
       id: 'model',
-      cells: { keys: keycapSpans(['alt+p']), action: 'Switch model & thinking' },
+      cells: {
+        keys: keycapSpans(['alt+p']),
+        action: isZh ? '切换模型与思考深度' : 'Switch model & thinking',
+      },
     },
     {
       id: 'mode',
-      cells: { keys: keycapSpans(['shift+tab']), action: 'Cycle permission mode' },
+      cells: {
+        keys: keycapSpans(['shift+tab']),
+        action: isZh ? '切换权限模式' : 'Cycle permission mode',
+      },
     },
     {
       id: 'thinking',
-      cells: { keys: keycapSpans(['ctrl+t']), action: 'Toggle thinking blocks' },
+      cells: {
+        keys: keycapSpans(['ctrl+t']),
+        action: isZh ? '显隐思考过程块' : 'Toggle thinking blocks',
+      },
     },
     {
       id: 'tools',
-      cells: { keys: keycapSpans(['ctrl+o']), action: 'Toggle expand all tools' },
+      cells: {
+        keys: keycapSpans(['ctrl+o']),
+        action: isZh ? '全部展开/折叠工具输出' : 'Toggle expand all tools',
+      },
     },
     {
       id: 'tool-visibility',
-      cells: { keys: keycapSpans(['ctrl+shift+o']), action: 'Show or hide tool activity' },
+      cells: {
+        keys: keycapSpans(['ctrl+shift+o']),
+        action: isZh ? '显示或隐藏工具调用明细' : 'Show or hide tool activity',
+      },
     },
     {
       id: 'tool-display',
-      cells: { keys: keycapSpans(['alt+o']), action: 'Cycle tool display mode' },
+      cells: {
+        keys: keycapSpans(['alt+o']),
+        action: isZh ? '切换工具显示精简模式' : 'Cycle tool display mode',
+      },
     },
     {
       id: 'swarm',
-      cells: { keys: keycapSpans(['alt+s']), action: 'Toggle swarm board' },
+      cells: {
+        keys: keycapSpans(['alt+s']),
+        action: isZh ? '打开/关闭 Swarm 看板' : 'Toggle swarm board',
+      },
     },
     {
       id: 'retry',
-      cells: { keys: keycapSpans(['f5']), action: 'Retry failed turn' },
+      cells: { keys: keycapSpans(['f5']), action: isZh ? '重试失败轮次' : 'Retry failed turn' },
     },
     {
       id: 'history',
-      cells: { keys: keycapSpans(['up', 'down']), action: 'History or popup navigate' },
+      cells: {
+        keys: keycapSpans(['up', 'down']),
+        action: isZh ? '输入历史或浮层导航' : 'History or popup navigate',
+      },
     },
     {
       id: 'paste',
-      cells: { keys: keycapSpans(['ctrl+v']), action: 'Paste image, file path, or text' },
+      cells: {
+        keys: keycapSpans(['ctrl+v']),
+        action: isZh ? '粘贴图片、文件路径或文本' : 'Paste image, file path, or text',
+      },
     },
     {
       id: 'paste_raw',
-      cells: { keys: keycapSpans(['ctrl+shift+v', 'alt+v']), action: 'Paste raw text (no auto-attach)' },
+      cells: {
+        keys: keycapSpans(['ctrl+shift+v', 'alt+v']),
+        action: isZh ? '纯文本粘贴（不自动附加文件）' : 'Paste raw text (no auto-attach)',
+      },
     },
-    { id: 'undo', cells: { keys: keycapSpans(['ctrl+z']), action: 'Undo edit' } },
+    {
+      id: 'undo',
+      cells: { keys: keycapSpans(['ctrl+z']), action: isZh ? '撤销编辑' : 'Undo edit' },
+    },
     {
       id: 'approve',
-      cells: { keys: keycapSpans(['y', 'a', 'n']), action: 'Approve / Always / Deny' },
+      cells: {
+        keys: keycapSpans(['y', 'a', 'n']),
+        action: isZh ? '允许 / 始终允许 / 拒绝' : 'Approve / Always / Deny',
+      },
     },
     {
       id: 'esc',
-      cells: { keys: keycapSpans(['escape']), action: 'Close overlay / cancel' },
+      cells: {
+        keys: keycapSpans(['escape']),
+        action: isZh ? '关闭浮层 / 取消或停止' : 'Close overlay / cancel',
+      },
     },
     {
       id: 'ctrlc',
-      cells: { keys: keycapSpans(['ctrl+c']), action: 'Cancel / clear / exit (x2)' },
+      cells: {
+        keys: keycapSpans(['ctrl+c']),
+        action: isZh ? '中止 / 清空输入 / 连按两次退出' : 'Cancel / clear / exit (x2)',
+      },
     },
   ];
 
@@ -2291,7 +2426,9 @@ export function HelpOverlayView(props: HelpOverlayViewProps): JSX.Element {
   const commandRows: TableRow[] = commands.map(cmd => {
     const shortDesc =
       cmd.source === 'oma'
-        ? (SHORT_BUILTIN_COMMAND_DESC[cmd.name] ?? clampHelpDesc(cmd.description))
+        ? isZh
+          ? clampHelpDesc(cmd.description)
+          : (SHORT_BUILTIN_COMMAND_DESC[cmd.name] ?? clampHelpDesc(cmd.description))
         : clampHelpDesc(cmd.description, 22);
     const actionCell =
       cmd.source === 'oma'
@@ -2317,7 +2454,7 @@ export function HelpOverlayView(props: HelpOverlayViewProps): JSX.Element {
       id: 'cmd-swarm-board',
       cells: {
         keys: [{ t: '/swarm board', s: 'code' }],
-        action: 'Open swarm board',
+        action: isZh ? '打开 Swarm 看板' : 'Open swarm board',
       },
     });
   }
@@ -2329,7 +2466,7 @@ export function HelpOverlayView(props: HelpOverlayViewProps): JSX.Element {
       size="lg"
       modal
       role="omp.overlay.hotkeys"
-      head="Keyboard shortcuts"
+      head={isZh ? tr('picker.help.title') : 'Keyboard shortcuts'}
       icon="help"
       foot={
         <row key="actions" role="omp.actions" justify="end">
@@ -2340,30 +2477,38 @@ export function HelpOverlayView(props: HelpOverlayViewProps): JSX.Element {
             actions={{ click: 'close' }}
             onClick={() => onClose()}
           >
-            Close
+            {tr('common.close')}
           </button>
         </row>
       }
     >
       <col key="help-body" gap="md">
-        <section key="keys" head="Keyboard shortcuts" role="omp.hotkeys.group">
+        <section
+          key="keys"
+          head={isZh ? '快捷键' : 'Keyboard shortcuts'}
+          role="omp.hotkeys.group"
+        >
           <table
             key="tbl"
             role="omp.hotkeys.table"
             cols={[
-              { id: 'keys', head: 'Key' },
-              { id: 'action', head: 'Action', grow: 1, truncate: 'end' },
+              { id: 'keys', head: isZh ? '按键' : 'Key' },
+              { id: 'action', head: isZh ? '操作' : 'Action', grow: 1, truncate: 'end' },
             ]}
             rows={shortcutRows}
           />
         </section>
-        <section key="cmds" head="Slash commands" role="omp.hotkeys.group">
+        <section
+          key="cmds"
+          head={isZh ? '斜杠命令' : 'Slash commands'}
+          role="omp.hotkeys.group"
+        >
           <table
             key="tbl"
             role="omp.hotkeys.table"
             cols={[
-              { id: 'keys', head: 'Command' },
-              { id: 'action', head: 'Description', grow: 1, truncate: 'end' },
+              { id: 'keys', head: isZh ? '命令' : 'Command' },
+              { id: 'action', head: isZh ? '说明' : 'Description', grow: 1, truncate: 'end' },
             ]}
             rows={commandRows}
           />

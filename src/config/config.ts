@@ -2,12 +2,18 @@ import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { homedir as osHomedir } from 'node:os';
 import { dirname, join, posix, win32 } from 'node:path';
+import {
+  normalizeLocalePreference,
+  normalizeLocaleTag,
+  type LocalePreference,
+} from '../i18n';
 
 export type ToolDisplayMode = 'all' | 'compact' | 'hidden';
 export type TodoProvider = 'off' | 'mcp' | 'native';
 export type QueuedMessageBehavior = 'queue' | 'steer';
 
 export interface OmaUiConfig {
+  readonly locale: LocalePreference;
   readonly auto_collapse_thought: boolean;
   readonly collapse_compacted: boolean;
   readonly tool_display: ToolDisplayMode;
@@ -41,6 +47,7 @@ export const DEFAULT_CONFIG: OmaConfig = Object.freeze({
   default_mode: '',
   recent_models: Object.freeze([]) as unknown as string[],
   ui: Object.freeze({
+    locale: 'auto' as LocalePreference,
     auto_collapse_thought: true,
     collapse_compacted: true,
     tool_display: 'all' as ToolDisplayMode,
@@ -89,6 +96,7 @@ const KNOWN_TOP_KEYS = new Set([
 ]);
 
 const KNOWN_UI_KEYS = new Set([
+  'locale',
   'auto_collapse_thought',
   'collapse_compacted',
   'tool_display',
@@ -476,6 +484,24 @@ export function parseConfigToml(tomlText: string): ParseConfigResult {
         return DEFAULT_CONFIG.ui.queued_messages;
       })();
 
+  const rawLocale = readStringField(
+    uiTable,
+    'locale',
+    DEFAULT_CONFIG.ui.locale,
+    warnings,
+    'ui.',
+  ).trim();
+  const locale: LocalePreference =
+    rawLocale === '' || rawLocale.toLowerCase() === 'auto'
+      ? 'auto'
+      : (normalizeLocaleTag(rawLocale) ??
+        (() => {
+          warnings.push(
+            `ui.locale: unrecognized value "${rawLocale}" (expected auto|en|zh-CN), using "${DEFAULT_CONFIG.ui.locale}"`,
+          );
+          return DEFAULT_CONFIG.ui.locale;
+        })());
+
   const config: OmaConfig = {
     agy_bin,
     default_model,
@@ -483,6 +509,7 @@ export function parseConfigToml(tomlText: string): ParseConfigResult {
     default_mode,
     recent_models,
     ui: {
+      locale,
       auto_collapse_thought: readBooleanField(
         uiTable,
         'auto_collapse_thought',
@@ -642,6 +669,7 @@ function normalizeConfigForSave(config: OmaConfig): OmaConfig {
     default_mode: (config.default_mode ?? '').trim(),
     recent_models: normalizeRecentModels(config.recent_models, MAX_RECENT_MODELS),
     ui: {
+      locale: normalizeLocalePreference(config.ui?.locale),
       auto_collapse_thought: Boolean(config.ui.auto_collapse_thought),
       collapse_compacted:
         typeof config.ui?.collapse_compacted === 'boolean'
@@ -676,6 +704,7 @@ export function formatConfigToml(config: OmaConfig): string {
     `recent_models = ${formatTomlStringArray(norm.recent_models)}`,
     '',
     '[ui]',
+    `locale = ${formatTomlString(norm.ui.locale)}`,
     `auto_collapse_thought = ${String(norm.ui.auto_collapse_thought)}`,
     `collapse_compacted = ${String(norm.ui.collapse_compacted)}`,
     `tool_display = ${formatTomlString(norm.ui.tool_display)}`,

@@ -163,16 +163,11 @@ function resolveOrchestratorRoleSpec(
   }
 
   const parsed = parseOrchestratorModelSpec(rawSpec);
-  const fallback =
-    role === "planner"
-      ? inferOrchestratorDefaultPlannerModel(controls.currentModelId) ?? {
-          modelId: "gemini-4-carbon",
-          modelName: "Gemini 4 Carbon",
-        }
-      : inferOrchestratorDefaultExecutorModel(controls.currentModelId) ?? {
-          modelId: "gemini-4-hydrogen",
-          modelName: "Gemini 4 Hydrogen",
-        };
+  const fallback = resolveOrchestratorDefaultRoleModel(
+    role,
+    controls.currentModelId,
+    nonOrch,
+  );
   const targetName = parsed?.modelName ?? fallback.modelName;
   const targetLower = targetName.toLowerCase();
   const matched =
@@ -296,6 +291,42 @@ export function inferOrchestratorDefaultExecutorModel(
 }
 
 /**
+ * 按账号当前可用模型目录动态解析 Orchestrator 角色默认模型（agy 1.5.28+ 企业/Vertex AI 账号
+ * 管理员可能禁用默认模型，此时按推荐顺序回退到首个可用模型）。
+ */
+export function resolveOrchestratorDefaultRoleModel(
+  role: "planner" | "executor",
+  orchestratorModelId: string | null | undefined,
+  availableModels: readonly ConfigOptionChoice[],
+): { readonly modelId: string; readonly modelName: string } {
+  const nonOrch = availableModels.filter((c) => !isOrchestratorModelId(c.value));
+  const preferred =
+    role === "planner"
+      ? inferOrchestratorDefaultPlannerModel(orchestratorModelId) ?? {
+          modelId: "gemini-4-carbon",
+          modelName: "Gemini 4 Carbon",
+        }
+      : inferOrchestratorDefaultExecutorModel(orchestratorModelId) ?? {
+          modelId: "gemini-4-hydrogen",
+          modelName: "Gemini 4 Hydrogen",
+        };
+  if (nonOrch.length === 0) {
+    return preferred;
+  }
+  const exactPreferred = nonOrch.find(
+    (c) =>
+      c.value.toLowerCase() === preferred.modelId.toLowerCase() ||
+      c.name.toLowerCase() === preferred.modelName.toLowerCase(),
+  );
+  if (exactPreferred) {
+    return { modelId: exactPreferred.value, modelName: exactPreferred.name };
+  }
+  const ranked = filterOrchestratorRoleModels(role, nonOrch);
+  const first = ranked[0]!;
+  return { modelId: first.value, modelName: first.name };
+}
+
+/**
  * 根据选定的 Planner 模型名/ID 映射到 ACP 服务端提供的对应 Orchestrator 变体 ID：
  * - Neon -> `gemini-pro-orchestrator-neon`
  * - Argon -> `gemini-pro-orchestrator-argon`
@@ -362,12 +393,12 @@ export function resolveOrchestratorRoleThoughtLevels(
         c.value.toLowerCase() === custom.toLowerCase(),
     );
     underlyingModelId = matched?.value ?? custom;
-  } else if (role === "planner") {
-    underlyingModelId =
-      inferOrchestratorDefaultPlannerModel(controls.currentModelId)?.modelId ??
-      "gemini-4-carbon";
   } else {
-    underlyingModelId = "gemini-4-hydrogen";
+    underlyingModelId = resolveOrchestratorDefaultRoleModel(
+      role,
+      controls.currentModelId,
+      controls.availableModels,
+    ).modelId;
   }
   return resolveThoughtLevelsForModel(underlyingModelId, controls, cachedByModel);
 }

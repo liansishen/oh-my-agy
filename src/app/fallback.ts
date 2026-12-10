@@ -27,6 +27,11 @@ import {
   type SessionUpdateParams,
 } from '../acp/protocol';
 import {
+  normalizeLocalePreference,
+  type LocalePreference,
+  type SupportedLocale,
+} from '../i18n';
+import {
   loadSessionPreview,
   parseSessionAnchorJson,
   type PersistedSessionTodoState,
@@ -48,6 +53,7 @@ export interface CliOptions {
   mode?: string;
   addDirs: string[];
   agyBin?: string;
+  locale?: LocalePreference;
   plain: boolean;
   noFallback: boolean;
   version: boolean;
@@ -212,6 +218,12 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
       case '--agy-bin': {
         const [val, nextIdx] = takeValue(flag, inlineValue, i);
         options.agyBin = val;
+        i = nextIdx;
+        break;
+      }
+      case '--locale': {
+        const [val, nextIdx] = takeValue(flag, inlineValue, i);
+        options.locale = normalizeLocalePreference(val);
         i = nextIdx;
         break;
       }
@@ -386,7 +398,33 @@ export function formatVersionText(): string {
   return `oma ${OMA_VERSION} (${runtime}, ${process.platform}-${process.arch})`;
 }
 
-export function formatHelpText(): string {
+export function formatHelpText(locale: SupportedLocale = 'en'): string {
+  if (locale === 'zh-CN') {
+    return [
+      '用法: oma [参数] [初始提示词...]',
+      '      oma update [--check] [--force] [--version <tag>]',
+      '',
+      '子命令:',
+      '  update                      检查并从 GitHub 安装最新版本的 oma',
+      '',
+      '参数:',
+      '  -c, --continue              继续当前目录下的最近一次会话',
+      '  -r, --resume <id|file>      通过会话 ID 或 oma 锚点 JSON 文件恢复会话（别名: --conversation）',
+      '      --restore <id|file>     --resume 的别名（兼容 Tern 会话恢复插件）',
+      '      --fork <id|file>        通过 ACP session/fork 分叉会话（旧版 agy 回退加载原会话）',
+      '      --sessions              启动后立即打开 /resume 会话选择器',
+      '      --model <model>         初始模型（基础名或带思考深度后缀的完整 ID）',
+      '      --thought <level>       初始思考深度（low|medium|high|xhigh|max；别名: --effort）',
+      '      --mode <mode>           初始权限模式（default|accept-edits|auto|plan）',
+      '      --add-dir <dir>         添加额外的工作区目录（可重复指定）',
+      '      --agy-bin <path>        指定 agy 可执行文件路径（默认从 PATH 查找）',
+      '      --locale <tag>          设置界面语言（auto|en|zh-CN）',
+      '      --plain                 强制使用纯文本交互 REPL 模式（不启用 TSP）',
+      '      --no-fallback           不在 Tern 中时直接失败，不回退到原生 agy',
+      '  -v, --version               输出 oma 版本与构建信息',
+      '  -h, --help                  显示此帮助信息',
+    ].join('\n');
+  }
   return [
     'Usage: oma [flags] [initial prompt...]',
     '       oma update [--check] [--force] [--version <tag>]',
@@ -405,6 +443,7 @@ export function formatHelpText(): string {
     '      --mode <mode>           Initial permission mode (default|accept-edits|auto|plan)',
     '      --add-dir <dir>         Add extra workspace directory (repeatable)',
     '      --agy-bin <path>        Override agy executable path (default: agy from PATH)',
+    '      --locale <tag>          Override interface language (auto|en|zh-CN)',
     '      --plain                 Force plain text line-based REPL mode (no TSP)',
     '      --no-fallback           Fail instead of falling back to native agy outside Tern',
     '  -v, --version               Print oma version and build info',

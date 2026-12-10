@@ -1,4 +1,5 @@
 import type { EditEvent, JSX, MenuEntry, SpanData, UndoEvent } from '@stencil-hq/tern';
+import { createTranslator, type SupportedLocale } from '../i18n';
 import {
   countPlanReviewComments,
   getPlanReviewDocComments,
@@ -38,6 +39,7 @@ export interface PlanReviewCallbacks {
 }
 
 export interface PlanReviewViewProps {
+  readonly locale?: SupportedLocale;
   readonly planReview: PlanReviewOverlayState;
   readonly approvalChoices: readonly PlanReviewChoice[];
   readonly modelOptions: readonly PlanReviewModelOption[];
@@ -57,7 +59,9 @@ function renderHint(keys: readonly (readonly string[])[], label: string, key: st
 }
 
 export function PlanReviewView(props: PlanReviewViewProps): JSX.Element {
-  const { planReview, approvalChoices, modelOptions, supportsDoc, callbacks } = props;
+  const { locale = 'en', planReview, approvalChoices, modelOptions, supportsDoc, callbacks } = props;
+  const isZh = locale === 'zh-CN';
+  const tr = createTranslator(locale);
   const title = getPlanReviewTitle(planReview);
   const commentCount = countPlanReviewComments(planReview);
   const sidebarShown = isPlanReviewSidebarShown(planReview);
@@ -67,9 +71,11 @@ export function PlanReviewView(props: PlanReviewViewProps): JSX.Element {
   const docJump = getPlanReviewDocJump(planReview);
 
   const metaParts: string[] = [planReview.artifactName];
-  if (planReview.edited) metaParts.push('edited');
+  if (planReview.edited) metaParts.push(isZh ? '已编辑' : 'edited');
   if (commentCount > 0) {
-    metaParts.push(`${commentCount} comment${commentCount === 1 ? '' : 's'}`);
+    metaParts.push(
+      isZh ? `${commentCount} 条批注` : `${commentCount} comment${commentCount === 1 ? '' : 's'}`,
+    );
   }
   const headMeta: readonly SpanData[] = [{ s: 'muted', t: metaParts.join(' · ') }];
 
@@ -172,21 +178,23 @@ export function PlanReviewView(props: PlanReviewViewProps): JSX.Element {
           {
             s: 'accent strong',
             t: planReview.committedLabel
-              ? `${planReview.committedLabel} — submitting…`
-              : 'Submitting…',
+              ? isZh
+                ? `${planReview.committedLabel} — 提交中…`
+                : `${planReview.committedLabel} — submitting…`
+              : tr('plan.submitting'),
           },
         ]}
       />,
       <text
         key="submittingHint"
         wrap="word"
-        spans={[{ s: 'muted', t: 'Applying your selection…' }]}
+        spans={[{ s: 'muted', t: tr('plan.applying') }]}
       />,
     );
   } else if (planReview.saving !== null) {
     footerElements.push(
       <row key="save" gap="sm" align="center">
-        <text spans={[{ s: 'muted', t: 'Save to' }]} />
+        <text spans={[{ s: 'muted', t: tr('plan.saveTo') }]} />
         <input
           key="input"
           text={planReview.saving.pathDraft}
@@ -196,12 +204,12 @@ export function PlanReviewView(props: PlanReviewViewProps): JSX.Element {
         />
         <button
           key="confirm"
-          text="Save"
+          text={tr('common.save')}
           variant="primary"
           keys={['enter']}
           onClick={callbacks.onConfirmSave}
         />
-        <button key="back" text="Back" keys={['esc']} onClick={callbacks.onCancelSave} />
+        <button key="back" text={tr('common.back')} keys={['esc']} onClick={callbacks.onCancelSave} />
       </row>,
     );
     if (planReview.saving.error) {
@@ -216,7 +224,7 @@ export function PlanReviewView(props: PlanReviewViewProps): JSX.Element {
           <buttons key="approve" role="omp.plan.approve" variant="split">
             <button
               key="main"
-              text={hasFeedback ? 'Refine' : 'Approve'}
+              text={hasFeedback ? tr('plan.refine') : tr('plan.approve')}
               variant="primary"
               keys={['enter']}
               onClick={() => {
@@ -232,7 +240,7 @@ export function PlanReviewView(props: PlanReviewViewProps): JSX.Element {
                 key="more"
                 trigger="primary"
                 icon="chev"
-                title="Approve options"
+                title={isZh ? '批准选项' : 'Approve options'}
                 align="start"
                 items={approveMenuItems}
                 onAction={approveMenuHandlers}
@@ -246,17 +254,17 @@ export function PlanReviewView(props: PlanReviewViewProps): JSX.Element {
             role="omp.plan.model"
             text={activeModel.label}
             caret
-            title="Model that executes the plan"
+            title={isZh ? '执行该计划的模型' : 'Model that executes the plan'}
             items={modelMenuItems}
             onAction={modelMenuHandlers}
           />
         )}
         <spacer grow={1} />
-        <button key="save" role="omp.btn" text="Save" onClick={callbacks.onOpenSave} />
+        <button key="save" role="omp.btn" text={tr('common.save')} onClick={callbacks.onOpenSave} />
         <button
           key="cancel"
           role="omp.btn"
-          text={planReview.kind === 'plan_review' ? 'Cancel' : 'Close'}
+          text={planReview.kind === 'plan_review' ? tr('common.cancel') : tr('common.close')}
           keys={['esc']}
           onClick={callbacks.onCancel}
         />
@@ -265,19 +273,19 @@ export function PlanReviewView(props: PlanReviewViewProps): JSX.Element {
 
     const hintNodes: JSX.Element[] = [];
     if (planReview.kind === 'plan_review' && modelOptions.length >= 2) {
-      hintNodes.push(renderHint([['left'], ['right']], 'model', 'model'));
+      hintNodes.push(renderHint([['left'], ['right']], isZh ? '切换模型' : 'model', 'model'));
     }
     if (sidebarShown) {
-      hintNodes.push(renderHint([['up'], ['down']], 'section', 'section'));
-      hintNodes.push(renderHint([['d']], 'delete section', 'delete'));
+      hintNodes.push(renderHint([['up'], ['down']], isZh ? '章节' : 'section', 'section'));
+      hintNodes.push(renderHint([['d']], isZh ? '删除章节' : 'delete section', 'delete'));
     }
     if (planReview.undoStack.length > 0) {
-      hintNodes.push(renderHint([['u']], 'undo', 'undo'));
+      hintNodes.push(renderHint([['u']], isZh ? '撤销' : 'undo', 'undo'));
     }
     if (supportsDoc) {
       hintNodes.push(
-        renderHint([], 'double-click to edit', 'docEditHint'),
-        renderHint([], 'select text to comment', 'docCommentHint'),
+        renderHint([], isZh ? '双击编辑' : 'double-click to edit', 'docEditHint'),
+        renderHint([], isZh ? '选中文本可批注' : 'select text to comment', 'docCommentHint'),
       );
     }
     if (planReview.statusMessage) {

@@ -33,7 +33,7 @@ curl -fsSL https://raw.githubusercontent.com/liansishen/oh-my-agy/main/scripts/i
 默认安装到 `~/.local/bin/oma`（以 `root` 运行且存在 `/usr/local/bin` 时自动创建 `/usr/local/bin/oma` 软链接）；若检测到 `tern`，自动安装 `oma-reopen` 插件。
 
 > **安装脚本可选环境变量**：
-> - `OMA_VERSION`：指定版本（如 `v0.5.1`，默认 `latest`）
+> - `OMA_VERSION`：指定版本（如 `v0.5.2`，默认 `latest`）
 > - `OMA_INSTALL_DIR`：自定义安装目录
 > - `OMA_SKIP_PLUGIN=1`：跳过自动安装 `oma-reopen` Tern 插件
 > - `OMA_REPO`：自定义 GitHub 仓库（默认 `liansishen/oh-my-agy`）
@@ -49,7 +49,7 @@ oma update --check
 
 # 强制重装或切换到指定版本
 oma update --force
-oma update --version v0.5.1
+oma update --version v0.5.2
 ```
 
 ## 核心特性
@@ -68,7 +68,8 @@ oma update --version v0.5.1
   - **512k 上下文进度条校准**：将 Antigravity 模型上下文窗口进度条上限精准校准为 `512k`（匹配实际模型上下文容量），保证 `/context` 与底部 Meter 占比读数准确；
   - **`agy 1.5.21–1.5.25` ACP 对齐与大对话稳定性**：支持版本化技能目录、优先通过 `agy usage --json` 获取账户配额、支持标准 ACP `session/fork` 独立分叉会话与活跃会话 `-32002` 恢复、展示 `autoReview` 自动审批与升级原因徽标，并通过有界尾窗流式读取与空输出 `schedule` 收敛保障数 GB 级会话稳定运行；
   - **原生 Plan Review 审阅面板与 `/artifact` 入口（`omp.overlay.planReview`）**：自动捕获单模型与 Orchestrator 在 `plan` 模式下完成落盘的计划制品并在回合结束时弹出审阅面板，内置左侧目录导航、Tern 原生 `<doc>` 双击原地编辑与划词边栏批注、分裂式 `Approve / Refine` 按钮（支持恢复进入 `plan` 前模式与切换执行模型）、`Save` 另存与 `Esc` 草稿保留，并可通过 `/artifact`（`/review`）随时重开或切换多份会话制品；
-  - **增强粘贴（OSC 5522）、多模态附件与 `agy 1.5.26–1.5.27` ACP 对齐**：支持 OSC 5522 流式图片传输、跨平台（含 WSL/SSH）多格式剪贴板图片识别、大段粘贴折叠与附件加载胶囊；支持音频、视频与 PDF 多模态提示块；适配 `agy 1.5.26–1.5.27` 的 ACP HTTP MCP 能力探测与 `eagerMcpServers`、`oma_todo` 工具重命名与延迟 `call_mcp_tool` 兼容、Windows 双斜杠 `file://C:/` 盘符 URI 标准化以及统一 Diff hunk 内 `--`/`++` 行号统计修复；
+  - **增强粘贴（OSC 5522）、多模态附件与 `agy 1.5.26–1.5.28` ACP 对齐**：支持 OSC 5522 流式图片传输、跨平台（含 WSL/SSH）多格式剪贴板图片识别、大段粘贴折叠与附件加载胶囊；支持音频、视频与 PDF 多模态提示块；适配 `agy 1.5.26–1.5.28` 的 ACP HTTP MCP 能力探测与 `eagerMcpServers`、`oma_todo` 工具重命名与延迟 `call_mcp_tool` 兼容、`usageIndicators` 状态栏配额/重置时间/上下文指标、按轮次 `messageId` 对话分叉与 `agy login` 认证切换，以及 Windows 双斜杠 `file://C:/` 盘符 URI 标准化和 Diff hunk 行号统计修复；
+  - **中英文双语国际化支持（`en` / `zh-CN`）**：支持通过 `ui.locale`（`auto` / `en` / `zh-CN`，默认 `auto`）、`--locale <tag>` 启动参数以及 Tern TSP `locale` 协议事件与系统语言环境（`LC_ALL`/`LC_MESSAGES`/`LANG`）自动检测并实时切换界面语言，全面覆盖 Composer、设置面板、斜杠命令补全与全部浮层弹窗，并同步提供 [oma-reopen](plugins/oma-reopen/plugin.toml) 插件中文元数据；
   - **光标下方 `/` 与 `@` 智能补全 & 全量命令**：支持带空格、逗号与前导 `@` 路径的统一 `@"..."` 文件引用解析，覆盖 `/artifact`（`/review`）、`/todo`、`/resume`、`/git`、`/jobs`（`/tasks`）、`/settings`（`/config`）、`/permissions`、`/status`、`/context`、`/usage`、`/mcp`、`/plugins`、`/skills`、`/agents`、`/model`、`/thought`、`/thinking`、`/mode`、`/new`、`/export`、`/copy`、`/login`、`/logout`、`/log`、`/compact`、`/help`、`/quit`；
   - **可靠的后台任务收敛、完成门控与终端光标抑制**：精准收敛 Timer、Cron、后台任务与 `manage_task` 状态，将 HUD `jobs` 计数与独立子代理严格解耦；后台执行结束后等待 `transcript.jsonl` 权威 `planner_final` 才发出 `OSC 7501 state=done`；双锁 + 节流重申 `DECTCEM` 消除 Windows ConPTY 下孤立光标。
 - **跨平台单文件分发**：通过 `bun build --compile` 打包为 Windows / Linux / macOS 独立单可执行文件，零外部运行时依赖。

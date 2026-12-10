@@ -538,7 +538,7 @@ export class AcpClient {
   ): Promise<InitializeResult> {
     const req: InitializeParams = {
       protocolVersion: params?.protocolVersion ?? 1,
-      clientInfo: params?.clientInfo ?? { name: "oma", version: "0.5.1" },
+      clientInfo: params?.clientInfo ?? { name: "oma", version: "0.5.2" },
       clientCapabilities: params?.clientCapabilities ?? {},
       ...(params?._meta ? { _meta: params._meta } : {}),
     };
@@ -666,13 +666,44 @@ export class AcpClient {
     sessionId: string;
     cwd: string;
     mcpServers?: McpServerConfig[];
+    messageId?: string;
     _meta?: Record<string, unknown>;
   }): Promise<SessionForkResult> {
+    const trimmedMessageId = params.messageId?.trim();
+    let meta = params._meta ? { ...params._meta } : undefined;
+    if (trimmedMessageId) {
+      const baseMeta = meta ?? {};
+      const existingJetbrains =
+        baseMeta["jetbrains"] && typeof baseMeta["jetbrains"] === "object"
+          ? (baseMeta["jetbrains"] as Record<string, unknown>)
+          : {};
+      const existingAir =
+        existingJetbrains["air"] && typeof existingJetbrains["air"] === "object"
+          ? (existingJetbrains["air"] as Record<string, unknown>)
+          : {};
+      const existingFork =
+        existingAir["fork"] && typeof existingAir["fork"] === "object"
+          ? (existingAir["fork"] as Record<string, unknown>)
+          : {};
+      meta = {
+        ...baseMeta,
+        jetbrains: {
+          ...existingJetbrains,
+          air: {
+            ...existingAir,
+            fork: {
+              ...existingFork,
+              messageId: trimmedMessageId,
+            },
+          },
+        },
+      };
+    }
     const res = await this.request<SessionForkResult>("session/fork", {
       sessionId: params.sessionId,
       cwd: params.cwd,
       mcpServers: params.mcpServers ?? [],
-      ...(params._meta ? { _meta: params._meta } : {}),
+      ...(meta ? { _meta: meta } : {}),
     });
     if (res?.sessionId) {
       this.activeSessionId = res.sessionId;

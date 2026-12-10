@@ -1,4 +1,5 @@
 import type { EditEvent, JSX, SpanData, Tone, UndoEvent } from '@stencil-hq/tern';
+import { createTranslator, type SupportedLocale } from '../i18n';
 import {
   buildGitSidebarEntries,
   gitFileKey,
@@ -43,6 +44,7 @@ export interface GitOverlayCallbacks {
 }
 
 export interface GitOverlayViewProps {
+  readonly locale?: SupportedLocale;
   readonly git: GitOverlayState;
   readonly callbacks: GitOverlayCallbacks;
 }
@@ -236,7 +238,9 @@ function renderFileList(
  *     over HEAD commit's changed files
  */
 export function GitOverlayView(props: GitOverlayViewProps): JSX.Element {
-  const { git, callbacks } = props;
+  const { locale = 'en', git, callbacks } = props;
+  const isZh = locale === 'zh-CN';
+  const tr = createTranslator(locale);
   const snap = git.snapshot;
   const selectedFile = findSelectedFile(git);
 
@@ -283,10 +287,17 @@ export function GitOverlayView(props: GitOverlayViewProps): JSX.Element {
       }
       const scope =
         selectedFile.area === 'staged'
-          ? { text: 'Staged', tone: 'success' as const }
+          ? { text: isZh ? '已暂存' : 'Staged', tone: 'success' as const }
           : selectedFile.area === 'unstaged'
             ? {
-                text: selectedFile.kind === 'untracked' ? 'Untracked' : 'Unstaged',
+                text:
+                  selectedFile.kind === 'untracked'
+                    ? isZh
+                      ? '未跟踪'
+                      : 'Untracked'
+                    : isZh
+                      ? '未暂存'
+                      : 'Unstaged',
                 tone: 'warning' as const,
               }
             : { text: snap?.headCommit?.shortSha ?? 'commit', tone: 'accent' as const };
@@ -609,7 +620,7 @@ export function GitOverlayView(props: GitOverlayViewProps): JSX.Element {
             key="input"
             text={git.commitSummary}
             cursor={git.commitSummary.length}
-            placeholder="Summary (press c to edit)"
+            placeholder={isZh ? '提交摘要（按 c 编辑）' : 'Summary (press c to edit)'}
             grow={1}
             onEdit={ev => callbacks.onSummaryEdit(ev)}
             onUndo={ev => callbacks.onSummaryUndo(ev)}
@@ -628,7 +639,7 @@ export function GitOverlayView(props: GitOverlayViewProps): JSX.Element {
           role={git.focusedField === 'description' ? 'omp.app.git.body.on' : 'omp.app.git.body'}
           text={git.commitBody}
           cursor={git.commitBody.length}
-          placeholder="Description (optional)"
+          placeholder={isZh ? '详细说明（可选）' : 'Description (optional)'}
           maxLines={4}
           onEdit={ev => callbacks.onBodyEdit(ev)}
           onUndo={ev => callbacks.onBodyUndo(ev)}
@@ -640,12 +651,12 @@ export function GitOverlayView(props: GitOverlayViewProps): JSX.Element {
             role={git.commitAmend ? 'omp.app.git.toggle.set' : 'omp.app.git.toggle'}
             gap="xs"
             align="center"
-            title="Amend the previous commit"
+            title={isZh ? '修正上一次提交 (amend)' : 'Amend the previous commit'}
             actions={{ click: 'git.amend' }}
             onClick={() => callbacks.onToggleAmend()}
           >
             <icon key="ic" name={git.commitAmend ? 'check' : 'commit'} />
-            <text key="lbl" text="Amend" />
+            <text key="lbl" text={isZh ? '修正提交' : 'Amend'} />
           </row>
           <button
             key="commit-btn"
@@ -655,12 +666,20 @@ export function GitOverlayView(props: GitOverlayViewProps): JSX.Element {
             disabled={!canCommit}
             title={
               !hasChanges
-                ? 'Nothing to commit'
+                ? isZh
+                  ? '没有可提交的更改'
+                  : 'Nothing to commit'
                 : !summaryTrim && !git.commitAmend
-                  ? 'Write a summary line first'
+                  ? isZh
+                    ? '请先填写提交摘要'
+                    : 'Write a summary line first'
                   : stagedCount > 0
-                    ? 'Commit staged changes'
-                    : 'Stage all changes and commit'
+                    ? isZh
+                      ? '提交已暂存更改'
+                      : 'Commit staged changes'
+                    : isZh
+                      ? '暂存全部更改并提交'
+                      : 'Stage all changes and commit'
             }
             actions={{ click: 'git.commit' }}
             onClick={() => {
@@ -681,7 +700,12 @@ export function GitOverlayView(props: GitOverlayViewProps): JSX.Element {
           <text
             key="empty"
             role="omp.app.git.empty"
-            spans={[{ t: git.loading ? 'Loading…' : 'No repository data', s: 'muted' }]}
+            spans={[
+              {
+                t: git.loading ? tr('common.loading') : isZh ? '暂无仓库数据' : 'No repository data',
+                s: 'muted',
+              },
+            ]}
           />
         </col>
       );
@@ -695,7 +719,7 @@ export function GitOverlayView(props: GitOverlayViewProps): JSX.Element {
             <text
               key="empty"
               role="omp.app.git.empty"
-              spans={[{ t: 'No commits yet', s: 'muted' }]}
+              spans={[{ t: isZh ? '尚无提交记录' : 'No commits yet', s: 'muted' }]}
             />
           </col>
         );
@@ -789,7 +813,7 @@ export function GitOverlayView(props: GitOverlayViewProps): JSX.Element {
               entries,
               git.selectedFileKey,
               git.sidebarStyle,
-              'No files in HEAD commit',
+              isZh ? 'HEAD 提交中没有变更文件' : 'No files in HEAD commit',
               callbacks,
             )}
           </col>
@@ -805,10 +829,17 @@ export function GitOverlayView(props: GitOverlayViewProps): JSX.Element {
             <text
               key="cnt"
               spans={[
-                { t: `${totalChanges} change${totalChanges === 1 ? '' : 's'}`, s: 'strong' },
+                {
+                  t: isZh
+                    ? `${totalChanges} 项更改`
+                    : `${totalChanges} change${totalChanges === 1 ? '' : 's'}`,
+                  s: 'strong',
+                },
               ]}
             />
-            {snap.branch ? <text key="on" spans={[{ t: 'on', s: 'muted' }]} /> : null}
+            {snap.branch ? (
+              <text key="on" spans={[{ t: isZh ? '位于' : 'on', s: 'muted' }]} />
+            ) : null}
             {snap.branch ? (
               <text
                 key="branch"
