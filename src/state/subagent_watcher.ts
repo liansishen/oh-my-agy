@@ -18,6 +18,22 @@ import {
   type TranscriptPathOptions,
 } from './session_metrics';
 
+export function stripAnsiSequences(text: string): string {
+  return text.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '');
+}
+
+export function cleanTerminalLine(raw: string): string {
+  const parts = raw.split('\r');
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const cleaned = stripAnsiSequences(parts[i]!)
+      .replace(/[\x00-\x1f\x7f]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (cleaned) return cleaned;
+  }
+  return '';
+}
+
 export function normalizeLocalLogPath(raw: string | undefined): string | undefined {
   if (!raw) return undefined;
   let trimmed = raw.trim();
@@ -1153,7 +1169,7 @@ export class SubagentActivityWatcher {
       }
       const cleaned: string[] = [];
       for (const rawLine of text.split(/\r?\n/)) {
-        const single = rawLine.replace(/[\x00-\x1f\x7f]+/g, ' ').trim();
+        const single = cleanTerminalLine(rawLine);
         if (single) cleaned.push(single);
       }
       nextLines = cleaned.slice(-MAX_JOB_LOG_LINES);

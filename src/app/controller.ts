@@ -204,9 +204,13 @@ import {
   type SubagentEntry,
 } from '../state/transcript';
 import {
+  buildJobLines,
+  extractJobLogPath,
+  sameJobLines,
+} from '../state/job_lines';
+import {
   buildTapeView,
   buildTraySnapshot,
-  extractJobLogPath,
   formatTrayModelLabel,
   TrayMemory,
   type TrayAgentItem,
@@ -254,7 +258,11 @@ import {
   getSwarmBeeAssets,
   WELCOME_LOGO_STYLESHEET,
 } from '../ui/assets';
-import { ENABLE_SWARM_ORBIT_FX, resolveOrbitSwarmBees } from '../ui/ComposerView';
+import {
+  ENABLE_SWARM_ORBIT_FX,
+  resolveOrbitSwarmBees,
+  resolveStreamingWorkingPhase,
+} from '../ui/ComposerView';
 import { computePickerData } from '../ui/PickerView';
 import { RenderScheduler } from '../ui/scheduler';
 import { computeSettingsData, SETTINGS_PAGES } from '../ui/SettingsView';
@@ -876,6 +884,7 @@ export class AppController {
   #backgroundDoneTimer: ReturnType<typeof setTimeout> | undefined = undefined;
   #toolWatchTimer: ReturnType<typeof setInterval> | undefined = undefined;
   #lastWatchedRunningJobs = -1;
+  #lastWatchedWorkingLabel: string | undefined = undefined;
   #trayMemory = new TrayMemory();
   #subagentWatcher: SubagentActivityWatcher;
   #tapeTimer: ReturnType<typeof setInterval> | undefined = undefined;
@@ -983,6 +992,7 @@ export class AppController {
       hour12: this.session.caps.hour12,
       supportsAside: this.session.caps.features.includes('aside'),
       supportsTray: this.session.caps.features.includes('tray'),
+      supportsJobs: this.session.caps.features.includes('jobs'),
       supportsPrefs:
         this.session.caps.kinds.length === 0 || this.session.caps.kinds.includes('prefs'),
       welcomeLogoBlobId: initialWelcomeLogoBlobId,
@@ -3023,9 +3033,11 @@ export class AppController {
     }
     if (event.ev === 'features') {
       const nextSupportsTray = event.features.includes('tray');
+      const nextSupportsJobs = event.features.includes('jobs');
       this.store.setSupportsAside(event.features.includes('aside'));
       this.store.setSupportsTray(nextSupportsTray);
-      if (!nextSupportsTray) {
+      this.store.setSupportsJobs(nextSupportsJobs);
+      if (!nextSupportsTray && !nextSupportsJobs) {
         this.#subagentWatcher.reset();
       }
       this.store.setWelcomeLogoBlobId(
@@ -6709,60 +6721,72 @@ export class AppController {
     }
   }
 
-  #refreshTray(scheduleRender = true): boolean {
-    const state = this.store.getState();
-    if (!state.supportsTray) {
-      if (state.traySnapshot !== null) {
-        this.store.setTraySnapshot(null);
-      }
-      if (state.tapeOpen) {
-        this.#closeTape(false);
-      }
-      return false;
-    }
-
-    const turns = this.store.transcript.turns;
-    const jobs = this.store.transcript.getBackgroundJobsSnapshot();
+  #collectJobLogPaths(): Map<string, string> {
     const jobLogPaths = new Map<string, string>();
     for (const rec of this.#metricsTracker.getTranscriptBackgroundTasks()) {
       if (rec.logPath) {
         jobLogPaths.set(rec.taskId, rec.logPath);
       }
     }
+    return jobLogPaths;
+  }
 
-    const convTargets = new Map<string, boolean>();
-    const setConvTarget = (conversationId: string | undefined, active: boolean): void => {
-      if (!conversationId) return;
-      const prev = convTargets.get(conversationId) ?? false;
-      convTargets.set(conversationId, prev || active);
-    };
-
-    if (state.swarmSnapshot) {
-      const isSwarmActive = state.swarmSnapshot.isSwarmActive;
-      for (const member of state.swarmSnapshot.members) {
-        if (member.role === 'coordinator' || member.name === 'coordinator') continue;
-        setConvTarget(
-          member.conversationId,
-          member.status === 'working' || (member.status === 'waiting' && isSwarmActive),
-        );
+  #refreshTray(scheduleRender = true): boolean {
+    const state = this.store.getState();
+    if (!state.supportsTray && !state.supportsJobs) {
+      if (state.traySnapshot !== null) {
+        this.store.setTraySnapshot(null);
       }
-    }
-    for (const turn of turns) {
-      for (const ag of turn.agents) {
-        if (ag.kind !== 'subagent') continue;
-        setConvTarget(ag.conversationId, ag.status === 'running' || ag.status === 'pending');
+      if (state.tapeOpen) {
+        this.#closeTape(false);
       }
-    }
-    for (const job of jobs.all) {
-      if (job.agentKind === 'subagent') {
-        setConvTarget(job.conversationId, job.status === 'running');
+      if (state.jobLines.length > 0) {
+        this.store.setJobLines([]);
       }
+      return false;
     }
 
-    const watchedConversations: WatchedConversationTarget[] = Array.from(
-      convTargets.entries(),
-      ([conversationId, active]) => ({ conversationId, active }),
-    );
+    const turns = this.store.transcript.turns;
+    const jobs = this.store.transcript.getBackgroundJobsSnapshot();
+    const jobLogPaths = this.#collectJobLogPaths();
+    const commandSummaries = this.#metricsTracker.getCommandSummaries();
+
+    const watchedConversations: WatchedConversationTarget[] = [];
+    if (state.supportsTray) {
+      const convTargets = new Map<string, boolean>();
+      const setConvTarget = (conversationId: string | undefined, active: boolean): void => {
+        if (!conversationId) return;
+        const prev = convTargets.get(conversationId) ?? false;
+        convTargets.set(conversationId, prev || active);
+      };
+
+      if (state.swarmSnapshot) {
+        const isSwarmActive = state.swarmSnapshot.isSwarmActive;
+        for (const member of state.swarmSnapshot.members) {
+          if (member.role === 'coordinator' || member.name === 'coordinator') continue;
+          setConvTarget(
+            member.conversationId,
+            member.status === 'working' || (member.status === 'waiting' && isSwarmActive),
+          );
+        }
+      }
+      for (const turn of turns) {
+        for (const ag of turn.agents) {
+          if (ag.kind !== 'subagent') continue;
+          setConvTarget(ag.conversationId, ag.status === 'running' || ag.status === 'pending');
+        }
+      }
+      for (const job of jobs.all) {
+        if (job.agentKind === 'subagent') {
+          setConvTarget(job.conversationId, job.status === 'running');
+        }
+      }
+
+      for (const [conversationId, active] of convTargets.entries()) {
+        watchedConversations.push({ conversationId, active });
+      }
+    }
+
     const watchedJobLogs: WatchedJobLogTarget[] = [];
     for (const job of jobs.all) {
       if (
@@ -6783,29 +6807,60 @@ export class AppController {
     }
     this.#subagentWatcher.syncTargets(watchedConversations, watchedJobLogs);
 
-    const next = buildTraySnapshot(
-      {
-        swarmSnapshot: state.swarmSnapshot,
-        turns,
+    let jobsChanged = false;
+    if (state.supportsJobs) {
+      const nextJobLines = buildJobLines({
         jobs,
-        isStreaming: state.isStreaming,
-        mainModelId: state.controls.currentModelId ?? undefined,
-        mainUsageSize: state.usage?.size,
         watcher: this.#subagentWatcher,
         jobLogPaths,
-        commandSummaries: this.#metricsTracker.getCommandSummaries(),
-        now: this.#now(),
-      },
-      this.#trayMemory,
-    );
-    const changed = state.traySnapshot?.revisionKey !== next.revisionKey;
-    if (changed) {
-      this.store.setTraySnapshot(next);
+        commandSummaries,
+      });
+      jobsChanged = !sameJobLines(state.jobLines, nextJobLines);
+      if (jobsChanged) {
+        this.store.setJobLines(nextJobLines);
+      }
+    } else if (state.jobLines.length > 0) {
+      this.store.setJobLines([]);
+      jobsChanged = true;
     }
-    if (state.tapeOpen) {
-      const tapeView = buildTapeView(next, this.#subagentWatcher, jobs, this.#now());
-      this.store.updateTapeView(tapeView);
+
+    let trayChanged = false;
+    if (state.supportsTray) {
+      const next = buildTraySnapshot(
+        {
+          swarmSnapshot: state.swarmSnapshot,
+          turns,
+          jobs,
+          isStreaming: state.isStreaming,
+          mainModelId: state.controls.currentModelId ?? undefined,
+          mainUsageSize: state.usage?.size,
+          watcher: this.#subagentWatcher,
+          now: this.#now(),
+        },
+        this.#trayMemory,
+      );
+      trayChanged = state.traySnapshot?.revisionKey !== next.revisionKey;
+      if (trayChanged) {
+        this.store.setTraySnapshot(next);
+      }
+      if (state.tapeOpen) {
+        const tapeView = buildTapeView(next, this.#subagentWatcher, jobs, this.#now(), {
+          commandSummaries,
+          jobLogPaths,
+        });
+        this.store.updateTapeView(tapeView);
+      }
+    } else {
+      if (state.traySnapshot !== null) {
+        this.store.setTraySnapshot(null);
+        trayChanged = true;
+      }
+      if (state.tapeOpen) {
+        this.#closeTape(false);
+      }
     }
+
+    const changed = trayChanged || jobsChanged;
     if (scheduleRender && changed) {
       this.scheduler.markDirty();
     }
@@ -6818,6 +6873,8 @@ export class AppController {
     const state = this.store.getState();
     const turns = this.store.transcript.turns;
     const jobs = this.store.transcript.getBackgroundJobsSnapshot();
+    const jobLogPaths = this.#collectJobLogPaths();
+    const commandSummaries = this.#metricsTracker.getCommandSummaries();
     const snap =
       state.traySnapshot ??
       buildTraySnapshot(
@@ -6829,12 +6886,14 @@ export class AppController {
           mainModelId: state.controls.currentModelId ?? undefined,
           mainUsageSize: state.usage?.size,
           watcher: this.#subagentWatcher,
-          commandSummaries: this.#metricsTracker.getCommandSummaries(),
           now: this.#now(),
         },
         this.#trayMemory,
       );
-    const view = buildTapeView(snap, this.#subagentWatcher, jobs, this.#now());
+    const view = buildTapeView(snap, this.#subagentWatcher, jobs, this.#now(), {
+      commandSummaries,
+      jobLogPaths,
+    });
     this.store.openTape(view);
     this.#clearTapeTimer();
     this.#tapeTimer = setInterval(() => {
@@ -6846,7 +6905,12 @@ export class AppController {
       const curSnap = curState.traySnapshot;
       if (!curSnap) return;
       const curJobs = this.store.transcript.getBackgroundJobsSnapshot();
-      this.store.updateTapeView(buildTapeView(curSnap, this.#subagentWatcher, curJobs, this.#now()));
+      this.store.updateTapeView(
+        buildTapeView(curSnap, this.#subagentWatcher, curJobs, this.#now(), {
+          commandSummaries: this.#metricsTracker.getCommandSummaries(),
+          jobLogPaths: this.#collectJobLogPaths(),
+        }),
+      );
       this.scheduler.markDirty();
     }, 1000);
     this.scheduler.renderNow();
@@ -6898,7 +6962,8 @@ export class AppController {
 
     if (act === 'jobs.open') {
       this.#closeTape(false);
-      this.#openInfoOverlay('jobs');
+      const jobId = ref.startsWith('job:') ? ref.slice('job:'.length) : ref;
+      this.#openInfoOverlay('jobs', jobId ? { selectedJobId: jobId } : undefined);
       return;
     }
 
@@ -10768,6 +10833,23 @@ export class AppController {
     }
   }
 
+  #computeCurrentStreamingWorkingLabel(
+    bgJobs: ReturnType<AppController['store']['transcript']['getBackgroundJobsSnapshot']>,
+  ): string | undefined {
+    const curState = this.store.getState();
+    if (!curState.isStreaming) return undefined;
+    const turns = this.store.transcript.turns;
+    const activeTurn = turns[turns.length - 1];
+    return resolveStreamingWorkingPhase(activeTurn, this.#workingStartedAt, {
+      jobs: bgJobs,
+      jobLines: curState.jobLines,
+      isSwarmWorking: curState.isSwarmWorking,
+      swarmWorkingCount:
+        curState.swarmSnapshot?.counts.workingMembers ?? curState.swarmWorkingNames.length,
+      now: this.#now(),
+    }).label;
+  }
+
   #syncToolWatchTimer(): void {
     const shouldWatch =
       !this.#shuttingDown &&
@@ -10783,8 +10865,9 @@ export class AppController {
     if (this.#toolWatchTimer !== undefined) {
       return;
     }
-    this.#lastWatchedRunningJobs =
-      this.store.transcript.getBackgroundJobsSnapshot().runningJobCount;
+    const initialBgJobs = this.store.transcript.getBackgroundJobsSnapshot();
+    this.#lastWatchedRunningJobs = initialBgJobs.runningJobCount;
+    this.#lastWatchedWorkingLabel = this.#computeCurrentStreamingWorkingLabel(initialBgJobs);
     this.#toolWatchTimer = setInterval(() => {
       if (
         this.#shuttingDown ||
@@ -10799,10 +10882,18 @@ export class AppController {
       }
       void this.#syncSessionMetricsFromTranscript();
       this.#refreshTray(true);
-      const runningJobs =
-        this.store.transcript.getBackgroundJobsSnapshot().runningJobCount;
-      if (runningJobs !== this.#lastWatchedRunningJobs) {
-        this.#lastWatchedRunningJobs = runningJobs;
+      const bgJobs = this.store.transcript.getBackgroundJobsSnapshot();
+      let shouldMarkDirty = false;
+      if (bgJobs.runningJobCount !== this.#lastWatchedRunningJobs) {
+        this.#lastWatchedRunningJobs = bgJobs.runningJobCount;
+        shouldMarkDirty = true;
+      }
+      const nextWorkingLabel = this.#computeCurrentStreamingWorkingLabel(bgJobs);
+      if (nextWorkingLabel !== this.#lastWatchedWorkingLabel) {
+        this.#lastWatchedWorkingLabel = nextWorkingLabel;
+        shouldMarkDirty = true;
+      }
+      if (shouldMarkDirty) {
         this.scheduler.markDirty();
       }
     }, this.#toolWatchIntervalMs);
@@ -10814,6 +10905,7 @@ export class AppController {
       this.#toolWatchTimer = undefined;
     }
     this.#lastWatchedRunningJobs = -1;
+    this.#lastWatchedWorkingLabel = undefined;
   }
 
   #bindSessionMetrics(sessionId: string | null, autoSync = true): void {
@@ -12055,8 +12147,9 @@ export class AppController {
           onOpenAgents: () => {
             void this.#openPicker('agents', '', { scope: 'session' });
           },
-          onOpenJobs: () => {
-            this.#openInfoOverlay('jobs');
+          onOpenJobs: jobId => {
+            const normalized = jobId?.startsWith('job:') ? jobId.slice('job:'.length) : jobId;
+            this.#openInfoOverlay('jobs', normalized ? { selectedJobId: normalized } : undefined);
           },
           onTrayAction: (act, ref) => {
             this.#handleTrayAction(act, ref);

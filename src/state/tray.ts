@@ -6,16 +6,22 @@
  *   (`look: true` when task/tools/summary exist) and read-only worker detail overlay.
  * - Standalone `invoke_subagent` calls map to `AgentCard`s (`ref = "subagent:<id>"`)
  *   with live Peek tool tails (`look: true`).
- * - Background non-agent jobs map to `JobCard`s (`ref = "job:<id>"`).
- * - When all items settle (`quiet: true`), finished agents ungroup into individual
+ * - Background non-agent jobs render in `omp.hud.jobs` (`JobLinesView`) and retain
+ *   their Work Tape (`omp.tape`) lanes directly via `buildTapeView`.
+ * - When all agents settle (`quiet: true`), finished agents ungroup into individual
  *   cards so Tern collapses the tray into `[✓ N]` inside `omp.hud.activity`.
  */
 
 import { AGY_MAX_CONTEXT_WINDOW_TOKENS, splitModelThoughtSuffix } from '../acp/model';
 import type { SwarmBoardMessage, SwarmBoardSnapshot } from '../swarm/board';
-import { formatCompactCount, normalizeCommandLookupKey } from './session_metrics';
 import {
-  normalizeLocalLogPath,
+  collapseSingleLine,
+  extractJobLogPath,
+  isAgyMetadataLine,
+  resolveJobDisplayName,
+} from './job_lines';
+import { formatCompactCount } from './session_metrics';
+import {
   type FleetTarget,
   type SubagentActivityWatcher,
   type SubagentToolEvent,
@@ -28,7 +34,9 @@ import type {
   TranscriptTurn,
 } from './transcript';
 
-export type TspTrayItem = 'agent' | 'job' | 'done';
+export { extractJobLogPath };
+
+export type TspTrayItem = 'agent' | 'done';
 export type TspTrayStatus = 'failed' | 'queued' | 'running' | 'done' | 'stopped';
 export type TspFleetKind = 'agent' | 'job';
 export type TspTapeState = 'run' | 'ok' | 'err';
@@ -105,21 +113,6 @@ export interface TrayAgentItem extends TrayDoing {
   readonly task?: string;
 }
 
-export interface TrayJobItem {
-  readonly item: 'job';
-  readonly key: string;
-  readonly ref: string;
-  readonly name: string;
-  readonly status: TspTrayStatus;
-  readonly aria: string;
-  readonly look: boolean;
-  readonly start: number;
-  readonly duration: number | undefined;
-  readonly output: string;
-  readonly command: string;
-  readonly why: string;
-}
-
 export interface TrayDoneEntry {
   readonly id: string;
   readonly name: string;
@@ -144,7 +137,7 @@ export interface TrayDoneItem {
   readonly entries: readonly TrayDoneEntry[];
 }
 
-export type TrayItem = TrayAgentItem | TrayJobItem | TrayDoneItem;
+export type TrayItem = TrayAgentItem | TrayDoneItem;
 
 export interface TrayEvent {
   readonly tool: string;
@@ -260,11 +253,8 @@ const TRAY_DONE_NAMES = 3;
 const TRAY_DONE_LIST_LIMIT = 50;
 const TRAY_ACTIVE_SWARM_LIMIT = 12;
 const TRAY_QUIET_CARD_LIMIT = 48;
-const TRAY_SETTLED_JOBS_LIMIT = 8;
 const TRAY_CALL_ELAPSED_MIN_MS = 5000;
 const TRAY_TAIL_LIMIT = 5;
-const JOB_LOG_PATH_RE = /\bTask\s+logs\s+are\s+available\s+at:\s*([^\r\n]+)/i;
-const LOG_LINE_PATH_RE = /^Log:\s*(file:\/\/[^\r\n]+|\/[^\r\n]+)/im;
 const SWARM_PREFIX_TAG_RE = /^(?:@[a-zA-Z0-9_-]+[:,]?|\[[a-zA-Z0-9_-]+\])\s*/;
 
 function cleanSwarmBoardText(raw: string | undefined, maxLen: number): string {
@@ -295,20 +285,6 @@ const WAITING_TOOL_NAMES = new Set([
   'wait',
   'vibe_wait',
 ]);
-
-function collapseSingleLine(text: string | undefined, maxLen = 72): string {
-  if (!text) return '';
-  const single = text.replace(/[\x00-\x1f\x7f]+/g, ' ').replace(/\s+/g, ' ').trim();
-  if (single.length <= maxLen) return single;
-  return `${single.slice(0, Math.max(0, maxLen - 1)).trimEnd()}…`;
-}
-
-const AGY_META_LINE_RE =
-  /^(?:Created\s+At|Completed\s+At|Task\s+logs\s+are\s+available\s+at|Task\s+Description|Command\s+output|Log\s+output)\s*:|^Log\s*:\s*(?:file:\/\/|\/)|^Tool\s+is\s+running\s+as\s+a\s+background\s+task\b/i;
-
-function isAgyMetadataLine(line: string): boolean {
-  return AGY_META_LINE_RE.test(line.trim());
-}
 
 function firstMeaningfulLine(text: string | undefined): string {
   if (!text) return '';
@@ -514,37 +490,24 @@ function computeTrayMainState(
 
 export function formatTrayCaption(items: readonly TrayItem[]): string | undefined {
   let liveAgents = 0;
-  let liveJobs = 0;
   let failedAgents = 0;
-  let failedJobs = 0;
   let settledAgents = 0;
-  let settledJobs = 0;
   for (const item of items) {
-    if (item.item === 'agent') {
-      if (isTrayItemActive(item.status)) liveAgents += 1;
-      else if (item.status === 'failed') failedAgents += 1;
-      else settledAgents += 1;
-    } else if (item.item === 'job') {
-      if (isTrayItemActive(item.status)) liveJobs += 1;
-      else if (item.status === 'failed') failedJobs += 1;
-      else settledJobs += 1;
-    }
+    if (item.item !== 'agent') continue;
+    if (isTrayItemActive(item.status)) liveAgents += 1;
+    else if (item.status === 'failed') failedAgents += 1;
+    else settledAgents += 1;
   }
-  const formatUnit = (count: number, noun: string) =>
-    `${count} ${noun}${count === 1 ? '' : 's'}`;
-  const parts = (agents: number, jobs: number) =>
-    [agents > 0 ? formatUnit(agents, 'agent') : '', jobs > 0 ? formatUnit(jobs, 'job') : '']
-      .filter(Boolean)
-      .join(', ');
+  const formatUnit = (count: number) => `${count} agent${count === 1 ? '' : 's'}`;
 
-  if (liveAgents + liveJobs > 0) {
-    return `${parts(liveAgents, liveJobs)} in the background`;
+  if (liveAgents > 0) {
+    return `${formatUnit(liveAgents)} in the background`;
   }
-  if (failedAgents + failedJobs > 0) {
-    return `${parts(failedAgents, failedJobs)} failed`;
+  if (failedAgents > 0) {
+    return `${formatUnit(failedAgents)} failed`;
   }
-  if (settledAgents + settledJobs > 0) {
-    return `${parts(settledAgents, settledJobs)} finished`;
+  if (settledAgents > 0) {
+    return `${formatUnit(settledAgents)} finished`;
   }
   return undefined;
 }
@@ -578,30 +541,6 @@ function mapJobStatus(job: BackgroundJobItem): TspTrayStatus {
     case 'cancelled':
       return 'stopped';
   }
-}
-
-export function extractJobLogPath(
-  job: BackgroundJobItem,
-  jobLogPaths?: ReadonlyMap<string, string>,
-): string | undefined {
-  const fromMap =
-    (job.taskId ? jobLogPaths?.get(job.taskId) : undefined) ??
-    jobLogPaths?.get(job.id) ??
-    jobLogPaths?.get(job.toolCallId);
-  if (fromMap) return normalizeLocalLogPath(fromMap);
-  const match = JOB_LOG_PATH_RE.exec(job.outputText) ?? LOG_LINE_PATH_RE.exec(job.outputText);
-  return normalizeLocalLogPath(match?.[1]);
-}
-
-function sanitizeOutputLines(text: string, maxLines: number): string {
-  const lines: string[] = [];
-  for (const raw of text.split(/\r?\n/)) {
-    const cleaned = raw.replace(/[\x00-\x1f\x7f]+/g, ' ').trim();
-    if (cleaned && !isAgyMetadataLine(cleaned)) {
-      lines.push(collapseSingleLine(cleaned, 100));
-    }
-  }
-  return lines.slice(-maxLines).join('\n');
 }
 
 function buildAgentDetail(
@@ -773,16 +712,6 @@ function buildRevisionKey(
         item.duration ?? '',
       ].join('|');
     }
-    if (item.item === 'job') {
-      return [
-        item.key,
-        item.status,
-        item.name,
-        item.duration ?? '',
-        item.output,
-        item.why,
-      ].join('|');
-    }
     return [item.key, item.name, item.count, item.names].join('|');
   });
   const tailKey = peekDetail
@@ -813,8 +742,6 @@ export function buildTraySnapshot(
     mainModelId,
     mainUsageSize,
     watcher,
-    jobLogPaths,
-    commandSummaries,
     now,
   } = input;
 
@@ -925,18 +852,7 @@ export function buildTraySnapshot(
     });
   }
 
-  const nonAgentJobs = jobs.all
-    .filter(
-      j =>
-        j.agentId === undefined &&
-        j.isDetached === true &&
-        j.status !== 'cancelled' &&
-        !(j.replayed && j.status !== 'running'),
-    )
-    .slice()
-    .sort((a, b) => a.startedAt - b.startedAt);
-
-  // Detect live work across Swarm, standalone subagents, and detached jobs to isolate new waves.
+  // Detect live work across Swarm and standalone subagents to isolate new waves.
   const activeCandidateRefs = new Set<string>();
   let hasCandidateLiveWork = isSwarmActive;
   if (swarmSnapshot) {
@@ -967,20 +883,6 @@ export function buildTraySnapshot(
       hasCandidateLiveWork = true;
     } else if (
       sub.status === 'failed' &&
-      !memory.dismissed.has(ref) &&
-      !memory.archived.has(ref)
-    ) {
-      hasCandidateLiveWork = true;
-    }
-  }
-  for (const job of nonAgentJobs) {
-    const ref = `job:${job.id}`;
-    const st = mapJobStatus(job);
-    if (isTrayItemActive(st)) {
-      activeCandidateRefs.add(ref);
-      hasCandidateLiveWork = true;
-    } else if (
-      st === 'failed' &&
       !memory.dismissed.has(ref) &&
       !memory.archived.has(ref)
     ) {
@@ -1248,83 +1150,7 @@ export function buildTraySnapshot(
     return pa.at - pb.at || pa.seq - pb.seq;
   });
 
-  // 3. Real detached / asynchronous non-agent jobs (exclude completed synchronous bash history & settled replayed items)
-  const jobCards: TrayJobItem[] = [];
-  const settledJobsNewest = nonAgentJobs
-    .filter(j => {
-      const ref = `job:${j.id}`;
-      const st = mapJobStatus(j);
-      return (
-        !isTrayItemActive(st) &&
-        st !== 'failed' &&
-        !memory.dismissed.has(ref) &&
-        !memory.archived.has(ref)
-      );
-    })
-    .slice()
-    .sort((a, b) => (b.endedAt ?? b.startedAt) - (a.endedAt ?? a.startedAt) || b.startedAt - a.startedAt);
-  const keptSettledJobIds = new Set(
-    settledJobsNewest.slice(0, TRAY_SETTLED_JOBS_LIMIT).map(j => j.id),
-  );
-
-  for (const job of nonAgentJobs) {
-    const ref = `job:${job.id}`;
-    const key = `job:${ref}`;
-    const status = mapJobStatus(job);
-    if (isTrayItemActive(status)) {
-      memory.dismissed.delete(ref);
-      memory.archived.delete(ref);
-    } else {
-      if (memory.dismissed.has(ref) || memory.archived.has(ref)) continue;
-      if (status !== 'failed' && !keptSettledJobIds.has(job.id)) continue;
-    }
-
-    const logPath = extractJobLogPath(job, jobLogPaths);
-    const logTail = logPath ? watcher?.getJobLogTail(logPath) : undefined;
-    const output =
-      logTail && logTail.length > 0
-        ? logTail.join('\n')
-        : sanitizeOutputLines(job.outputText, 4);
-    const rawTitle =
-      job.title && !/^(?:run_command|bash|shell|exec)$/i.test(job.title.trim())
-        ? job.title
-        : undefined;
-    const summaryFromCommand = job.command
-      ? commandSummaries?.get(normalizeCommandLookupKey(job.command))
-      : undefined;
-    const name = collapseSingleLine(rawTitle ?? summaryFromCommand ?? job.label, 40) || job.type;
-    const command = collapseSingleLine(job.command, 100);
-    const lastLine = output ? output.slice(output.lastIndexOf('\n') + 1) : '';
-    const why =
-      status === 'failed'
-        ? collapseSingleLine(firstMeaningfulLine(job.outputText) || lastLine, 100)
-        : '';
-    const duration =
-      job.endedAt !== undefined
-        ? Math.max(0, job.endedAt - job.startedAt)
-        : job.tookMs;
-    const look =
-      output.split('\n').filter(Boolean).length > 2 ||
-      (command !== '' && command !== name);
-    const aria = [name, status, lastLine].filter(Boolean).join(', ');
-
-    jobCards.push({
-      item: 'job',
-      key,
-      ref,
-      name,
-      status,
-      aria,
-      look,
-      start: job.startedAt,
-      duration,
-      output,
-      command: command === name ? '' : command,
-      why,
-    });
-  }
-
-  // 4. Grouping, urgency sort, quiet convergence, and DoneCard
+  // 3. Grouping, urgency sort, quiet convergence, and DoneCard
   const allLiveAgents: TrayAgentItem[] = [];
   const allSettledAgents: TrayAgentItem[] = [];
   for (const card of agentCards) {
@@ -1335,9 +1161,7 @@ export function buildTraySnapshot(
     }
   }
 
-  const hasLiveWork =
-    allLiveAgents.length > 0 ||
-    jobCards.some(j => isTrayItemActive(j.status) || j.status === 'failed');
+  const hasLiveWork = allLiveAgents.length > 0;
   const quiet = !hasLiveWork;
 
   if (quiet && !isStreaming) {
@@ -1355,14 +1179,6 @@ export function buildTraySnapshot(
       if (memory.archived.has(ref)) continue;
       if (!isTrayItemActive(sub.status) && sub.status !== 'failed') {
         memory.settled.set(ref, sub.status === 'stopped' ? 'stopped' : 'done');
-      }
-    }
-    for (const job of nonAgentJobs) {
-      const ref = `job:${job.id}`;
-      if (memory.archived.has(ref)) continue;
-      const st = mapJobStatus(job);
-      if (!isTrayItemActive(st) && st !== 'failed') {
-        memory.settled.set(ref, st === 'stopped' ? 'stopped' : 'done');
       }
     }
   } else if (!quiet) {
@@ -1387,7 +1203,6 @@ export function buildTraySnapshot(
         overflowDone.push(settled);
       }
     }
-    shownCards.push(...jobCards);
     shownCards.sort((a, b) => URGENCY[a.status] - URGENCY[b.status]);
     const done = buildDoneCard(overflowDone, memory, false);
     finalItems = done ? [...shownCards, done] : shownCards;
@@ -1402,7 +1217,6 @@ export function buildTraySnapshot(
       if (ownSet.has(settled.ref)) quietCards.push(settled);
       else restDone.push(settled);
     }
-    quietCards.push(...jobCards);
     quietCards.sort((a, b) => URGENCY[a.status] - URGENCY[b.status]);
     const done = buildDoneCard(restDone, memory, true);
     finalItems = done ? [...quietCards, done] : quietCards;
@@ -1464,13 +1278,13 @@ export function buildTapeView(
   watcher: SubagentActivityWatcher | undefined,
   jobs: BackgroundJobsSnapshot,
   now: number,
+  options?: {
+    readonly commandSummaries?: ReadonlyMap<string, string>;
+    readonly jobLogPaths?: ReadonlyMap<string, string>;
+  },
 ): TapeView {
   let start = now;
   const lanes: TapeLane[] = [];
-  const jobByRef = new Map<string, BackgroundJobItem>();
-  for (const j of jobs.all) {
-    jobByRef.set(`job:${j.id}`, j);
-  }
 
   const pushAgentLane = (
     ref: string,
@@ -1555,35 +1369,6 @@ export function buildTapeView(
         item.duration,
         fallback,
       );
-    } else if (item.item === 'job') {
-      start = Math.min(start, item.start);
-      const job = jobByRef.get(item.ref);
-      const state: TspTapeState =
-        item.status === 'failed' ? 'err' : isTrayItemActive(item.status) ? 'run' : 'ok';
-      const end =
-        item.duration !== undefined ? item.start + item.duration : undefined;
-      const shortId = formatTrayJobShortId(job?.taskId ?? job?.id ?? item.ref);
-      const meta = [shortId, job?.type ?? 'job'].filter(Boolean).join(' · ');
-      lanes.push({
-        ref: item.ref,
-        name: item.name,
-        kind: 'job',
-        status: item.status,
-        meta,
-        spans: [
-          {
-            t0: item.start,
-            t1: state === 'run' ? undefined : (end ?? now),
-            state,
-            label:
-              item.status === 'failed' && item.why
-                ? `${item.command || item.name}: ${item.why}`
-                : item.command || item.name,
-            target: undefined,
-            tool: undefined,
-          },
-        ],
-      });
     } else {
       for (const entry of item.entries) {
         pushAgentLane(
@@ -1598,6 +1383,60 @@ export function buildTapeView(
         );
       }
     }
+  }
+
+  const nonAgentJobs = jobs.all
+    .filter(
+      j =>
+        j.agentId === undefined &&
+        j.isDetached === true &&
+        j.status !== 'cancelled' &&
+        !(j.replayed && j.status !== 'running'),
+    )
+    .slice()
+    .sort((a, b) => a.startedAt - b.startedAt);
+
+  for (const job of nonAgentJobs) {
+    const ref = `job:${job.id}`;
+    const status = mapJobStatus(job);
+    const name = resolveJobDisplayName(job, options?.commandSummaries, 40);
+    const command = collapseSingleLine(job.command, 100);
+    const logPath = extractJobLogPath(job, options?.jobLogPaths);
+    const logTail = logPath ? watcher?.getJobLogTail(logPath) : undefined;
+    const lastLine =
+      logTail && logTail.length > 0 ? (logTail[logTail.length - 1] ?? '') : '';
+    const why =
+      status === 'failed'
+        ? collapseSingleLine(firstMeaningfulLine(job.outputText) || lastLine, 100)
+        : '';
+    const state: TspTapeState =
+      status === 'failed' ? 'err' : isTrayItemActive(status) ? 'run' : 'ok';
+    const end =
+      job.endedAt ??
+      (job.tookMs !== undefined ? job.startedAt + job.tookMs : undefined);
+    const shortId = formatTrayJobShortId(job.taskId ?? job.id);
+    const meta = [shortId, job.type || 'job'].filter(Boolean).join(' · ');
+    start = Math.min(start, job.startedAt);
+    lanes.push({
+      ref,
+      name,
+      kind: 'job',
+      status,
+      meta,
+      spans: [
+        {
+          t0: job.startedAt,
+          t1: state === 'run' ? undefined : (end ?? now),
+          state,
+          label:
+            status === 'failed' && why
+              ? `${command || name}: ${why}`
+              : command || name,
+          target: undefined,
+          tool: undefined,
+        },
+      ],
+    });
   }
 
   return { start, now, lanes };

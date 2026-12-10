@@ -289,6 +289,7 @@ export interface AssistantSegment {
   readonly id: string;
   text: string;
   readonly startedAt?: number;
+  updatedAt?: number;
 }
 
 export interface NoticeItem {
@@ -3056,13 +3057,16 @@ export class TranscriptStore {
             ? turn.assistantSegments.find((s) => s.id === lastRef.id)
             : undefined;
 
+        const now = this._now();
         if (lastSeg) {
           lastSeg.text += chunkText;
+          lastSeg.updatedAt = now;
         } else {
           const seg: AssistantSegment = {
             id: `msg-${this._idSeq++}`,
             text: chunkText,
-            startedAt: this._now(),
+            startedAt: now,
+            updatedAt: now,
           };
           turn.assistantSegments.push(seg);
           turn.timeline.push({ kind: 'assistant', id: seg.id });
