@@ -14,6 +14,7 @@ import { createRequire } from 'node:module';
 import { release as getOsRelease } from 'node:os';
 import { dirname, join } from 'node:path';
 import { OMA_VERSION } from './fallback';
+import { createProxyAwareFetch, validateProxyUrl } from './proxy_fetch';
 
 export const DEFAULT_OMA_REPO = 'liansishen/oh-my-agy';
 export const SHA256SUMS_ASSET_NAME = 'SHA256SUMS.txt';
@@ -25,6 +26,7 @@ export interface UpdateCliOptions {
   readonly version?: string;
   readonly repo: string;
   readonly targetPath?: string;
+  readonly proxy?: string;
 }
 
 export class UpdateCliParseError extends Error {
@@ -321,6 +323,7 @@ export function formatUpdateHelpText(): string {
     '      --version <tag>      Install a specific release tag (e.g. v0.1.0)',
     `      --repo <owner/name>  Override GitHub repository (default: ${DEFAULT_OMA_REPO})`,
     '      --target <path>      Override destination executable path',
+    '      --proxy <url>        Use proxy URL (http, https, socks5, socks5h)',
     '  -h, --help               Show this help message',
   ].join('\n');
 }
@@ -335,6 +338,7 @@ export function parseUpdateArgs(
   let version: string | undefined;
   let repo = env['OMA_REPO']?.trim() || DEFAULT_OMA_REPO;
   let targetPath: string | undefined;
+  let proxy = env['OMA_PROXY']?.trim() || undefined;
 
   const takeValue = (
     flag: string,
@@ -407,8 +411,28 @@ export function parseUpdateArgs(
         i = nextIdx;
         break;
       }
+      case '--proxy': {
+        const [val, nextIdx] = takeValue(flag, inlineValue, i);
+        const trimmed = val.trim();
+        if (!trimmed) {
+          throw new UpdateCliParseError('Option --proxy requires a non-empty URL');
+        }
+        proxy = trimmed;
+        i = nextIdx;
+        break;
+      }
       default:
         throw new UpdateCliParseError(`Unknown update option: ${arg}`);
+    }
+  }
+
+  if (proxy) {
+    try {
+      validateProxyUrl(proxy);
+    } catch (err) {
+      throw new UpdateCliParseError(
+        `Invalid --proxy URL: ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
   }
 
@@ -419,6 +443,7 @@ export function parseUpdateArgs(
     ...(version ? { version } : {}),
     repo,
     ...(targetPath ? { targetPath } : {}),
+    ...(proxy ? { proxy } : {}),
   };
 }
 
@@ -689,7 +714,6 @@ export async function runUpdateCommand(
     deps.probeWin32NativeMachine,
   );
   const execPath = deps.execPath ?? process.execPath;
-  const fetchFn = deps.fetch ?? globalThis.fetch;
 
   let opts: UpdateCliOptions;
   try {
@@ -706,6 +730,13 @@ export async function runUpdateCommand(
     stdout.write(`${formatUpdateHelpText()}\n`);
     return 0;
   }
+
+  const fetchFn =
+    deps.fetch ??
+    createProxyAwareFetch({
+      env,
+      ...(opts.proxy ? { proxy: opts.proxy } : {}),
+    });
 
   const assetName = resolveReleaseAssetName(platform, arch);
   if (!assetName) {
