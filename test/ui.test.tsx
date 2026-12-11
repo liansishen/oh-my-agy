@@ -15317,3 +15317,496 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     await ctx.shutdown();
   });
 });
+
+describe('Turn dual-row usage telemetry (omp.usage.turn + omp.turn.usage)', () => {
+  test('renders omp.usage.turn + omp.turn.usage with foreground tool TTFT/TPS isolation, post-turn calibration, and zh-CN localization', async () => {
+    const tmp = makeTempDir();
+    const previewStore = new PreviewStore({ sessionsDir: join(tmp, 'sessions') });
+    const baseBrainDir = join(tmp, 'brain');
+    const transcriptFile = getTranscriptPath('sess-dual-usage', { baseBrainDir });
+    mkdirSync(dirname(transcriptFile), { recursive: true });
+    writeFileSync(transcriptFile, '', 'utf8');
+
+    let clock = Date.parse('2026-12-10T18:15:00.000Z');
+    let releaseToolFinish!: () => void;
+    const toolGate = new Promise<void>(resolve => {
+      releaseToolFinish = resolve;
+    });
+
+    const ctx = await createTestController({
+      tmp,
+      tag: 'dual-usage-live',
+      previewStore,
+      newSessionId: 'sess-dual-usage',
+      config: {
+        ...DEFAULT_CONFIG,
+        ui: { ...DEFAULT_CONFIG.ui, locale: 'en' },
+      },
+      onPrompt: (rec, msg, h) => {
+        const promptText = JSON.stringify(msg.params?.['prompt'] ?? '');
+        if (promptText.includes('Inspect repo')) {
+          void (async () => {
+            await Bun.sleep(15);
+            clock += 200;
+            h.sendUpdate(rec.sessionId, {
+              sessionUpdate: 'agent_message_chunk',
+              content: { type: 'text', text: 'Running read...' },
+            });
+            await Bun.sleep(15);
+            clock += 100;
+            // Write USER_INPUT + Step 0 PLANNER_RESPONSE before tool finishes to verify live intermediate display
+            appendFileSync(
+              transcriptFile,
+              [
+                JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'Inspect repo' }),
+                JSON.stringify({
+                  type: 'PLANNER_RESPONSE',
+                  status: 'DONE',
+                  created_at: '2026-12-10T18:15:00Z',
+                  input_tokens: 1_000,
+                  cache_read_tokens: 0,
+                  output_tokens: 25,
+                }),
+              ].join('\n') + '\n',
+              'utf8',
+            );
+            h.sendUpdate(rec.sessionId, {
+              sessionUpdate: 'tool_call',
+              toolCallId: 'tc-fg-read',
+              title: 'Read',
+              kind: 'read',
+              status: 'in_progress',
+            });
+            await toolGate;
+            // Foreground tool executes for 8s (must be excluded from Step 2 TTFT and TPS)
+            clock += 8_000;
+            h.sendUpdate(rec.sessionId, {
+              sessionUpdate: 'tool_call_update',
+              toolCallId: 'tc-fg-read',
+              status: 'completed',
+              rawOutput: { content: 'ok' },
+            });
+            await Bun.sleep(15);
+            // Step 2 waits 1.5s for TTFT, then finishes 3.0s after tool completion
+            clock += 1_500;
+            h.sendUpdate(rec.sessionId, {
+              sessionUpdate: 'agent_message_chunk',
+              content: { type: 'text', text: 'Here is the analysis.' },
+            });
+            await Bun.sleep(15);
+            clock += 1_500;
+            appendFileSync(
+              transcriptFile,
+              JSON.stringify({
+                type: 'PLANNER_RESPONSE',
+                status: 'DONE',
+                created_at: '2026-12-10T18:15:11Z',
+                input_tokens: 62_100,
+                cache_read_tokens: 55_600,
+                output_tokens: 375,
+              }) + '\n',
+              'utf8',
+            );
+            h.reply(msg.id, { stopReason: 'end_turn', usage: { costUsd: 0.19 } });
+          })();
+          return true;
+        }
+        void (async () => {
+          await Bun.sleep(15);
+          clock += 500;
+          h.sendUpdate(rec.sessionId, {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: 'Second localized answer.' },
+          });
+          await Bun.sleep(15);
+          clock += 500;
+          h.reply(msg.id, {
+            stopReason: 'end_turn',
+            usage: { inputTokens: 1_200, cachedInputTokens: 300, outputTokens: 200 },
+          });
+        })();
+        return true;
+      },
+      controllerOptions: {
+        baseBrainDir,
+        now: () => clock,
+      },
+    });
+    await ctx.boot();
+
+    await ctx.controller.submitInput('Inspect repo');
+    // Assert intermediate request row renders immediately while Turn 0 is still streaming Step 0 tool
+    await waitFor(() => Boolean(replayWire(ctx.host).get('main.t0-step-usage-0')));
+    expect(ctx.controller.store.transcript.turns[0]!.status).toBe('streaming');
+    const midNodes = replayWire(ctx.host);
+    const midMetrics = midNodes.get('main.t0-step-usage-0.usage.metrics');
+    const midMetricsStr = ((midMetrics?.p['spans'] as Array<{ t?: string }> | undefined) ?? [])
+      .map(s => s.t ?? '')
+      .join('');
+    expect(midMetricsStr).toMatch(/^\d{2}:\d{2} · in 1K · out 25 · ttft 200ms$/);
+    const midRate = midNodes.get('main.t0-step-usage-0.usage.rate');
+    expect(midRate?.p['unit']).toBe('tok/s');
+    expect(Number(midRate?.p['value'])).toBeCloseTo(25 / 0.3, 1);
+
+    releaseToolFinish();
+    await waitFor(
+      () =>
+        ctx.controller.store.transcript.turns.length === 1 &&
+        ctx.controller.store.transcript.turns[0]!.status === 'done' &&
+        Boolean(replayWire(ctx.host).get('main.t0-usage')),
+    );
+
+    const nodesAfterCalibrate = replayWire(ctx.host);
+    const usageRow = [...nodesAfterCalibrate.values()].find(
+      n => n.k === 'row' && n.p['role'] === 'omp.usage.turn',
+    );
+    expect(usageRow).toBeDefined();
+    expect(String(usageRow?.p['title'] ?? '')).toContain('2026-');
+
+    const metricsText = nodesAfterCalibrate.get('main.t0-usage.usage.metrics');
+    const spans = (metricsText?.p['spans'] as Array<{ t?: string; s?: string }> | undefined) ?? [];
+    const metricsStr = spans.map(s => s.t ?? '').join('');
+    expect(metricsStr).toMatch(/^\d{2}:\d{2} · in 62K · out 375 · cache 56K · ttft 1\.5s$/);
+
+    const rateNode = nodesAfterCalibrate.get('main.t0-usage.usage.rate');
+    expect(rateNode?.k).toBe('rate');
+    expect(rateNode?.p['unit']).toBe('tok/s');
+    expect(Number(rateNode?.p['value'])).toBeCloseTo(125, 2);
+
+    const turnUsageText = [...nodesAfterCalibrate.entries()].find(
+      ([id]) => id.startsWith('main.t0-') && id.endsWith('.turn-usage.text'),
+    )?.[1];
+    expect(String(turnUsageText?.p['text'] ?? '')).toBe('11.3s · 119K tok · $0.19 this turn');
+
+    const turnUsageRow = [...nodesAfterCalibrate.entries()].find(
+      ([id, n]) => id.startsWith('main.t0-') && n.p['role'] === 'omp.turn.usage',
+    )?.[1];
+    expect(String(turnUsageRow?.p['title'] ?? '')).toContain(
+      'This turn: 11.3s · 119,100 tokens (63,100 in · 55,600 cache · 400 out) · $0.1900 · first token 1.5s',
+    );
+
+    // Verify `main.t0-usage` sits immediately after the final `omp.assistant` column in `main`
+    const mainChildren: string[] = [];
+    for (const op of ctx.host.allOps) {
+      if ((op[0] === 'add' || op[0] === 'move') && op[2] === 'main') {
+        const existingIdx = mainChildren.indexOf(op[1]);
+        if (existingIdx >= 0) mainChildren.splice(existingIdx, 1);
+        const beforeIdx = op[3] !== null ? mainChildren.indexOf(op[3]) : -1;
+        if (beforeIdx >= 0) mainChildren.splice(beforeIdx, 0, op[1]);
+        else mainChildren.push(op[1]);
+      } else if (op[0] === 'del') {
+        const existingIdx = mainChildren.indexOf(op[1]);
+        if (existingIdx >= 0) mainChildren.splice(existingIdx, 1);
+      }
+    }
+    const assistantChildIds = mainChildren.filter(
+      id => nodesAfterCalibrate.get(id)?.p['role'] === 'omp.assistant',
+    );
+    const finalAssistantId = assistantChildIds.at(-1);
+    expect(finalAssistantId).toBeDefined();
+    const finalAssistantIdx = mainChildren.indexOf(finalAssistantId!);
+    expect(mainChildren[finalAssistantIdx + 1]).toBe('main.t0-usage');
+    // Intermediate step usage sits directly after `main.t0-tc-fg-read` so Tern folds it on next step
+    const toolIdx = mainChildren.indexOf('main.t0-tc-fg-read');
+    expect(toolIdx).toBeGreaterThan(-1);
+    expect(mainChildren[toolIdx + 1]).toBe('main.t0-step-usage-0');
+
+    // Switch locale to zh-CN and verify localized turn footer
+    ctx.controller.store.setLocalePreference('zh-CN');
+    await ctx.controller.submitInput('再来一轮');
+    await waitFor(
+      () =>
+        ctx.controller.store.transcript.turns.length >= 2 &&
+        ctx.controller.store.transcript.turns[1]!.status === 'done',
+    );
+    const zhTurnUsageText = [...replayWire(ctx.host).entries()].find(
+      ([id]) => id.startsWith('main.t1-') && id.endsWith('.turn-usage.text'),
+    )?.[1];
+    expect(String(zhTurnUsageText?.p['text'] ?? '')).toBe('1.0s · 1.7K tok 本轮');
+
+    await ctx.shutdown();
+  });
+
+  test('/resume backfills token rows from aligned transcript.jsonl without fake TTFT, TPS, or duration', async () => {
+    const tmp = makeTempDir();
+    const previewStore = new PreviewStore({ sessionsDir: join(tmp, 'sessions') });
+    const baseBrainDir = join(tmp, 'brain');
+    const transcriptFile = getTranscriptPath('sess-resume-usage', { baseBrainDir });
+    mkdirSync(dirname(transcriptFile), { recursive: true });
+    writeFileSync(
+      transcriptFile,
+      [
+        JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'Earlier turn' }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: '2026-12-10T10:30:00Z',
+          input_tokens: 4_900,
+          cache_read_tokens: 12_000,
+          output_tokens: 350,
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+
+    const ctx = await createTestController({
+      tmp,
+      tag: 'resume-usage',
+      previewStore,
+      cliArgs: ['--resume', 'sess-resume-usage'],
+      replayUpdates: () => [
+        { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'Earlier turn' } },
+        {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'Historical answer' },
+        },
+      ],
+      controllerOptions: { baseBrainDir },
+    });
+    await ctx.boot();
+
+    const nodes = replayWire(ctx.host);
+    const metricsNode = nodes.get('main.t0-usage.usage.metrics');
+    expect(metricsNode).toBeDefined();
+    const metricsStr = (
+      (metricsNode?.p['spans'] as Array<{ t?: string }> | undefined) ?? []
+    )
+      .map(s => s.t ?? '')
+      .join('');
+    expect(metricsStr).toMatch(/^\d{2}:\d{2} · in 4\.9K · out 350 · cache 12K$/);
+    expect(metricsStr).not.toContain('ttft');
+    expect(nodes.get('main.t0-usage.usage.rate')).toBeUndefined();
+
+    const turnUsageText = [...nodes.entries()].find(
+      ([id]) => id.startsWith('main.t0-') && id.endsWith('.turn-usage.text'),
+    )?.[1];
+    expect(String(turnUsageText?.p['text'] ?? '')).toBe('17K tok this turn');
+
+    await ctx.shutdown();
+  });
+
+  test('anchors single step-usage after parallel tool batch and nests consecutive read steps inside read-group', async () => {
+    const tmp = makeTempDir();
+    const previewStore = new PreviewStore({ sessionsDir: join(tmp, 'sessions') });
+    const baseBrainDir = join(tmp, 'brain');
+    const transcriptFile = getTranscriptPath('sess-multi-step-usage', { baseBrainDir });
+    mkdirSync(dirname(transcriptFile), { recursive: true });
+    writeFileSync(transcriptFile, '', 'utf8');
+
+    let clock = Date.parse('2026-12-10T19:00:00.000Z');
+
+    const ctx = await createTestController({
+      tmp,
+      tag: 'multi-step-usage',
+      previewStore,
+      newSessionId: 'sess-multi-step-usage',
+      onPrompt: (rec, msg, h) => {
+        void (async () => {
+          await Bun.sleep(15);
+          // Step 0: 200ms TTFT, 500ms total before emitting 2 parallel bash calls
+          clock += 200;
+          h.sendUpdate(rec.sessionId, {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: 'Checking status...' },
+          });
+          await Bun.sleep(15);
+          clock += 300;
+          appendFileSync(
+            transcriptFile,
+            [
+              JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'Check all' }),
+              JSON.stringify({
+                type: 'PLANNER_RESPONSE',
+                status: 'DONE',
+                created_at: '2026-12-10T19:00:00Z',
+                input_tokens: 1_500,
+                cache_read_tokens: 500,
+                output_tokens: 50,
+              }),
+            ].join('\n') + '\n',
+            'utf8',
+          );
+          h.sendUpdate(rec.sessionId, {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'tc-b1',
+            title: 'Bash',
+            kind: 'execute',
+            status: 'in_progress',
+          });
+          await Bun.sleep(15);
+          h.sendUpdate(rec.sessionId, {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'tc-b2',
+            title: 'Bash',
+            kind: 'execute',
+            status: 'in_progress',
+          });
+          await Bun.sleep(15);
+          clock += 1_000;
+          h.sendUpdate(rec.sessionId, {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'tc-b1',
+            status: 'completed',
+            rawOutput: { exit_code: 0, output: 'ok1' },
+          });
+          h.sendUpdate(rec.sessionId, {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'tc-b2',
+            status: 'completed',
+            rawOutput: { exit_code: 0, output: 'ok2' },
+          });
+          await Bun.sleep(15);
+
+          // Step 1 -> first read (tc-r1)
+          clock += 400;
+          h.sendUpdate(rec.sessionId, {
+            sessionUpdate: 'agent_thought_chunk',
+            content: { type: 'text', text: 'Reading first file' },
+          });
+          await Bun.sleep(15);
+          clock += 600; // 1.0s step duration
+          appendFileSync(
+            transcriptFile,
+            JSON.stringify({
+              type: 'PLANNER_RESPONSE',
+              status: 'DONE',
+              created_at: '2026-12-10T19:00:02Z',
+              input_tokens: 2_000,
+              cache_read_tokens: 1_000,
+              output_tokens: 100,
+            }) + '\n',
+            'utf8',
+          );
+          h.sendUpdate(rec.sessionId, {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'tc-r1',
+            title: 'Read',
+            kind: 'read',
+            rawInput: { path: 'src/a.ts' },
+            status: 'in_progress',
+          });
+          await Bun.sleep(15);
+          clock += 200;
+          h.sendUpdate(rec.sessionId, {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'tc-r1',
+            status: 'completed',
+            rawOutput: { content: 'file a' },
+          });
+          await Bun.sleep(15);
+
+          // Step 2 -> second consecutive read (tc-r2), merges with tc-r1 into read-group
+          clock += 1_000; // 1.0s step duration without intermediate prose/thought
+          appendFileSync(
+            transcriptFile,
+            JSON.stringify({
+              type: 'PLANNER_RESPONSE',
+              status: 'DONE',
+              created_at: '2026-12-10T19:00:03Z',
+              input_tokens: 2_500,
+              cache_read_tokens: 2_000,
+              output_tokens: 150,
+            }) + '\n',
+            'utf8',
+          );
+          h.sendUpdate(rec.sessionId, {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'tc-r2',
+            title: 'Read',
+            kind: 'read',
+            rawInput: { path: 'src/b.ts' },
+            status: 'in_progress',
+          });
+          await Bun.sleep(15);
+          clock += 200;
+          h.sendUpdate(rec.sessionId, {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'tc-r2',
+            status: 'completed',
+            rawOutput: { content: 'file b' },
+          });
+          await Bun.sleep(15);
+
+          // Step 3 -> final answer
+          clock += 500;
+          h.sendUpdate(rec.sessionId, {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: 'Finished inspecting all files.' },
+          });
+          await Bun.sleep(15);
+          clock += 500;
+          appendFileSync(
+            transcriptFile,
+            JSON.stringify({
+              type: 'PLANNER_RESPONSE',
+              status: 'DONE',
+              created_at: '2026-12-10T19:00:05Z',
+              input_tokens: 3_000,
+              cache_read_tokens: 4_000,
+              output_tokens: 200,
+            }) + '\n',
+            'utf8',
+          );
+          h.reply(msg.id, { stopReason: 'end_turn' });
+        })();
+        return true;
+      },
+      controllerOptions: {
+        baseBrainDir,
+        now: () => clock,
+      },
+    });
+    await ctx.boot();
+
+    await ctx.controller.submitInput('Check all');
+    await waitFor(
+      () =>
+        ctx.controller.store.transcript.turns.length === 1 &&
+        ctx.controller.store.transcript.turns[0]!.status === 'done' &&
+        Boolean(replayWire(ctx.host).get('main.t0-usage')),
+    );
+
+    const nodes = replayWire(ctx.host);
+    // Track `main` children order cleanly
+    const mainChildren: string[] = [];
+    for (const op of ctx.host.allOps) {
+      if ((op[0] === 'add' || op[0] === 'move') && op[2] === 'main') {
+        const existingIdx = mainChildren.indexOf(op[1]);
+        if (existingIdx >= 0) mainChildren.splice(existingIdx, 1);
+        const beforeIdx = op[3] !== null ? mainChildren.indexOf(op[3]) : -1;
+        if (beforeIdx >= 0) mainChildren.splice(beforeIdx, 0, op[1]);
+        else mainChildren.push(op[1]);
+      } else if (op[0] === 'del') {
+        const existingIdx = mainChildren.indexOf(op[1]);
+        if (existingIdx >= 0) mainChildren.splice(existingIdx, 1);
+      }
+    }
+
+    // Parallel bash batch produces ONE `step-usage-0` right after the 2nd parallel bash call `tc-b2`
+    const b2Idx = mainChildren.indexOf('main.t0-tc-b2');
+    expect(b2Idx).toBeGreaterThan(-1);
+    expect(mainChildren[b2Idx + 1]).toBe('main.t0-step-usage-0');
+    expect(nodes.get('main.t0-step-usage-1')).toBeUndefined();
+    expect(nodes.get('main.t0-step-usage-2')).toBeUndefined();
+
+    // Consecutive completed reads stay merged in ONE read-group with inline `omp.usage` rows
+    const readGroupNode = nodes.get('main.t0-read-group-tc-r1');
+    expect(readGroupNode?.k).toBe('tool');
+    expect(readGroupNode?.p['role']).toBe('omp.tool.read');
+
+    const inlineUsage1 = nodes.get('main.t0-read-group-tc-r1.items.usage-1');
+    const inlineUsage2 = nodes.get('main.t0-read-group-tc-r1.items.usage-2');
+    expect(inlineUsage1?.p['role']).toBe('omp.usage');
+    expect(inlineUsage2?.p['role']).toBe('omp.usage');
+    const text1 = ((inlineUsage1?.p['spans'] as Array<{ t?: string }> | undefined) ?? [])
+      .map(s => s.t ?? '')
+      .join('');
+    const text2 = ((inlineUsage2?.p['spans'] as Array<{ t?: string }> | undefined) ?? [])
+      .map(s => s.t ?? '')
+      .join('');
+    expect(text1).toContain('in 2K · out 100 · cache 1K · ttft 400ms · 100.0 tok/s');
+    expect(text2).toContain('in 2.5K · out 150 · cache 2K · 150.0 tok/s');
+
+    await ctx.shutdown();
+  });
+});

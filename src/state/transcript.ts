@@ -377,6 +377,49 @@ export type TurnTimelineRef =
   | { readonly kind: 'assistant'; readonly id: string }
   | { readonly kind: 'notice'; readonly id: string };
 
+/**
+ * Per-turn token & latency telemetry aligned with `omp`'s dual-row usage layout:
+ * - Row 1 (`omp.usage.turn`): `HH:MM · in X · out Y [· cache Z] [· ttft Ts] · <rate unit="tok/s" />`
+ * - Row 2 (`omp.turn.usage`): `[copy] · {elapsed} · {totalTok} tok [· $cost] this turn`
+ *
+ * Timing fields (`ttftMs`, `lastStepDurationMs`, `tps`, `turnElapsedMs`) stay `undefined`
+ * on reconstructed `/resume` turns when real wall-clock timings are unavailable.
+ */
+export interface TurnTelemetry {
+  readonly timestampMs: number;
+  readonly stepInputTokens: number;
+  readonly stepCacheReadTokens: number;
+  readonly stepOutputTokens: number;
+  readonly turnInputTokens: number;
+  readonly turnCacheReadTokens: number;
+  readonly turnOutputTokens: number;
+  readonly costUsd?: number;
+  readonly ttftMs?: number;
+  readonly lastStepDurationMs?: number;
+  readonly tps?: number;
+  readonly turnElapsedMs?: number;
+  readonly transcriptRecordCount?: number;
+  readonly sessionOutputBaseline?: number;
+}
+
+/**
+ * Per-request telemetry captured at each intermediate tool-calling step so
+ * `omp.usage.turn` / `omp.usage` renders live right after each step completes
+ * and folds cleanly inside Tern's work block once the next step starts.
+ */
+export interface StepTelemetry {
+  readonly stepOrdinal: number;
+  readonly anchorToolCallId: string;
+  readonly timestampMs: number;
+  readonly stepInputTokens: number;
+  readonly stepCacheReadTokens: number;
+  readonly stepOutputTokens: number;
+  readonly ttftMs?: number;
+  readonly stepDurationMs?: number;
+  readonly tps?: number;
+  readonly syncedFromTranscript?: boolean;
+}
+
 export interface TranscriptTurn {
   readonly index: number;
   /** Full TSP node ID: `main.turn-<index>`. */
@@ -399,6 +442,10 @@ export interface TranscriptTurn {
   /** Full epoch millisecond timestamp when this turn was created. */
   readonly createdAt: number;
   endedAt?: number;
+  /** Per-turn token & latency telemetry aligned with `omp`'s dual-row usage layout. */
+  telemetry?: TurnTelemetry;
+  /** Per-request telemetry rows anchored to each intermediate tool step. */
+  stepTelemetries?: StepTelemetry[];
   /** True when reconstructed during `session/load` replay where original turn duration is unknown. */
   readonly replayed?: boolean;
   /** Replayed `<system-reminder>` todo phases checkpoint attached to this historical turn. */
@@ -2341,6 +2388,106 @@ export class TranscriptStore {
   get activeTurn(): TranscriptTurn | undefined {
     if (this._activeTurnIndex === null) return undefined;
     return this._turns[this._activeTurnIndex];
+  }
+
+  /**
+   * Returns true while the active turn has at least one non-detached tool call still
+   * waiting for permission or execution (`pending`, `running`, `ask`).
+   */
+  hasRunningToolsInActiveTurn(): boolean {
+    const turn = this.activeTurn;
+    if (!turn) return false;
+    return turn.toolCalls.some(
+      (tool) =>
+        !tool.backgroundRunning &&
+        (tool.status === 'pending' || tool.status === 'running' || tool.status === 'ask'),
+    );
+  }
+
+  /**
+   * Attach or update per-turn token/TPS telemetry and bump turn revision only when values change.
+   */
+  setTurnTelemetry(turnIndex: number, telemetry: TurnTelemetry): boolean {
+    const candidate = this._turns[turnIndex];
+    const turn =
+      candidate?.index === turnIndex ? candidate : this._turns.find((t) => t.index === turnIndex);
+    if (!turn) return false;
+    const prev = turn.telemetry;
+    if (
+      prev &&
+      prev.timestampMs === telemetry.timestampMs &&
+      prev.stepInputTokens === telemetry.stepInputTokens &&
+      prev.stepCacheReadTokens === telemetry.stepCacheReadTokens &&
+      prev.stepOutputTokens === telemetry.stepOutputTokens &&
+      prev.turnInputTokens === telemetry.turnInputTokens &&
+      prev.turnCacheReadTokens === telemetry.turnCacheReadTokens &&
+      prev.turnOutputTokens === telemetry.turnOutputTokens &&
+      prev.costUsd === telemetry.costUsd &&
+      prev.ttftMs === telemetry.ttftMs &&
+      prev.lastStepDurationMs === telemetry.lastStepDurationMs &&
+      prev.tps === telemetry.tps &&
+      prev.turnElapsedMs === telemetry.turnElapsedMs &&
+      prev.transcriptRecordCount === telemetry.transcriptRecordCount &&
+      prev.sessionOutputBaseline === telemetry.sessionOutputBaseline
+    ) {
+      return false;
+    }
+    turn.telemetry = telemetry;
+    this.bumpTurn(turn);
+    return true;
+  }
+
+  /**
+   * Insert or update an intermediate per-step telemetry row and bump turn revision on changes.
+   */
+  upsertTurnStepTelemetry(turnIndex: number, step: StepTelemetry): boolean {
+    const candidate = this._turns[turnIndex];
+    const turn =
+      candidate?.index === turnIndex ? candidate : this._turns.find((t) => t.index === turnIndex);
+    if (!turn) return false;
+    const list = (turn.stepTelemetries ??= []);
+    const existingIdx = list.findIndex((s) => s.stepOrdinal === step.stepOrdinal);
+    if (existingIdx >= 0) {
+      const prev = list[existingIdx]!;
+      if (
+        prev.anchorToolCallId === step.anchorToolCallId &&
+        prev.timestampMs === step.timestampMs &&
+        prev.stepInputTokens === step.stepInputTokens &&
+        prev.stepCacheReadTokens === step.stepCacheReadTokens &&
+        prev.stepOutputTokens === step.stepOutputTokens &&
+        prev.ttftMs === step.ttftMs &&
+        prev.stepDurationMs === step.stepDurationMs &&
+        prev.tps === step.tps &&
+        prev.syncedFromTranscript === step.syncedFromTranscript
+      ) {
+        return false;
+      }
+      list[existingIdx] = step;
+    } else {
+      list.push(step);
+    }
+    this.bumpTurn(turn);
+    return true;
+  }
+
+  /**
+   * Move the latest intermediate step telemetry anchor onto a parallel trailing tool call.
+   */
+  reanchorLatestTurnStepTelemetry(turnIndex: number, anchorToolCallId: string): boolean {
+    const candidate = this._turns[turnIndex];
+    const turn =
+      candidate?.index === turnIndex ? candidate : this._turns.find((t) => t.index === turnIndex);
+    if (!turn || !turn.stepTelemetries || turn.stepTelemetries.length === 0) {
+      return false;
+    }
+    const lastIdx = turn.stepTelemetries.length - 1;
+    const last = turn.stepTelemetries[lastIdx]!;
+    if (last.anchorToolCallId === anchorToolCallId) {
+      return false;
+    }
+    turn.stepTelemetries[lastIdx] = { ...last, anchorToolCallId };
+    this.bumpTurn(turn);
+    return true;
   }
 
   get settledTurnIds(): ReadonlySet<string> {

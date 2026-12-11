@@ -54,6 +54,7 @@ import {
   type McpServerConfig,
   type SessionSummary,
   type SessionUpdateParams,
+  type UsageInfo,
 } from '../acp/protocol';
 import {
   dispatchSlashCommand,
@@ -161,6 +162,8 @@ import {
   areSessionMetricsEqual,
   readTranscriptModelCandidates,
   SessionMetricsTracker,
+  type CapturedStepTiming,
+  type EndStreamTurnOptions,
   type SessionMetricsSnapshot,
 } from '../state/session_metrics';
 import {
@@ -208,7 +211,10 @@ import {
   type AttachmentItem,
   type BackgroundJobItem,
   type PlanState,
+  type StepTelemetry,
   type SubagentEntry,
+  type TranscriptTurn,
+  type TurnTelemetry,
 } from '../state/transcript';
 import {
   buildJobLines,
@@ -903,6 +909,10 @@ export class AppController {
   #replayDrainResolve: (() => void) | null = null;
   #replayDrainReject: ((err: Error) => void) | null = null;
   #replayDrainTimer: ReturnType<typeof setTimeout> | undefined = undefined;
+  #pendingLiveTurnTelemetry: {
+    readonly turnIndex: number;
+    readonly summaryIndex?: number;
+  } | null = null;
   #replayDrainMaxTimer: ReturnType<typeof setTimeout> | undefined = undefined;
   #signalHandlers:
     | { sigint: () => void; sigterm: () => void; sighup: () => void }
@@ -2206,6 +2216,7 @@ export class AppController {
       if (terminalBgRecords.length > 0) {
         this.store.transcript.syncTranscriptBackgroundTasks(terminalBgRecords);
       }
+      this.#applyHistoricalTurnTelemetryFromTranscript();
 
       const effectiveAnchor =
         storedAnchorResult.status === 'found'
@@ -2625,13 +2636,30 @@ export class AppController {
             this.#pendingPlanReviewCandidate = artifactCandidate;
           }
         }
-        if (
+        const isNewToolCall = update.sessionUpdate === 'tool_call';
+        const toolCallId =
+          typeof (update as { toolCallId?: unknown }).toolCallId === 'string'
+            ? (update as { toolCallId: string }).toolCallId
+            : undefined;
+        const wasToolPaused = this.#metricsTracker.isToolPaused;
+        const waitingOnTools =
+          this.store.transcript.hasRunningToolsInActiveTurn() ||
           this.store.hasActiveBackgroundTasks() ||
           this.store.isSwarmWorking ||
-          this.#isSwarmCoordinatorWorking() ||
-          toolFinishedInThisUpdate
-        ) {
-          this.#metricsTracker.pauseForTools();
+          this.#isSwarmCoordinatorWorking();
+        if (waitingOnTools || toolFinishedInThisUpdate) {
+          const capturedStep = this.#metricsTracker.pauseForTools({
+            captureStep: isNewToolCall,
+          });
+          if (capturedStep && toolCallId) {
+            this.#recordIntermediateStepTelemetry(capturedStep, toolCallId);
+            void this.#syncSessionMetricsFromTranscript({ reconcileBackground: false });
+          } else if (wasToolPaused && isNewToolCall && toolCallId) {
+            this.#reanchorLatestStepTelemetry(toolCallId);
+          }
+        }
+        if (!waitingOnTools && toolFinishedInThisUpdate) {
+          this.#metricsTracker.markNextStepReady();
         }
         this.#refreshTray(false);
         this.#syncToolWatchTimer();
@@ -5498,6 +5526,7 @@ export class AppController {
               : [{ type: 'text' as const, text: `${reminderToSend}\n\n` }, ...promptBlocks]
             : promptBlocks;
 
+          this.#metricsTracker.markRequestDispatched();
           const promptPromise = client.prompt({
             sessionId,
             prompt: outboundPrompt,
@@ -5649,6 +5678,7 @@ export class AppController {
             : [{ type: 'text' as const, text: `${reminderToSend}\n\n` }, ...promptBlocks]
           : promptBlocks;
 
+        this.#metricsTracker.markRequestDispatched();
         const result = await client.prompt({
           sessionId,
           prompt: outboundPrompt,
@@ -5832,20 +5862,12 @@ export class AppController {
       needSwarmReply ||
       (this.#pendingBackgroundDone && this.#isSwarmCoordinatorWorking());
 
-    const promptOutputTokens =
-      typeof effectiveResult.usage?.outputTokens === 'number' &&
-      Number.isFinite(effectiveResult.usage.outputTokens) &&
-      effectiveResult.usage.outputTokens > 0
-        ? effectiveResult.usage.outputTokens
-        : undefined;
+    const endStreamOptions = this.#extractEndStreamTurnOptions(effectiveResult.usage);
 
     if (!stillBusy) {
-      const endedSnap = this.#metricsTracker.endStreamTurn(
-        promptOutputTokens !== undefined
-          ? { authoritativeOutputTokens: promptOutputTokens }
-          : undefined
-      );
+      const endedSnap = this.#metricsTracker.endStreamTurn(endStreamOptions);
       this.#applySessionMetricsSnapshot(endedSnap);
+      this.#attachCompletedTurnTelemetry(finishedTurn);
       this.#pendingBackgroundDone = false;
       this.#awaitingPostToolWakeup = false;
       this.#backgroundResumeAnchorStepSeq = 0;
@@ -6473,12 +6495,18 @@ export class AppController {
         terminalToolStatus: 'done',
         terminalTurnStatus: 'done',
       });
+      const settleIdx = finalizedTurn?.index ?? this.#deferredSettleTurnIndex;
+      this.#deferredSettleTurnIndex = null;
       if (this.#metricsTracker.isStreaming) {
         const endedSnap = this.#metricsTracker.endStreamTurn();
         this.#applySessionMetricsSnapshot(endedSnap);
+        const targetTurn =
+          finalizedTurn ??
+          (settleIdx !== null
+            ? this.store.transcript.turns.find(t => t.index === settleIdx)
+            : undefined);
+        this.#attachCompletedTurnTelemetry(targetTurn);
       }
-      const settleIdx = finalizedTurn?.index ?? this.#deferredSettleTurnIndex;
-      this.#deferredSettleTurnIndex = null;
       this.scheduler.renderNow();
       if (settleIdx !== null) {
         this.scheduler.settleTurn(settleIdx);
@@ -10957,6 +10985,9 @@ export class AppController {
         !state.activeQuestion
       ) {
         this.osc.setStatusIdle();
+        if (this.#pendingLiveTurnTelemetry) {
+          void this.#syncSessionMetricsFromTranscript({ reconcileBackground: false });
+        }
       }
     }, DONE_TO_IDLE_DELAY_MS);
   }
@@ -11038,12 +11069,18 @@ export class AppController {
           autoCollapseThought: this.store.autoCollapseThought,
           expandAllTools: state.expandAllTools,
         });
+        const settleIdx = finalizedTurn?.index ?? this.#deferredSettleTurnIndex;
+        this.#deferredSettleTurnIndex = null;
         if (this.#metricsTracker.isStreaming) {
           const endedSnap = this.#metricsTracker.endStreamTurn();
           this.#applySessionMetricsSnapshot(endedSnap);
+          const targetTurn =
+            finalizedTurn ??
+            (settleIdx !== null
+              ? this.store.transcript.turns.find(t => t.index === settleIdx)
+              : undefined);
+          this.#attachCompletedTurnTelemetry(targetTurn);
         }
-        const settleIdx = finalizedTurn?.index ?? this.#deferredSettleTurnIndex;
-        this.#deferredSettleTurnIndex = null;
         const toSettle = [...this.#unsettledSteerTurnIndices];
         if (settleIdx !== null) {
           toSettle.push(settleIdx);
@@ -11162,9 +11199,263 @@ export class AppController {
   #bindSessionMetrics(sessionId: string | null, autoSync = true): void {
     this.#metricsTracker.setSession(sessionId);
     this.#lastTpsStoreFlushAt = 0;
+    this.#pendingLiveTurnTelemetry = null;
     this.store.setSessionMetrics(null);
     if (sessionId && autoSync) {
       void this.#syncSessionMetricsFromTranscript();
+    }
+  }
+
+  #extractEndStreamTurnOptions(usage?: UsageInfo): EndStreamTurnOptions | undefined {
+    if (!usage) return undefined;
+    const raw = usage as Record<string, unknown>;
+    const authoritativeOutputTokens =
+      typeof usage.outputTokens === 'number' &&
+      Number.isFinite(usage.outputTokens) &&
+      usage.outputTokens > 0
+        ? usage.outputTokens
+        : undefined;
+    const authoritativeInputTokens =
+      typeof usage.inputTokens === 'number' &&
+      Number.isFinite(usage.inputTokens) &&
+      usage.inputTokens >= 0
+        ? usage.inputTokens
+        : undefined;
+    const rawCache =
+      typeof raw['cachedInputTokens'] === 'number'
+        ? raw['cachedInputTokens']
+        : typeof raw['cacheReadTokens'] === 'number'
+          ? raw['cacheReadTokens']
+          : undefined;
+    const authoritativeCacheReadTokens =
+      rawCache !== undefined && Number.isFinite(rawCache) && rawCache >= 0
+        ? rawCache
+        : undefined;
+
+    let costUsd: number | undefined;
+    if (typeof raw['costUsd'] === 'number' && Number.isFinite(raw['costUsd']) && raw['costUsd'] >= 0) {
+      costUsd = raw['costUsd'];
+    } else if (
+      typeof raw['totalCostUsd'] === 'number' &&
+      Number.isFinite(raw['totalCostUsd']) &&
+      raw['totalCostUsd'] >= 0
+    ) {
+      costUsd = raw['totalCostUsd'];
+    } else if (raw['cost'] && typeof raw['cost'] === 'object' && !Array.isArray(raw['cost'])) {
+      const costObj = raw['cost'] as { amount?: unknown; currency?: unknown };
+      const currency = typeof costObj.currency === 'string' ? costObj.currency.toUpperCase() : '';
+      if (
+        (currency === '' || currency === 'USD') &&
+        typeof costObj.amount === 'number' &&
+        Number.isFinite(costObj.amount) &&
+        costObj.amount >= 0
+      ) {
+        costUsd = costObj.amount;
+      }
+    }
+
+    if (
+      authoritativeOutputTokens === undefined &&
+      authoritativeInputTokens === undefined &&
+      authoritativeCacheReadTokens === undefined &&
+      costUsd === undefined
+    ) {
+      return undefined;
+    }
+
+    return {
+      ...(authoritativeOutputTokens !== undefined ? { authoritativeOutputTokens } : {}),
+      ...(authoritativeInputTokens !== undefined ? { authoritativeInputTokens } : {}),
+      ...(authoritativeCacheReadTokens !== undefined ? { authoritativeCacheReadTokens } : {}),
+      ...(costUsd !== undefined ? { costUsd } : {}),
+    };
+  }
+
+  #attachCompletedTurnTelemetry(turn: TranscriptTurn | undefined): void {
+    if (!turn || turn.status !== 'done') return;
+    const summary = this.#metricsTracker.getLastCompletedTurnSummary();
+    if (!summary) return;
+    const telemetry: TurnTelemetry = {
+      timestampMs: summary.timestampMs,
+      stepInputTokens: summary.stepInputTokens,
+      stepCacheReadTokens: summary.stepCacheReadTokens,
+      stepOutputTokens: summary.stepOutputTokens,
+      turnInputTokens: summary.turnInputTokens,
+      turnCacheReadTokens: summary.turnCacheReadTokens,
+      turnOutputTokens: summary.turnOutputTokens,
+      ...(summary.costUsd !== undefined ? { costUsd: summary.costUsd } : {}),
+      ...(summary.ttftMs !== undefined ? { ttftMs: summary.ttftMs } : {}),
+      ...(summary.lastStepDurationMs !== undefined
+        ? { lastStepDurationMs: summary.lastStepDurationMs }
+        : {}),
+      ...(summary.stepTps !== undefined ? { tps: summary.stepTps } : {}),
+      ...(summary.turnElapsedMs !== undefined ? { turnElapsedMs: summary.turnElapsedMs } : {}),
+      transcriptRecordCount: summary.transcriptRecordCount,
+      sessionOutputBaseline: summary.sessionOutputBaseline,
+    };
+    this.store.transcript.setTurnTelemetry(turn.index, telemetry);
+    this.#pendingLiveTurnTelemetry = {
+      turnIndex: turn.index,
+      ...(summary.transcriptSummaryIndex !== undefined
+        ? { summaryIndex: summary.transcriptSummaryIndex }
+        : {}),
+    };
+  }
+
+  #calibratePendingLiveTurnTelemetry(): boolean {
+    const pending = this.#pendingLiveTurnTelemetry;
+    if (!pending) return false;
+    if (pending.summaryIndex === undefined && this.#metricsTracker.isStreaming) {
+      return false;
+    }
+    const turn = this.store.transcript.turns.find(t => t.index === pending.turnIndex);
+    if (!turn || turn.status !== 'done' || !turn.telemetry) return false;
+
+    const liveSummary = this.#metricsTracker.getLastLiveTurnTokenSummary(pending.summaryIndex);
+    if (!liveSummary || liveSummary.recordCount <= (turn.telemetry.transcriptRecordCount ?? 0)) {
+      return false;
+    }
+
+    let tps = turn.telemetry.tps;
+    if (
+      turn.telemetry.lastStepDurationMs !== undefined &&
+      turn.telemetry.lastStepDurationMs > 100 &&
+      liveSummary.stepOutputTokens > 0
+    ) {
+      const candidate = liveSummary.stepOutputTokens / (turn.telemetry.lastStepDurationMs / 1000);
+      if (Number.isFinite(candidate) && candidate > 0 && candidate <= 50_000) {
+        tps = candidate;
+      }
+    }
+
+    const updated: TurnTelemetry = {
+      timestampMs: liveSummary.lastStepTimestampMs ?? turn.telemetry.timestampMs,
+      stepInputTokens: liveSummary.stepInputTokens,
+      stepCacheReadTokens: liveSummary.stepCacheReadTokens,
+      stepOutputTokens: liveSummary.stepOutputTokens,
+      turnInputTokens: liveSummary.turnInputTokens,
+      turnCacheReadTokens: liveSummary.turnCacheReadTokens,
+      turnOutputTokens: liveSummary.turnOutputTokens,
+      ...(turn.telemetry.costUsd !== undefined ? { costUsd: turn.telemetry.costUsd } : {}),
+      ...(turn.telemetry.ttftMs !== undefined ? { ttftMs: turn.telemetry.ttftMs } : {}),
+      ...(turn.telemetry.lastStepDurationMs !== undefined
+        ? { lastStepDurationMs: turn.telemetry.lastStepDurationMs }
+        : {}),
+      ...(tps !== undefined ? { tps } : {}),
+      ...(turn.telemetry.turnElapsedMs !== undefined
+        ? { turnElapsedMs: turn.telemetry.turnElapsedMs }
+        : {}),
+      transcriptRecordCount: liveSummary.recordCount,
+      ...(turn.telemetry.sessionOutputBaseline !== undefined
+        ? { sessionOutputBaseline: turn.telemetry.sessionOutputBaseline }
+        : {}),
+    };
+    return this.store.transcript.setTurnTelemetry(turn.index, updated);
+  }
+
+  #recordIntermediateStepTelemetry(captured: CapturedStepTiming, anchorToolCallId: string): void {
+    const activeTurn = this.store.transcript.activeTurn;
+    if (!activeTurn) return;
+    const initialStep: StepTelemetry = {
+      stepOrdinal: captured.stepOrdinal,
+      anchorToolCallId,
+      timestampMs: captured.endedAt,
+      stepInputTokens: 0,
+      stepCacheReadTokens: 0,
+      stepOutputTokens: 0,
+      ...(captured.ttftMs !== undefined ? { ttftMs: captured.ttftMs } : {}),
+      stepDurationMs: captured.durationMs,
+      syncedFromTranscript: false,
+    };
+    this.store.transcript.upsertTurnStepTelemetry(activeTurn.index, initialStep);
+    this.#syncLiveStepTelemetries();
+  }
+
+  #reanchorLatestStepTelemetry(anchorToolCallId: string): void {
+    const activeTurn = this.store.transcript.activeTurn;
+    if (!activeTurn) return;
+    this.store.transcript.reanchorLatestTurnStepTelemetry(activeTurn.index, anchorToolCallId);
+  }
+
+  #syncLiveStepTelemetries(): boolean {
+    const targets: Array<{ readonly turn: TranscriptTurn; readonly summaryIndex?: number }> = [];
+    const activeTurn = this.store.transcript.activeTurn;
+    if (activeTurn?.stepTelemetries && activeTurn.stepTelemetries.length > 0) {
+      targets.push({ turn: activeTurn });
+    }
+    const pending = this.#pendingLiveTurnTelemetry;
+    if (
+      pending &&
+      pending.turnIndex !== activeTurn?.index &&
+      (pending.summaryIndex !== undefined || !this.#metricsTracker.isStreaming)
+    ) {
+      const pendingTurn = this.store.transcript.turns.find(t => t.index === pending.turnIndex);
+      if (pendingTurn?.stepTelemetries && pendingTurn.stepTelemetries.length > 0) {
+        targets.push({ turn: pendingTurn, summaryIndex: pending.summaryIndex });
+      }
+    }
+    if (targets.length === 0) return false;
+
+    let changed = false;
+    for (const target of targets) {
+      const records = this.#metricsTracker.getLiveTurnStepTokenRecords(target.summaryIndex);
+      if (records.length === 0) continue;
+      for (const step of target.turn.stepTelemetries ?? []) {
+        if (step.syncedFromTranscript) continue;
+        const rec = records[step.stepOrdinal];
+        if (!rec) continue;
+        let tps = step.tps;
+        if (step.stepDurationMs !== undefined && step.stepDurationMs > 100 && rec.outputTokens > 0) {
+          const candidate = rec.outputTokens / (step.stepDurationMs / 1000);
+          if (Number.isFinite(candidate) && candidate > 0 && candidate <= 50_000) {
+            tps = candidate;
+          }
+        }
+        const updated: StepTelemetry = {
+          stepOrdinal: step.stepOrdinal,
+          anchorToolCallId: step.anchorToolCallId,
+          timestampMs: rec.timestampMs ?? step.timestampMs,
+          stepInputTokens: rec.inputTokens,
+          stepCacheReadTokens: rec.cacheReadTokens,
+          stepOutputTokens: rec.outputTokens,
+          ...(step.ttftMs !== undefined ? { ttftMs: step.ttftMs } : {}),
+          ...(step.stepDurationMs !== undefined ? { stepDurationMs: step.stepDurationMs } : {}),
+          ...(tps !== undefined ? { tps } : {}),
+          syncedFromTranscript: true,
+        };
+        if (this.store.transcript.upsertTurnStepTelemetry(target.turn.index, updated)) {
+          changed = true;
+        }
+      }
+    }
+    return changed;
+  }
+
+  #applyHistoricalTurnTelemetryFromTranscript(): void {
+    if (this.#metricsTracker.isTranscriptHeadTruncated()) return;
+    const summaries = this.#metricsTracker.getTurnTokenSummaries();
+    const replayedUserTurns = this.store.transcript.turns.filter(
+      t => t.replayed && t.user !== undefined
+    );
+    if (summaries.length === 0 || summaries.length !== replayedUserTurns.length) {
+      return;
+    }
+    for (let i = 0; i < summaries.length; i++) {
+      const summary = summaries[i]!;
+      const turn = replayedUserTurns[i]!;
+      const totalTokens =
+        summary.turnInputTokens + summary.turnCacheReadTokens + summary.turnOutputTokens;
+      if (summary.recordCount <= 0 || totalTokens <= 0) continue;
+      this.store.transcript.setTurnTelemetry(turn.index, {
+        timestampMs: summary.lastStepTimestampMs ?? turn.createdAt,
+        stepInputTokens: summary.stepInputTokens,
+        stepCacheReadTokens: summary.stepCacheReadTokens,
+        stepOutputTokens: summary.stepOutputTokens,
+        turnInputTokens: summary.turnInputTokens,
+        turnCacheReadTokens: summary.turnCacheReadTokens,
+        turnOutputTokens: summary.turnOutputTokens,
+        transcriptRecordCount: summary.recordCount,
+      });
     }
   }
 
@@ -11195,6 +11486,12 @@ export class AppController {
       this.#backgroundWaitLastProgressAt = this.#now();
     }
     let dirty = this.#applySessionMetricsSnapshot(snap);
+    if (this.#calibratePendingLiveTurnTelemetry()) {
+      dirty = true;
+    }
+    if (this.#syncLiveStepTelemetries()) {
+      dirty = true;
+    }
     const checkpoint = this.#metricsTracker.getLatestCheckpoint();
     if (checkpoint && this.store.transcript.applyTranscriptCompactionCheckpoint(checkpoint)) {
       dirty = true;

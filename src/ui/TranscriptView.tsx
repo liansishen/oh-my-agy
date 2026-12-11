@@ -14,6 +14,7 @@ import {
   formatTurnTime,
   type ActiveQuestionCard,
   type NoticeItem,
+  type StepTelemetry,
   type SubagentEntry,
   type ToolCallItem,
   type ToolDiffItem,
@@ -102,6 +103,20 @@ function formatCompactTokenCount(tokens: number): string {
   return String(tokens);
 }
 
+function formatUsageTokenCount(tokens: number): string {
+  const safe = Math.max(0, tokens);
+  if (safe >= 1_000_000) {
+    return `${(safe / 1_000_000).toFixed(1).replace(/\.0$/, '')}M`;
+  }
+  if (safe >= 10_000) {
+    return `${Math.round(safe / 1_000)}K`;
+  }
+  if (safe >= 1_000) {
+    return `${(safe / 1_000).toFixed(1).replace(/\.0$/, '')}K`;
+  }
+  return String(Math.round(safe));
+}
+
 function formatTurnUsageLabel(turn: TranscriptTurn): string {
   const parts: string[] = [];
   if (!turn.replayed && turn.endedAt !== undefined) {
@@ -112,6 +127,161 @@ function formatTurnUsageLabel(turn: TranscriptTurn): string {
     parts.push(toolCount === 1 ? '1 tool' : `${toolCount} tools`);
   }
   return parts.length > 0 ? parts.join(' · ') : 'done';
+}
+
+function formatTurnUsageFooter(
+  turn: TranscriptTurn,
+  isZh: boolean,
+): { readonly text: string; readonly tooltip?: string } {
+  const telemetry = turn.telemetry;
+  const turnTotal = telemetry
+    ? telemetry.turnInputTokens + telemetry.turnCacheReadTokens + telemetry.turnOutputTokens
+    : 0;
+  if (!telemetry || turnTotal <= 0) {
+    return { text: formatTurnUsageLabel(turn) };
+  }
+
+  const elapsedMs =
+    telemetry.turnElapsedMs ??
+    (!turn.replayed && turn.endedAt !== undefined
+      ? Math.max(0, turn.endedAt - turn.startedAt)
+      : undefined);
+  const summaryParts: string[] = [];
+  if (elapsedMs !== undefined) {
+    summaryParts.push(formatShortDuration(elapsedMs));
+  }
+  summaryParts.push(`${formatUsageTokenCount(turnTotal)} tok`);
+  if (telemetry.costUsd !== undefined && telemetry.costUsd > 0) {
+    summaryParts.push(`$${telemetry.costUsd.toFixed(2)}`);
+  }
+  const text = `${summaryParts.join(' · ')} ${isZh ? '本轮' : 'this turn'}`;
+
+  const breakdown: string[] = [];
+  if (telemetry.turnInputTokens > 0) {
+    breakdown.push(`${telemetry.turnInputTokens.toLocaleString('en-US')} in`);
+  }
+  if (telemetry.turnCacheReadTokens > 0) {
+    breakdown.push(`${telemetry.turnCacheReadTokens.toLocaleString('en-US')} cache`);
+  }
+  if (telemetry.turnOutputTokens > 0) {
+    breakdown.push(`${telemetry.turnOutputTokens.toLocaleString('en-US')} out`);
+  }
+  const tokenDesc =
+    breakdown.length > 0
+      ? `${turnTotal.toLocaleString('en-US')} tokens (${breakdown.join(' · ')})`
+      : `${turnTotal.toLocaleString('en-US')} tokens`;
+
+  const tooltipParts: string[] = [];
+  if (elapsedMs !== undefined) {
+    tooltipParts.push(formatShortDuration(elapsedMs));
+  }
+  tooltipParts.push(tokenDesc);
+  if (telemetry.costUsd !== undefined && telemetry.costUsd > 0) {
+    tooltipParts.push(`$${telemetry.costUsd.toFixed(4)}`);
+  }
+  if (telemetry.ttftMs !== undefined && telemetry.ttftMs > 0) {
+    tooltipParts.push(
+      isZh
+        ? `首响 ${formatShortDuration(telemetry.ttftMs)}`
+        : `first token ${formatShortDuration(telemetry.ttftMs)}`,
+    );
+  }
+  const tooltip = `${isZh ? '本轮：' : 'This turn: '}${tooltipParts.join(' · ')}`;
+  return { text, tooltip };
+}
+
+interface UsageRowMetrics {
+  readonly timestampMs: number;
+  readonly stepInputTokens: number;
+  readonly stepCacheReadTokens: number;
+  readonly stepOutputTokens: number;
+  readonly ttftMs?: number;
+  readonly tps?: number;
+}
+
+function formatUsageMetricsText(data: UsageRowMetrics, hour12: boolean): string {
+  const parts: string[] = [formatTurnTime(data.timestampMs, hour12)];
+  if (data.stepInputTokens > 0) {
+    parts.push(`in ${formatUsageTokenCount(data.stepInputTokens)}`);
+  }
+  if (data.stepOutputTokens > 0) {
+    parts.push(`out ${formatUsageTokenCount(data.stepOutputTokens)}`);
+  }
+  if (data.stepCacheReadTokens > 0) {
+    parts.push(`cache ${formatUsageTokenCount(data.stepCacheReadTokens)}`);
+  }
+  if (data.ttftMs !== undefined && data.ttftMs > 0) {
+    parts.push(`ttft ${formatShortDuration(data.ttftMs)}`);
+  }
+  return parts.join(' · ');
+}
+
+function renderUsageMetricsRowNode(
+  colKey: string,
+  data: UsageRowMetrics,
+  hour12: boolean,
+): JSX.Element | null {
+  const hasMetrics =
+    data.stepInputTokens + data.stepCacheReadTokens + data.stepOutputTokens > 0 ||
+    (data.ttftMs !== undefined && data.ttftMs > 0) ||
+    (data.tps !== undefined && data.tps > 0);
+  if (!hasMetrics) {
+    return null;
+  }
+
+  const rowChildren: JSX.Element[] = [
+    <text key="metrics" spans={[{ t: formatUsageMetricsText(data, hour12), s: 'dim' }]} />,
+  ];
+  if (typeof data.tps === 'number' && Number.isFinite(data.tps) && data.tps > 0) {
+    rowChildren.push(
+      <text key="sep" spans={[{ t: ' · ', s: 'dim' }]} />,
+      <rate key="rate" value={data.tps} unit="tok/s" />,
+    );
+  }
+
+  return (
+    <col key={colKey}>
+      <row
+        key="usage"
+        role="omp.usage.turn"
+        title={formatFullLocalTime(data.timestampMs, hour12)}
+        gap="none"
+        align="center"
+      >
+        {rowChildren}
+      </row>
+    </col>
+  );
+}
+
+function renderTurnUsageRowNode(
+  turn: TranscriptTurn,
+  turnPrefix: string,
+  hour12: boolean,
+): JSX.Element | null {
+  if (turn.status !== 'done' || turn.assistantText.trim().length === 0 || !turn.telemetry) {
+    return null;
+  }
+  return renderUsageMetricsRowNode(`${turnPrefix}usage`, turn.telemetry, hour12);
+}
+
+function renderStepUsageRowNode(
+  step: StepTelemetry,
+  turnPrefix: string,
+  hour12: boolean,
+): JSX.Element | null {
+  if (step.stepInputTokens + step.stepCacheReadTokens + step.stepOutputTokens <= 0) {
+    return null;
+  }
+  return renderUsageMetricsRowNode(`${turnPrefix}step-usage-${step.stepOrdinal}`, step, hour12);
+}
+
+function formatStepUsageInlineText(step: StepTelemetry, hour12: boolean): string {
+  const base = formatUsageMetricsText(step, hour12);
+  if (typeof step.tps === 'number' && Number.isFinite(step.tps) && step.tps > 0) {
+    return `${base} · ${step.tps.toFixed(1)} tok/s`;
+  }
+  return base;
 }
 
 const formattedDiffCache = new WeakMap<ToolDiffItem, string>();
@@ -162,6 +332,17 @@ function computeCompletedTurnMemoKey(
     String(toolPreviewLines),
     hashTextFingerprint(turn.user?.text ?? ''),
     String(turn.user?.attachments.length ?? 0),
+    turn.telemetry
+      ? `${turn.telemetry.timestampMs}:${turn.telemetry.stepInputTokens}:${turn.telemetry.stepCacheReadTokens}:${turn.telemetry.stepOutputTokens}:${turn.telemetry.turnInputTokens}:${turn.telemetry.turnCacheReadTokens}:${turn.telemetry.turnOutputTokens}:${turn.telemetry.costUsd ?? ''}:${turn.telemetry.ttftMs ?? ''}:${turn.telemetry.lastStepDurationMs ?? ''}:${turn.telemetry.tps ?? ''}:${turn.telemetry.turnElapsedMs ?? ''}:${turn.telemetry.transcriptRecordCount ?? ''}`
+      : '',
+    turn.stepTelemetries?.length
+      ? turn.stepTelemetries
+          .map(
+            s =>
+              `${s.stepOrdinal}:${s.anchorToolCallId}:${s.timestampMs}:${s.stepInputTokens}:${s.stepCacheReadTokens}:${s.stepOutputTokens}:${s.ttftMs ?? ''}:${s.stepDurationMs ?? ''}:${s.tps ?? ''}`,
+          )
+          .join('|')
+      : '',
   ];
 
   for (const th of turn.thoughts) {
@@ -1540,8 +1721,15 @@ function renderTurnFooterNodes(
   }
 
   if (turn.status === 'done' && turn.assistantText.trim().length > 0) {
+    const footer = formatTurnUsageFooter(turn, isZh);
     nodes.push(
-      <row key="turn-usage" role="omp.turn.usage" gap="xs" align="center">
+      <row
+        key="turn-usage"
+        role="omp.turn.usage"
+        title={footer.tooltip}
+        gap="xs"
+        align="center"
+      >
         <icon
           key="copy"
           name="copy"
@@ -1552,7 +1740,7 @@ function renderTurnFooterNodes(
           onClick={() => callbacks.onCopyAnswer(turn.assistantText)}
         />
         <text key="dot" text="·" />
-        <text key="text" text={formatTurnUsageLabel(turn)} />
+        <text key="text" text={footer.text} />
       </row>
     );
   }
@@ -1717,6 +1905,12 @@ export function TranscriptView(props: TranscriptViewProps): JSX.Element {
           showThinking: state.showThinking,
           toolDisplayMode: state.toolDisplayMode,
         });
+        const stepTelemetryByToolId = new Map<string, StepTelemetry>();
+        for (const step of turn.stepTelemetries ?? []) {
+          if (step.stepInputTokens + step.stepCacheReadTokens + step.stepOutputTokens > 0) {
+            stepTelemetryByToolId.set(step.anchorToolCallId, step);
+          }
+        }
         const footerNodes = renderTurnFooterNodes(turn, callbacks, locale);
 
         let lastAssistantGroupIdx = -1;
@@ -1968,6 +2162,15 @@ export function TranscriptView(props: TranscriptViewProps): JSX.Element {
                 {isFinalAssistantGroup ? footerNodes : null}
               </col>
             );
+            if (isFinalAssistantGroup) {
+              const usageNodeKey = `${turnPrefix}usage`;
+              const usageRowNode = !isEvicted(usageNodeKey)
+                ? renderTurnUsageRowNode(turn, turnPrefix, state.hour12)
+                : null;
+              if (usageRowNode) {
+                turnNodes.push(usageRowNode);
+              }
+            }
             return;
           }
 
@@ -2029,8 +2232,8 @@ export function TranscriptView(props: TranscriptViewProps): JSX.Element {
                 }}
               >
                 <col key="items" gap="none">
-                  {group.tools.map(tool =>
-                    renderToolItem(
+                  {group.tools.flatMap(tool => {
+                    const toolNode = renderToolItem(
                       tool,
                       [],
                       toolPreviewLines,
@@ -2039,8 +2242,21 @@ export function TranscriptView(props: TranscriptViewProps): JSX.Element {
                       turn.status,
                       now,
                       callbacks
-                    )
-                  )}
+                    );
+                    const step = stepTelemetryByToolId.get(tool.toolCallId);
+                    if (!step) {
+                      return [toolNode];
+                    }
+                    return [
+                      toolNode,
+                      <text
+                        key={`usage-${step.stepOrdinal}`}
+                        role="omp.usage"
+                        wrap="word"
+                        spans={[{ t: formatStepUsageInlineText(step, state.hour12), s: 'dim' }]}
+                      />,
+                    ];
+                  })}
                 </col>
               </tool>
             );
@@ -2066,6 +2282,16 @@ export function TranscriptView(props: TranscriptViewProps): JSX.Element {
                 nodeKey
               )
             );
+            const step = stepTelemetryByToolId.get(group.tool.toolCallId);
+            if (step) {
+              const stepKey = `${turnPrefix}step-usage-${step.stepOrdinal}`;
+              if (!isEvicted(stepKey)) {
+                const stepNode = renderStepUsageRowNode(step, turnPrefix, state.hour12);
+                if (stepNode) {
+                  turnNodes.push(stepNode);
+                }
+              }
+            }
             return;
           }
 
@@ -2082,6 +2308,13 @@ export function TranscriptView(props: TranscriptViewProps): JSX.Element {
                 {footerNodes}
               </col>
             );
+            const usageNodeKey = `${turnPrefix}usage`;
+            const usageRowNode = !isEvicted(usageNodeKey)
+              ? renderTurnUsageRowNode(turn, turnPrefix, state.hour12)
+              : null;
+            if (usageRowNode) {
+              turnNodes.push(usageRowNode);
+            }
           }
         }
 
