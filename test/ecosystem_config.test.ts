@@ -1503,4 +1503,61 @@ describe('Usage quota parsing & fetching (agy -p /usage)', () => {
     });
     expect(unsupported.supported).toBe(false);
   });
+
+  test('agy 1.5.29: parseUsageQuotaOutput parses count-based remaining_amount and "<N> remaining" buckets', () => {
+    const jsonCounted = JSON.stringify({
+      status: 'SUCCESS',
+      response: 'Image Credits\tDaily Quota\t12 remaining\t\n',
+      command: {
+        name: 'usage',
+        data: {
+          groups: [
+            {
+              name: 'Image Credits',
+              buckets: [
+                {
+                  id: 'img-daily',
+                  name: 'Daily Quota',
+                  remaining_amount: 12,
+                  reset_time: '2026-12-15T00:00:00Z',
+                },
+              ],
+            },
+            {
+              name: 'Gemini Models',
+              buckets: [
+                {
+                  id: 'gemini-5h',
+                  name: 'Five Hour Limit Remaining',
+                  window: '5h',
+                  remaining_fraction: 0.72,
+                },
+              ],
+            },
+          ],
+        },
+      },
+    });
+    const parsedJson = parseUsageQuotaOutput(jsonCounted);
+    expect(parsedJson?.groups).toHaveLength(2);
+    expect(parsedJson?.groups[0]?.buckets[0]).toMatchObject({
+      id: 'img-daily',
+      name: 'Daily Quota',
+      remainingAmount: 12,
+      resetTime: '2026-12-15T00:00:00Z',
+    });
+    expect(parsedJson?.groups[0]?.buckets[0]?.remainingFraction).toBeUndefined();
+    expect(parsedJson?.groups[1]?.buckets[0]?.remainingPercent).toBe(72);
+
+    const plainCounted = [
+      'Quota:',
+      'Image Credits          Daily Quota     8 remaining     2026-12-15T00:00:00Z',
+      'Audio Credits          Weekly Quota    quota info unavailable',
+    ].join('\n');
+    const parsedPlain = parseUsageQuotaOutput(plainCounted);
+    expect(parsedPlain?.groups).toHaveLength(2);
+    expect(parsedPlain?.groups[0]?.buckets[0]?.remainingAmount).toBe(8);
+    expect(parsedPlain?.groups[0]?.buckets[0]?.resetTime).toBe('2026-12-15T00:00:00Z');
+    expect(parsedPlain?.groups[1]?.buckets[0]?.remainingAmount).toBeUndefined();
+  });
 });

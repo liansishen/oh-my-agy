@@ -128,6 +128,7 @@ export type FocusMode =
   | 'settings'
   | 'info';
 
+export const GIT_FILTER_NODE_ID = 'layer.git.app.side.filter.input';
 export const GIT_SUMMARY_NODE_ID = 'layer.git.app.side.commit.summary.input';
 export const GIT_BODY_NODE_ID = 'layer.git.app.side.commit.body';
 export const PLAN_REVIEW_SAVE_INPUT_ID = 'layer.planReview.root.save.input';
@@ -1269,6 +1270,7 @@ export class AppStore {
       return this._planReview?.saving !== null ? PLAN_REVIEW_SAVE_INPUT_ID : null;
     }
     if (mode === 'git') {
+      if (this._gitOverlay?.focusedField === 'filter') return GIT_FILTER_NODE_ID;
       if (this._gitOverlay?.focusedField === 'summary') return GIT_SUMMARY_NODE_ID;
       if (this._gitOverlay?.focusedField === 'description') return GIT_BODY_NODE_ID;
       return null;
@@ -1303,6 +1305,10 @@ export class AppStore {
         : null;
     }
     if (mode === 'git') {
+      if (nodeId === GIT_FILTER_NODE_ID) {
+        this.setGitFocusedField('filter');
+        return GIT_FILTER_NODE_ID;
+      }
       if (nodeId === GIT_SUMMARY_NODE_ID) {
         this.setGitFocusedField('summary');
         return GIT_SUMMARY_NODE_ID;
@@ -2793,6 +2799,7 @@ export class AppStore {
       viewMode: 'split',
       wrap: false,
       sidebarStyle: 'path',
+      filterQuery: '',
       foldedSections: { unstaged: false, staged: false },
       foldedDirs: {},
       commitSummary: '',
@@ -2829,7 +2836,7 @@ export class AppStore {
 
   setGitOverlaySnapshot(snapshot: GitRepoSnapshot): string | null {
     if (!this._gitOverlay) return null;
-    const allFiles = getAllVisibleGitFiles(snapshot);
+    const allFiles = getAllVisibleGitFiles(snapshot, this._gitOverlay.filterQuery);
     const prevKey = this._gitOverlay.selectedFileKey;
     const keepKey =
       prevKey && allFiles.some(f => gitFileKey(f.area, f.path) === prevKey) ? prevKey : null;
@@ -2845,6 +2852,33 @@ export class AppStore {
     };
     this.emit();
     return nextKey;
+  }
+
+  setGitFilterQuery(filterQuery: string): {
+    readonly nextKey: string | null;
+    readonly changed: boolean;
+  } {
+    if (!this._gitOverlay) return { nextKey: null, changed: false };
+    const allFiles = getAllVisibleGitFiles(this._gitOverlay.snapshot, filterQuery);
+    const prevKey = this._gitOverlay.selectedFileKey;
+    const keepKey =
+      prevKey && allFiles.some(f => gitFileKey(f.area, f.path) === prevKey) ? prevKey : null;
+    const nextKey =
+      keepKey ?? (allFiles[0] ? gitFileKey(allFiles[0].area, allFiles[0].path) : null);
+    const changed = nextKey !== prevKey;
+    this._gitOverlay = {
+      ...this._gitOverlay,
+      filterQuery,
+      selectedFileKey: nextKey,
+      ...(changed
+        ? {
+            diffLoading: nextKey !== null,
+            diff: null,
+          }
+        : {}),
+    };
+    this.emit();
+    return { nextKey, changed };
   }
 
   selectGitFileKey(fileKey: string | null): void {

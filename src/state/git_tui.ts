@@ -71,7 +71,7 @@ export interface GitOverlayStatusMessage {
   readonly tone: 'success' | 'warning' | 'error' | 'accent' | 'muted';
 }
 
-export type GitFocusedField = 'summary' | 'description' | null;
+export type GitFocusedField = 'filter' | 'summary' | 'description' | null;
 
 export interface GitOverlayState {
   readonly loading: boolean;
@@ -84,6 +84,7 @@ export interface GitOverlayState {
   readonly viewMode: GitDiffViewMode;
   readonly wrap: boolean;
   readonly sidebarStyle: GitSidebarStyle;
+  readonly filterQuery: string;
   readonly foldedSections: Readonly<Record<'unstaged' | 'staged', boolean>>;
   readonly foldedDirs: Readonly<Record<string, boolean>>;
   readonly commitSummary: string;
@@ -1511,10 +1512,115 @@ export function buildGitSidebarEntries(
   return out;
 }
 
-export function getAllVisibleGitFiles(snapshot: GitRepoSnapshot | null): readonly GitChangedFile[] {
-  if (!snapshot) return [];
-  if (snapshot.clean) {
-    return snapshot.headCommit?.files ?? [];
+export interface ParsedGitDiffQuery {
+  readonly includePathPatterns: readonly string[];
+  readonly excludePathPatterns: readonly string[];
+  readonly contentTerms: readonly string[];
+}
+
+export function parseGitDiffFilterQuery(query: string): ParsedGitDiffQuery {
+  const includePathPatterns: string[] = [];
+  const excludePathPatterns: string[] = [];
+  const contentTerms: string[] = [];
+
+  for (const token of query.trim().split(/\s+/)) {
+    if (!token) continue;
+    const negMatch = /^-f:(.*)$/i.exec(token);
+    if (negMatch) {
+      if (negMatch[1]) {
+        excludePathPatterns.push(negMatch[1]);
+      }
+      continue;
+    }
+    const posMatch = /^f:(.*)$/i.exec(token);
+    if (posMatch) {
+      if (posMatch[1]) {
+        includePathPatterns.push(posMatch[1]);
+      }
+      continue;
+    }
+    contentTerms.push(token);
   }
-  return [...snapshot.unstaged, ...snapshot.staged];
+
+  return { includePathPatterns, excludePathPatterns, contentTerms };
+}
+
+export function matchGitPathPattern(filePath: string, pattern: string): boolean {
+  const normalizedPattern = pattern.trim();
+  if (!normalizedPattern) return true;
+  if (!normalizedPattern.includes('*') && !normalizedPattern.includes('?')) {
+    return filePath.toLowerCase().includes(normalizedPattern.toLowerCase());
+  }
+  const regexBody = normalizedPattern
+    .split('')
+    .map(ch => {
+      if (ch === '*') return '.*';
+      if (ch === '?') return '.';
+      return ch.replace(/[.+^${}()|[\]\\]/g, '\\$&');
+    })
+    .join('');
+  return new RegExp(`^(?:.*/)?${regexBody}$`, 'i').test(filePath);
+}
+
+export function matchesGitFileFilter(
+  file: GitChangedFile,
+  query: string,
+  diffText?: string,
+): boolean {
+  if (!query.trim()) return true;
+  const parsed = parseGitDiffFilterQuery(query);
+  const candidates = file.origPath ? [file.path, file.origPath] : [file.path];
+
+  for (const inc of parsed.includePathPatterns) {
+    if (!candidates.some(c => matchGitPathPattern(c, inc))) {
+      return false;
+    }
+  }
+
+  for (const exc of parsed.excludePathPatterns) {
+    if (candidates.some(c => matchGitPathPattern(c, exc))) {
+      return false;
+    }
+  }
+
+  if (parsed.contentTerms.length > 0) {
+    if (diffText !== undefined) {
+      const lowerDiff = diffText.toLowerCase();
+      for (const term of parsed.contentTerms) {
+        const lowerTerm = term.toLowerCase();
+        const matchesPath = candidates.some(c => c.toLowerCase().includes(lowerTerm));
+        if (!matchesPath && !lowerDiff.includes(lowerTerm)) {
+          return false;
+        }
+      }
+    } else {
+      for (const term of parsed.contentTerms) {
+        const lowerTerm = term.toLowerCase();
+        if (!candidates.some(c => c.toLowerCase().includes(lowerTerm))) {
+          return false;
+        }
+      }
+    }
+  }
+
+  return true;
+}
+
+export function filterGitFiles(
+  files: readonly GitChangedFile[],
+  query: string,
+): GitChangedFile[] {
+  if (!query.trim()) return [...files];
+  return files.filter(file => matchesGitFileFilter(file, query));
+}
+
+export function getAllVisibleGitFiles(
+  snapshot: GitRepoSnapshot | null,
+  filterQuery = '',
+): readonly GitChangedFile[] {
+  if (!snapshot) return [];
+  const all = snapshot.clean
+    ? (snapshot.headCommit?.files ?? [])
+    : [...snapshot.unstaged, ...snapshot.staged];
+  return filterQuery.trim() ? filterGitFiles(all, filterQuery) : all;
 }

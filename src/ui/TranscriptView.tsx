@@ -5,6 +5,7 @@ import { isSemverAtLeast, type ToolDisplayMode } from '../config/config';
 import { createTranslator, type SupportedLocale } from '../i18n';
 import type { ApprovalAction } from '../state/approval';
 import type { AppState } from '../state/store';
+import { transformAgentEmbedsInMarkdown } from './agent_embed';
 import { WELCOME_LOGO_HEIGHT, WELCOME_LOGO_WIDTH } from './assets';
 import { isChecklistStatusFinished, isTodoTaskFinished, mapTodoPhasesToChecklist } from '../state/todo';
 import {
@@ -2145,11 +2146,15 @@ export function TranscriptView(props: TranscriptViewProps): JSX.Element {
                       lastTimelineRef?.kind === 'assistant' && lastTimelineRef.id === seg.id;
                     const isStreamingSeg =
                       turn.status === 'streaming' && isLastTurn && isActiveTrailingAssistant;
+                    const renderedText = transformAgentEmbedsInMarkdown(seg.text, {
+                      cwd: state.cwd || state.displayCwd,
+                      locale,
+                    });
 
                     return (
                       <md
                         key={seg.id}
-                        text={seg.text}
+                        text={renderedText}
                         stream={isStreamingSeg}
                         cwd={state.displayCwd}
                         icons

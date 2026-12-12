@@ -1637,16 +1637,30 @@ function selectActiveQuotaGroup(
 function selectPrimaryQuotaBucket(group: UsageQuotaGroup): UsageQuotaBucket | undefined {
   if (group.buckets.length === 0) return undefined;
   const known = group.buckets.filter(b => typeof b.remainingFraction === 'number');
-  if (known.length === 0) return group.buckets[0];
-  let best = known[0]!;
-  for (const b of known.slice(1)) {
-    if (b.remainingFraction! < best.remainingFraction!) {
-      best = b;
-    } else if (b.remainingFraction! === best.remainingFraction! && b.window === '5h') {
-      best = b;
+  if (known.length > 0) {
+    let best = known[0]!;
+    for (const b of known.slice(1)) {
+      if (b.remainingFraction! < best.remainingFraction!) {
+        best = b;
+      } else if (b.remainingFraction! === best.remainingFraction! && b.window === '5h') {
+        best = b;
+      }
     }
+    return best;
   }
-  return best;
+  const counted = group.buckets.filter(b => typeof b.remainingAmount === 'number');
+  if (counted.length > 0) {
+    let best = counted[0]!;
+    for (const b of counted.slice(1)) {
+      if (b.remainingAmount! < best.remainingAmount!) {
+        best = b;
+      } else if (b.remainingAmount! === best.remainingAmount! && b.window === '5h') {
+        best = b;
+      }
+    }
+    return best;
+  }
+  return group.buckets[0];
 }
 
 function buildQuotaStatusSegment(params: {
@@ -1667,7 +1681,12 @@ function buildQuotaStatusSegment(params: {
   if (!bucket) return null;
 
   const hasPct = typeof bucket.remainingPercent === 'number';
-  const pctText = hasPct ? `${Math.round(bucket.remainingPercent!)}%` : 'quota n/a';
+  const hasAmount = typeof bucket.remainingAmount === 'number';
+  const pctText = hasPct
+    ? `${Math.round(bucket.remainingPercent!)}%`
+    : hasAmount
+      ? `${Number.isInteger(bucket.remainingAmount!) ? bucket.remainingAmount! : bucket.remainingAmount!.toFixed(2)} left`
+      : 'quota n/a';
   const resetText =
     bucket.resetAtMs !== undefined || bucket.resetTime
       ? formatQuotaResetCountdown(bucket)
@@ -1690,7 +1709,11 @@ function buildQuotaStatusSegment(params: {
         : frac <= 0.3
           ? 'warning'
           : 'success'
-      : 'muted';
+      : hasAmount
+        ? bucket.remainingAmount! <= 0
+          ? 'warning'
+          : 'success'
+        : 'muted';
 
   return {
     text: parts.join(' · '),

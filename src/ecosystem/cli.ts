@@ -810,6 +810,8 @@ export interface UsageQuotaBucket {
   readonly remainingFraction?: number;
   /** Remaining percentage rounded to 2 decimal places in `[0, 100]`, or `undefined` when unavailable. */
   readonly remainingPercent?: number;
+  /** Remaining discrete usage count (e.g. from `remaining_amount` / `"<N> remaining"`), when count-based. */
+  readonly remainingAmount?: number;
   /** Raw reset timestamp string (omitted for epoch-zero / unset sentinel values). */
   readonly resetTime?: string;
   /** Parsed reset epoch ms when valid and after 1970-01-01. */
@@ -988,6 +990,21 @@ function parseQuotaPercentToken(raw: string): number | null {
   return Number.isFinite(pct) ? pct : null;
 }
 
+function parseQuotaRemainingAmountToken(raw: string): number | null {
+  const match = /^(\d+(?:\.\d+)?)\s+remaining$/i.exec(raw.trim());
+  if (!match?.[1]) return null;
+  const amt = Number(match[1]);
+  return Number.isFinite(amt) && amt >= 0 ? amt : null;
+}
+
+export function formatQuotaRemainingAmount(
+  amount: number,
+  locale: 'en' | 'zh-CN' = 'en',
+): string {
+  const formatted = Number.isInteger(amount) ? String(amount) : amount.toFixed(2);
+  return locale === 'zh-CN' ? `剩余 ${formatted}` : `${formatted} remaining`;
+}
+
 function isQuotaUnavailableToken(raw: string): boolean {
   return /^(?:quota\s+info\s+unavailable|unavailable|n\/a|unknown|—|-)$/i.test(raw.trim());
 }
@@ -1013,6 +1030,7 @@ function parseUsageQuotaTextLines(text: string, nowMs: number): UsageQuotaSnapsh
     let groupName = '';
     let bucketName = '';
     let pct: number | null = null;
+    let remainingAmount: number | null = null;
     let isUnavailable = false;
     let resetRaw: string | undefined;
 
@@ -1023,7 +1041,10 @@ function parseUsageQuotaTextLines(text: string, nowMs: number): UsageQuotaSnapsh
         bucketName = cols[1] ?? '';
         const token = cols[2] ?? '';
         pct = parseQuotaPercentToken(token);
-        if (pct === null && isQuotaUnavailableToken(token)) {
+        if (pct === null) {
+          remainingAmount = parseQuotaRemainingAmountToken(token);
+        }
+        if (pct === null && remainingAmount === null && isQuotaUnavailableToken(token)) {
           isUnavailable = true;
         }
         resetRaw = cols.slice(3).join(' ').trim() || undefined;
@@ -1035,7 +1056,10 @@ function parseUsageQuotaTextLines(text: string, nowMs: number): UsageQuotaSnapsh
         bucketName = cols[1] ?? '';
         const token = cols[2] ?? '';
         pct = parseQuotaPercentToken(token);
-        if (pct === null && isQuotaUnavailableToken(token)) {
+        if (pct === null) {
+          remainingAmount = parseQuotaRemainingAmountToken(token);
+        }
+        if (pct === null && remainingAmount === null && isQuotaUnavailableToken(token)) {
           isUnavailable = true;
         }
         resetRaw = cols.slice(3).join(' ').trim() || undefined;
@@ -1047,19 +1071,28 @@ function parseUsageQuotaTextLines(text: string, nowMs: number): UsageQuotaSnapsh
           pct = parseQuotaPercentToken(inlineMatch[3]!);
           resetRaw = inlineMatch[4]?.trim() || undefined;
         } else {
-          const unavailableMatch =
-            /^(.+?)\s{2,}(.+?)\s+(quota\s+info\s+unavailable)(?:\s+(.+))?$/i.exec(line);
-          if (unavailableMatch) {
-            groupName = unavailableMatch[1]!.trim();
-            bucketName = unavailableMatch[2]!.trim();
-            isUnavailable = true;
-            resetRaw = unavailableMatch[4]?.trim() || undefined;
+          const amountMatch =
+            /^(.+?)\s{2,}(.+?)\s+(\d+(?:\.\d+)?\s+remaining)(?:\s+(.+))?$/i.exec(line);
+          if (amountMatch) {
+            groupName = amountMatch[1]!.trim();
+            bucketName = amountMatch[2]!.trim();
+            remainingAmount = parseQuotaRemainingAmountToken(amountMatch[3]!);
+            resetRaw = amountMatch[4]?.trim() || undefined;
+          } else {
+            const unavailableMatch =
+              /^(.+?)\s{2,}(.+?)\s+(quota\s+info\s+unavailable)(?:\s+(.+))?$/i.exec(line);
+            if (unavailableMatch) {
+              groupName = unavailableMatch[1]!.trim();
+              bucketName = unavailableMatch[2]!.trim();
+              isUnavailable = true;
+              resetRaw = unavailableMatch[4]?.trim() || undefined;
+            }
           }
         }
       }
     }
 
-    if (!groupName || !bucketName || (pct === null && !isUnavailable)) {
+    if (!groupName || !bucketName || (pct === null && remainingAmount === null && !isUnavailable)) {
       continue;
     }
 
@@ -1080,6 +1113,7 @@ function parseUsageQuotaTextLines(text: string, nowMs: number): UsageQuotaSnapsh
       ...(windowKind ? { window: windowKind } : {}),
       ...(remainingFraction !== undefined ? { remainingFraction } : {}),
       ...(remainingPercent !== undefined ? { remainingPercent } : {}),
+      ...(remainingAmount !== null ? { remainingAmount } : {}),
       ...(resetTime !== undefined ? { resetTime } : {}),
       ...(resetAtMs !== undefined ? { resetAtMs } : {}),
     });
@@ -1111,6 +1145,7 @@ function parseUsageQuotaGroupObject(raw: unknown): UsageQuotaGroup | null {
     const b = item as Record<string, unknown>;
     const bucketName = typeof b['name'] === 'string' ? b['name'].trim() : '';
     const fracRaw = b['remaining_fraction'] ?? b['remainingFraction'];
+    const amtRaw = b['remaining_amount'] ?? b['remainingAmount'];
     if (!bucketName) continue;
 
     let remainingFraction: number | undefined;
@@ -1119,6 +1154,13 @@ function parseUsageQuotaGroupObject(raw: unknown): UsageQuotaGroup | null {
       remainingFraction = clampQuotaFraction(fracRaw);
       remainingPercent = Math.round(remainingFraction * 10_000) / 100;
     } else if (fracRaw !== undefined && fracRaw !== null) {
+      continue;
+    }
+
+    let remainingAmount: number | undefined;
+    if (typeof amtRaw === 'number' && Number.isFinite(amtRaw) && amtRaw >= 0) {
+      remainingAmount = amtRaw;
+    } else if (amtRaw !== undefined && amtRaw !== null && remainingFraction === undefined) {
       continue;
     }
 
@@ -1144,6 +1186,7 @@ function parseUsageQuotaGroupObject(raw: unknown): UsageQuotaGroup | null {
       ...(bucketDesc ? { description: bucketDesc } : {}),
       ...(remainingFraction !== undefined ? { remainingFraction } : {}),
       ...(remainingPercent !== undefined ? { remainingPercent } : {}),
+      ...(remainingAmount !== undefined ? { remainingAmount } : {}),
       ...(resetTime !== undefined ? { resetTime } : {}),
       ...(resetAtMs !== undefined ? { resetAtMs } : {}),
     });

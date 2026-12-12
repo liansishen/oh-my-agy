@@ -263,6 +263,7 @@ export const EN_MESSAGES = {
   'overlay.usage.reportedCost': 'Reported Cost',
   'overlay.usage.section': 'Model quota',
   'overlay.usage.unavailable': 'Quota info unavailable',
+  'overlay.usage.remainingAmount': '{amount} remaining',
   'overlay.usage.full': 'Full',
   'overlay.usage.refreshing': 'Refreshing…',
   'overlay.usage.refreshingVia': 'Refreshing quota via agy usage…',
@@ -295,6 +296,11 @@ export const EN_MESSAGES = {
   'transcript.menu.retryTurn': 'Retry turn',
   'transcript.menu.forkTurn': 'Fork session from here',
   'transcript.question.progress': 'Question {current} of {total}',
+  'transcript.embed.interactive': 'Interactive widget',
+
+  // Toasts
+  'toast.copiedPrompt': 'Copied prompt',
+  'toast.noPromptToCopy': 'No prompt to copy yet',
 
   // Pickers
   'picker.resume.title': 'Resume session',

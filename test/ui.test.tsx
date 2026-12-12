@@ -32,7 +32,12 @@ import { formatQuotaResetClock, type ExecCommandFn } from '../src/ecosystem/cli'
 import { PreviewStore } from '../src/preview/store';
 import type { GitExecFn } from '../src/state/git_status';
 import { getTranscriptPath } from '../src/state/session_metrics';
-import { COMPLETION_LIST_PREFIX, EDITOR_NODE_ID, inferModelProvider } from '../src/state/store';
+import {
+  COMPLETION_LIST_PREFIX,
+  EDITOR_NODE_ID,
+  GIT_FILTER_NODE_ID,
+  inferModelProvider,
+} from '../src/state/store';
 import { HIDE_CURSOR, SHOW_CURSOR } from '../src/termio/osc';
 import { SafeTermOutput } from '../src/termio/output';
 import {
@@ -15806,6 +15811,296 @@ describe('Turn dual-row usage telemetry (omp.usage.turn + omp.turn.usage)', () =
       .join('');
     expect(text1).toContain('in 2K · out 100 · cache 1K · ttft 400ms · 100.0 tok/s');
     expect(text2).toContain('in 2.5K · out 150 · cache 2K · 150.0 tok/s');
+
+    await ctx.shutdown();
+  });
+});
+
+describe('agy 1.5.29 adaptation & UX parity', () => {
+  test('renders count-based quota, local HTML <agent-embed>, Alt+C / /copy prompt, and /git f:/-f: filtering', async () => {
+    const tmp = makeTempDir();
+    const previewStore = new PreviewStore({ sessionsDir: join(tmp, 'sessions') });
+    const host = new FakeTernHost();
+    const agySettingsPath = join(tmp, 'agy-settings.json');
+    const copiedTexts: string[] = [];
+
+    writeFileSync(
+      join(tmp, 'static-report.html'),
+      '<h1>Daily Report</h1><table><tr><th>Item</th><th>Status</th></tr><tr><td>Build</td><td>Green</td></tr></table>',
+      'utf8',
+    );
+    writeFileSync(
+      join(tmp, 'interactive-chart.html'),
+      '<div><canvas id="c"></canvas><script>console.log(1)</script></div>',
+      'utf8',
+    );
+
+    const ecosystemRunner: ExecCommandFn = async (cmd) => {
+      if (cmd[1] === 'usage') {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            status: 'SUCCESS',
+            command: {
+              name: 'usage',
+              data: {
+                groups: [
+                  {
+                    name: 'Gemini Models',
+                    buckets: [
+                      {
+                        id: 'gemini-counted',
+                        name: 'Image Quota',
+                        remaining_amount: 12,
+                        reset_time: new Date(Date.now() + 30 * 60_000).toISOString(),
+                      },
+                    ],
+                  },
+                  {
+                    name: 'Claude and GPT models',
+                    buckets: [
+                      {
+                        id: '3p-weekly',
+                        name: 'Weekly Limit Remaining',
+                        window: 'weekly',
+                      },
+                    ],
+                  },
+                ],
+              },
+            },
+          }),
+          stderr: '',
+        };
+      }
+      return { exitCode: 0, stdout: '', stderr: '' };
+    };
+
+    const mockGitExec: GitExecFn = async (args) => {
+      if (args[0] === 'rev-parse' && args[1] === '--show-toplevel') {
+        return { exitCode: 0, stdout: `${tmp}\n`, stderr: '' };
+      }
+      if (args[0] === 'rev-parse') {
+        return { exitCode: 1, stdout: '', stderr: '' };
+      }
+      if (args[0] === 'status' && args.includes('--porcelain=v1')) {
+        return {
+          exitCode: 0,
+          stdout: ' M src/app/controller.ts\0 M src/app/updater.ts\0 M test/updater.test.ts\0',
+          stderr: '',
+        };
+      }
+      if (args[0] === 'symbolic-ref') {
+        return { exitCode: 0, stdout: 'main\n', stderr: '' };
+      }
+      if (args[0] === 'log') {
+        return {
+          exitCode: 0,
+          stdout: 'abc1234\x1fabc1234\x1finit\x1f\x1fDev\x1fdev@test\x1f2026-12-12T00:00:00Z\x1f',
+          stderr: '',
+        };
+      }
+      if (args[0] === 'diff' && args.includes('--numstat')) {
+        return {
+          exitCode: 0,
+          stdout:
+            '1\t0\tsrc/app/controller.ts\x001\t0\tsrc/app/updater.ts\x001\t0\ttest/updater.test.ts\x00',
+          stderr: '',
+        };
+      }
+      if (args[0] === 'diff') {
+        const target = args[args.length - 1] ?? 'file';
+        return {
+          exitCode: 0,
+          stdout: `diff --git a/${target} b/${target}\n--- a/${target}\n+++ b/${target}\n@@ -1 +1 @@\n-old\n+new ${target}\n`,
+          stderr: '',
+        };
+      }
+      return { exitCode: 0, stdout: '', stderr: '' };
+    };
+
+    const ctx = await createTestController({
+      tmp,
+      cwd: tmp,
+      tag: 'agy-1529-parity',
+      host,
+      previewStore,
+      agentVersion: '1.5.29',
+      onPrompt: (rec, msg, h) => {
+        const raw = JSON.stringify(msg.params?.['prompt'] ?? '');
+        if (raw.includes('First prompt')) {
+          h.sendUpdate(rec.sessionId, {
+            sessionUpdate: 'agent_message_chunk',
+            content: {
+              type: 'text',
+              text: [
+                'Report output:',
+                '<agent-embed src="static-report.html" />',
+                '<agent-embed path="interactive-chart.html" title="Perf Chart" />',
+              ].join('\n'),
+            },
+          });
+        } else {
+          h.sendUpdate(rec.sessionId, {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: 'Second reply' },
+          });
+        }
+        h.reply(msg.id, { stopReason: 'end_turn' });
+        return true;
+      },
+      controllerOptions: {
+        ecosystemRunner,
+        agySettingsPath,
+        gitExec: mockGitExec,
+        clipboard: {
+          readImage: async () => null,
+          readText: async () => null,
+          writeText: async text => {
+            copiedTexts.push(text);
+            return true;
+          },
+          isRemoteSshWithoutDisplay: () => false,
+        },
+      },
+    });
+    await ctx.boot();
+
+    // 1. First prompt triggers static & interactive <agent-embed> rendering
+    await ctx.controller.submitInput('First prompt');
+    await waitFor(() => ctx.controller.store.transcript.turns.length === 1);
+    await waitFor(() => !ctx.controller.store.getState().isBusy);
+
+    const mdNodesAfterFirst = Array.from(replayWire(host).values()).filter(n => n.k === 'md');
+    const mdCombined = mdNodesAfterFirst.map(n => String(n.p['text'] ?? '')).join('\n');
+    expect(mdCombined).toContain('# Daily Report');
+    expect(mdCombined).toContain('| Item | Status |');
+    expect(mdCombined).toContain('> Interactive widget: [Perf Chart](file://');
+
+    // 2. Enable quota status indicator -> shows `12 left`, and /usage distinguishes amount vs unavailable
+    await ctx.controller.submitInput('/settings interface');
+    await waitFor(() => ctx.controller.store.getState().settings !== null);
+    host.input.emitTspEvent({
+      ev: 'change',
+      sf: 'oma',
+      id: 'layer.settings',
+      item: 'agy.usageIndicator.quota',
+      value: true,
+    });
+    await waitFor(() => Boolean(ctx.controller.store.getState().usageQuota));
+    await ctx.controller.handleKey({
+      name: 'escape',
+      ctrl: false,
+      alt: false,
+      shift: false,
+      meta: false,
+    });
+    await waitFor(() => !ctx.controller.store.getState().settings);
+
+    const statusFacts = Array.from(replayWire(host).values())
+      .filter(n => n.p['role'] === 'omp.composer.fact')
+      .map(n => ((n.p['spans'] as Array<{ t?: string }> | undefined) ?? []).map(s => s.t ?? '').join(''));
+    expect(statusFacts.some(t => t === '12 left')).toBe(true);
+
+    await ctx.controller.submitInput('/usage');
+    await waitFor(() => ctx.controller.store.getState().infoOverlay?.kind === 'usage');
+    const usageAmountNodes = Array.from(replayWire(host).values()).filter(
+      n => n.p['role'] === 'oma.usage.amount',
+    );
+    const usageUnavailableNodes = Array.from(replayWire(host).values()).filter(
+      n => n.p['role'] === 'oma.usage.unavailable',
+    );
+    expect(usageAmountNodes.length).toBe(1);
+    expect(JSON.stringify(usageAmountNodes[0]?.p)).toContain('12 remaining');
+    expect(usageUnavailableNodes.length).toBe(1);
+
+    await ctx.controller.handleKey({
+      name: 'escape',
+      ctrl: false,
+      alt: false,
+      shift: false,
+      meta: false,
+    });
+    await waitFor(() => !ctx.controller.store.getState().infoOverlay);
+
+    // 3. Second prompt + Alt+C & /copy prompt 2 copy exact user prompts with "Copied prompt" toast
+    await ctx.controller.submitInput('Second prompt');
+    await waitFor(() => ctx.controller.store.transcript.turns.length === 2);
+    await waitFor(() => !ctx.controller.store.getState().isBusy);
+
+    await ctx.controller.handleKey({
+      name: 'c',
+      text: 'c',
+      ctrl: false,
+      alt: true,
+      shift: false,
+      meta: false,
+    });
+    await waitFor(() => copiedTexts.length === 1);
+    expect(copiedTexts[0]).toBe('Second prompt');
+    expect(ctx.controller.store.getState().toasts.some(t => t.text === 'Copied prompt')).toBe(true);
+
+    await ctx.controller.submitInput('/copy prompt 2');
+    await waitFor(() => copiedTexts.length === 2);
+    expect(copiedTexts[1]).toBe('First prompt');
+
+    // 4. /git overlay `/` filter focus, `f:src/ -f:*updater*` filtering, `Enter` commit, `Esc` clear, `Esc` close
+    await ctx.controller.submitInput('/git');
+    await waitFor(() => Boolean(ctx.controller.store.getState().gitOverlay && !ctx.controller.store.getState().gitOverlay!.loading));
+
+    await ctx.controller.handleKey({
+      name: '/',
+      text: '/',
+      ctrl: false,
+      alt: false,
+      shift: false,
+      meta: false,
+    });
+    expect(ctx.controller.store.getState().gitOverlay?.focusedField).toBe('filter');
+    expect(ctx.controller.store.getDesiredSurfaceFocus()).toBe(GIT_FILTER_NODE_ID);
+
+    const filterText = 'f:src/ -f:*updater*';
+    for (const ch of filterText) {
+      await ctx.controller.handleKey({
+        name: ch,
+        text: ch,
+        ctrl: false,
+        alt: false,
+        shift: false,
+        meta: false,
+      });
+    }
+    await waitFor(() => ctx.controller.store.getState().gitOverlay?.selectedFileKey === 'unstaged:src/app/controller.ts');
+    const filteredWireJson = JSON.stringify(Array.from(replayWire(host).values()));
+    expect(filteredWireJson).toContain('1/3');
+
+    await ctx.controller.handleKey({
+      name: 'enter',
+      ctrl: false,
+      alt: false,
+      shift: false,
+      meta: false,
+    });
+    expect(ctx.controller.store.getState().gitOverlay?.focusedField).toBeNull();
+
+    await ctx.controller.handleKey({
+      name: 'escape',
+      ctrl: false,
+      alt: false,
+      shift: false,
+      meta: false,
+    });
+    expect(ctx.controller.store.getState().gitOverlay?.filterQuery).toBe('');
+    expect(ctx.controller.store.getState().gitOverlay).not.toBeNull();
+
+    await ctx.controller.handleKey({
+      name: 'escape',
+      ctrl: false,
+      alt: false,
+      shift: false,
+      meta: false,
+    });
+    expect(ctx.controller.store.getState().gitOverlay).toBeNull();
 
     await ctx.shutdown();
   });

@@ -2260,7 +2260,7 @@ const SHORT_BUILTIN_COMMAND_DESC: Readonly<Record<string, string>> = {
   login: 'Sign in to Antigravity',
   logout: 'Sign out of session',
   export: 'Export chat as Markdown',
-  copy: 'Copy reply [n] as Markdown',
+  copy: 'Copy reply or prompt [n]',
   log: 'Inspect ACP & Tern traffic',
   compact: 'Compact context via agy',
   help: 'Show shortcuts & commands',
@@ -2368,6 +2368,13 @@ export function HelpOverlayView(props: HelpOverlayViewProps): JSX.Element {
       cells: {
         keys: keycapSpans(['alt+s']),
         action: isZh ? '打开/关闭 Swarm 看板' : 'Toggle swarm board',
+      },
+    },
+    {
+      id: 'copy-prompt',
+      cells: {
+        keys: keycapSpans(['alt+c']),
+        action: isZh ? '复制最新用户提示词' : 'Copy latest prompt',
       },
     },
     {

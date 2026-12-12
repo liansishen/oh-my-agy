@@ -5494,9 +5494,10 @@ export class TranscriptStore {
         /\bTask(?:\s+id)?\s+["'`]?([A-Za-z0-9._:/-]+)["'`]?\s+(?:(?:was|has|is)\s+)?(?:cancelled|canceled|killed|stopped|terminated|aborted|completed|finished|failed)\b/i.exec(
           outText,
         )?.[1] ??
+        /\bSkipped\s+killing(?:\s+task)?\s+["'`]?([A-Za-z0-9._:/-]+)["'`]?/i.exec(outText)?.[1] ??
         /\bTask:\s*([A-Za-z0-9._:/-]+)\b/i.exec(outText)?.[1];
 
-      const settleAllRunningNonSubagent = (status: 'completed' | 'cancelled') => {
+      const settleAllRunningNonSubagent = (status: 'completed' | 'failed' | 'cancelled') => {
         const now = this._now();
         for (const task of this._detachedBgTasks.values()) {
           if (task.status === 'running' && task.agentKind !== 'subagent') {
@@ -5511,21 +5512,25 @@ export class TranscriptStore {
       };
 
       if (action === 'kill' || action === 'cancel' || action === 'stop') {
+        const skippedKill = /\bskipped\s+killing\b/i.test(outText);
+        const killStatus: 'completed' | 'failed' | 'cancelled' = skippedKill
+          ? (inferTerminalBgStatusFromText(outText) ?? 'completed')
+          : 'cancelled';
         if (effectiveTaskId) {
-          this.completeBackgroundTask(effectiveTaskId, 'cancelled');
+          this.completeBackgroundTask(effectiveTaskId, killStatus);
         } else {
-          // If no explicit TaskId, cancel sole running non-subagent detached task
+          // If no explicit TaskId, settle sole running non-subagent detached task
           const runningNonSub = [...this._detachedBgTasks.values()].filter(
             (t) => t.status === 'running' && t.agentKind !== 'subagent',
           );
           if (runningNonSub.length === 1) {
             const sole = runningNonSub[0]!;
-            sole.status = 'cancelled';
+            sole.status = killStatus;
             sole.endedAt = this._now();
             if (sole.taskId) {
               this._settledTranscriptTaskIds.add(sole.taskId);
             }
-            this.syncToolBackgroundState(sole.toolCallId, false, sole.taskId, 'cancelled');
+            this.syncToolBackgroundState(sole.toolCallId, false, sole.taskId, killStatus);
           }
         }
         return;

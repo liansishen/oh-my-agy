@@ -89,7 +89,7 @@ import {
   type TodoProvider,
   type ToolDisplayMode,
 } from '../config/config';
-import { normalizeLocalePreference } from '../i18n';
+import { createTranslator, normalizeLocalePreference } from '../i18n';
 import {
   checkAgyAuthStatus,
   exportTranscriptMarkdown,
@@ -3547,6 +3547,11 @@ export class AppController {
       return;
     }
 
+    if (name === 'c' && key.alt && !key.ctrl && !key.meta) {
+      await this.#copyUserPrompt();
+      return;
+    }
+
     if (name === 'escape') {
       if (state.settings && state.supportsAside && !state.isBusy && !this.store.approvals.hasPending()) {
         this.#closeSettings();
@@ -5220,6 +5225,9 @@ export class AppController {
       },
       copyLastAssistant: copyByIndex,
       copyLastReply: copyByIndex,
+      copyUserPrompt: async (index?: number) => {
+        await this.#copyUserPrompt(index);
+      },
       newSession: async () => {
         await this.#startNewSession();
       },
@@ -11668,7 +11676,10 @@ export class AppController {
       }
       this.scheduler.renderNow();
       if (selectedKey) {
-        const all = getAllVisibleGitFiles(snapshot);
+        const all = getAllVisibleGitFiles(
+          snapshot,
+          this.store.getState().gitOverlay?.filterQuery ?? '',
+        );
         const file = all.find(f => gitFileKey(f.area, f.path) === selectedKey);
         if (file) {
           await this.#loadGitOverlayDiff(file);
@@ -11721,7 +11732,7 @@ export class AppController {
 
   async #stepGitOverlayFile(delta: -1 | 1): Promise<void> {
     const git = this.store.getState().gitOverlay;
-    const files = getAllVisibleGitFiles(git?.snapshot ?? null);
+    const files = getAllVisibleGitFiles(git?.snapshot ?? null, git?.filterQuery ?? '');
     if (!git || files.length === 0) return;
     const curIdx = git.selectedFileKey
       ? files.findIndex(f => gitFileKey(f.area, f.path) === git.selectedFileKey)
@@ -11734,6 +11745,21 @@ export class AppController {
     }
   }
 
+  async #updateGitFilterQuery(nextQuery: string): Promise<void> {
+    const git = this.store.getState().gitOverlay;
+    if (!git || git.filterQuery === nextQuery) return;
+    const { nextKey, changed } = this.store.setGitFilterQuery(nextQuery);
+    this.scheduler.renderNow();
+    const latestGit = this.store.getState().gitOverlay;
+    if (nextKey && (changed || (!latestGit?.diff && !latestGit?.diffLoading))) {
+      const files = getAllVisibleGitFiles(latestGit?.snapshot ?? null, nextQuery);
+      const file = files.find(f => gitFileKey(f.area, f.path) === nextKey);
+      if (file) {
+        await this.#loadGitOverlayDiff(file);
+      }
+    }
+  }
+
   async #setGitOverlayViewMode(mode: GitDiffViewMode): Promise<void> {
     const git = this.store.getState().gitOverlay;
     if (!git || git.viewMode === mode) return;
@@ -11741,7 +11767,7 @@ export class AppController {
     this.store.setGitViewMode(mode);
     this.scheduler.renderNow();
     if (needReload && git.selectedFileKey) {
-      const files = getAllVisibleGitFiles(git.snapshot);
+      const files = getAllVisibleGitFiles(git.snapshot, git.filterQuery);
       const cur = files.find(f => gitFileKey(f.area, f.path) === git.selectedFileKey);
       if (cur) {
         await this.#loadGitOverlayDiff(cur);
@@ -11855,6 +11881,27 @@ export class AppController {
     if (!git) return;
     const name = key.name.toLowerCase();
 
+    // When editing filter input
+    if (git.focusedField === 'filter') {
+      if (name === 'escape' || name === 'enter') {
+        this.store.setGitFocusedField(null);
+        this.scheduler.renderNow();
+        this.syncFocus();
+        return;
+      }
+      if (name === 'backspace') {
+        if (git.filterQuery.length > 0) {
+          const prev = prevCodePointOffset(git.filterQuery, git.filterQuery.length);
+          await this.#updateGitFilterQuery(git.filterQuery.slice(0, prev));
+        }
+        return;
+      }
+      if (key.text && !key.ctrl && !key.alt && !key.meta) {
+        await this.#updateGitFilterQuery(git.filterQuery + key.text.replace(/\r?\n/g, ' '));
+      }
+      return;
+    }
+
     // When editing commit Summary / Description field
     if (git.focusedField !== null) {
       if (name === 'escape') {
@@ -11911,8 +11958,26 @@ export class AppController {
     }
 
     // Navigation mode inside Git UI
-    if (name === 'escape' || (name === 'q' && !key.ctrl && !key.alt && !key.meta)) {
+    if (name === 'escape') {
+      if (git.filterQuery.trim().length > 0) {
+        await this.#updateGitFilterQuery('');
+        return;
+      }
       this.#closeGitOverlay();
+      return;
+    }
+    if (name === 'q' && !key.ctrl && !key.alt && !key.meta) {
+      this.#closeGitOverlay();
+      return;
+    }
+    if (key.text === '/' && !key.ctrl && !key.alt && !key.meta) {
+      this.store.setGitFocusedField('filter');
+      this.scheduler.renderNow();
+      this.syncFocus();
+      return;
+    }
+    if (name === 'n' && !key.ctrl && !key.alt && !key.meta) {
+      await this.#stepGitOverlayFile(key.shift || key.text === 'N' ? -1 : 1);
       return;
     }
     if (name === 'up' || name === 'k' || key.text === '[') {
@@ -11924,7 +11989,7 @@ export class AppController {
       return;
     }
     if ((name === 'space' || name === 's') && !key.ctrl && !key.alt && !key.meta) {
-      const files = getAllVisibleGitFiles(git.snapshot);
+      const files = getAllVisibleGitFiles(git.snapshot, git.filterQuery);
       const cur = git.selectedFileKey
         ? files.find(f => gitFileKey(f.area, f.path) === git.selectedFileKey)
         : undefined;
@@ -12008,6 +12073,23 @@ export class AppController {
       { ttl: 2000 }
     );
     this.scheduler.renderNow();
+  }
+
+  async #copyUserPrompt(index?: number): Promise<void> {
+    const tr = createTranslator(this.store.getState().locale);
+    const userTurns = this.store.transcript.turns.filter(t =>
+      Boolean(t.user?.text && t.user.text.trim().length > 0),
+    );
+    if (userTurns.length === 0) {
+      this.store.pushToast(tr('toast.noPromptToCopy'), 'info', { ttl: 1800 });
+      this.scheduler.renderNow();
+      return;
+    }
+    const idx = index && index >= 1 ? Math.trunc(index) : 1;
+    const clampedOffset = Math.min(userTurns.length, idx);
+    const targetTurn = userTurns[userTurns.length - clampedOffset];
+    const promptText = targetTurn?.user?.text ?? '';
+    await this.#copyTextWithToast(promptText, tr('toast.copiedPrompt'));
   }
 
   // -------------------------------------------------------------------------
@@ -12884,6 +12966,18 @@ export class AppController {
             this.store.setGitFocusedField(field);
             this.scheduler.renderNow();
             this.syncFocus();
+          },
+          onFilterEdit: ev => {
+            const git = this.store.getState().gitOverlay;
+            if (!git) return;
+            const prev = git.filterQuery;
+            if (ev.len !== prev.length) return;
+            const next = prev.slice(0, ev.from) + ev.text.replace(/\r?\n/g, ' ') + prev.slice(ev.to);
+            void this.#updateGitFilterQuery(next);
+          },
+          onFilterUndo: () => {},
+          onClearFilter: () => {
+            void this.#updateGitFilterQuery('');
           },
           onSummaryEdit: ev => {
             const git = this.store.getState().gitOverlay;

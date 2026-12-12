@@ -6,12 +6,17 @@ import type { GitExecFn } from '../src/state/git_status';
 import {
   buildGitSidebarEntries,
   commitGitChanges,
+  filterGitFiles,
   formatGitAlternateObjectPath,
+  getAllVisibleGitFiles,
   gitFileKey,
   loadGitFileDiff,
   loadGitRepoSnapshot,
+  matchesGitFileFilter,
+  matchGitPathPattern,
   normalizeGitAlternateObjectDirectories,
   parseGitAlternateObjectDirectories,
+  parseGitDiffFilterQuery,
   parseNumstatMap,
   parsePorcelainV1Z,
   resolveGitRepoRoot,
@@ -872,5 +877,63 @@ describe('git_tui repository snapshot, diff, and actions', () => {
     expect(res.kind).toBe('diff');
     expect(res.deletions).toBe(2);
     expect(res.additions).toBe(2);
+  });
+
+  test('parseGitDiffFilterQuery & f:/-f: wildcard filtering matches case-insensitively across files and diffs', () => {
+    const parsed = parseGitDiffFilterQuery('f:SRC/ -f:*.test.ts -f:vendor/?oo.ts grepTerm');
+    expect(parsed).toEqual({
+      includePathPatterns: ['SRC/'],
+      excludePathPatterns: ['*.test.ts', 'vendor/?oo.ts'],
+      contentTerms: ['grepTerm'],
+    });
+
+    expect(matchGitPathPattern('src/app/controller.ts', 'SRC/')).toBe(true);
+    expect(matchGitPathPattern('test/updater.test.ts', '*.test.ts')).toBe(true);
+    expect(matchGitPathPattern('src/updater.tsx', '*.ts')).toBe(false);
+    expect(matchGitPathPattern('vendor/foo.ts', 'vendor/?oo.ts')).toBe(true);
+
+    const files = [
+      { path: 'src/app/controller.ts', kind: 'modified' as const, area: 'unstaged' as const },
+      { path: 'src/app/updater.ts', kind: 'modified' as const, area: 'unstaged' as const },
+      { path: 'test/updater.test.ts', kind: 'modified' as const, area: 'staged' as const },
+      { path: 'README.md', kind: 'modified' as const, area: 'staged' as const },
+    ];
+
+    expect(filterGitFiles(files, 'f:src/ -f:*updater*').map(f => f.path)).toEqual([
+      'src/app/controller.ts',
+    ]);
+    expect(filterGitFiles(files, '-f:*.test.ts -f:readme').map(f => f.path)).toEqual([
+      'src/app/controller.ts',
+      'src/app/updater.ts',
+    ]);
+
+    expect(
+      matchesGitFileFilter(
+        files[0]!,
+        'f:src/ copyUserPrompt',
+        '+async #copyUserPrompt() {}',
+      ),
+    ).toBe(true);
+    expect(
+      matchesGitFileFilter(
+        files[0]!,
+        'f:src/ missingSymbol',
+        '+async #copyUserPrompt() {}',
+      ),
+    ).toBe(false);
+
+    const visible = getAllVisibleGitFiles(
+      {
+        cwd: '/tmp/repo',
+        branch: 'main',
+        detached: false,
+        clean: false,
+        unstaged: files.slice(0, 2),
+        staged: files.slice(2),
+        headCommit: null,
+      },
+      'f:updater -f:*.test.ts',
+    );
+    expect(visible.map(f => f.path)).toEqual(['src/app/updater.ts']);
   });
 });

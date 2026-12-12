@@ -12,6 +12,7 @@ import { formatAutoCompactSummary } from '../config/agy_settings';
 import { createTranslator, type SupportedLocale } from '../i18n';
 import {
   formatQuotaPercent,
+  formatQuotaRemainingAmount,
   formatQuotaResetDisplay,
   type UsageQuotaBucket,
 } from '../ecosystem/cli';
@@ -1065,10 +1066,14 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
       const knownFractions = group.buckets
         .map(b => b.remainingFraction)
         .filter((f): f is number => typeof f === 'number');
+      const knownAmounts = group.buckets
+        .map(b => b.remainingAmount)
+        .filter((n): n is number => typeof n === 'number');
       const allFull =
         knownFractions.length === group.buckets.length &&
         group.buckets.length > 0 &&
         group.buckets.every(b => (b.remainingPercent ?? -1) >= 100);
+      const minAmount = knownAmounts.length > 0 ? Math.min(...knownAmounts) : undefined;
       const groupBadge = allFull ? (
         <badge key="st" text={tr('overlay.usage.full')} tone="success" />
       ) : knownFractions.length > 0 ? (
@@ -1076,6 +1081,12 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
           key="st"
           text={`${formatQuotaPercent(Math.min(...knownFractions))} min`}
           tone={resolveQuotaRemainingTone(Math.min(...knownFractions))}
+        />
+      ) : minAmount !== undefined ? (
+        <badge
+          key="st"
+          text={formatQuotaRemainingAmount(minAmount, locale)}
+          tone={minAmount <= 0 ? 'warning' : 'success'}
         />
       ) : (
         <badge key="st" text={isZh ? '暂不可用' : 'Unavailable'} tone="muted" />
@@ -1102,9 +1113,14 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
             ) : null}
             {group.buckets.map((bucket, bIdx) => {
               const hasFraction = typeof bucket.remainingFraction === 'number';
+              const hasAmount = typeof bucket.remainingAmount === 'number';
               const tone = hasFraction
                 ? resolveQuotaRemainingTone(bucket.remainingFraction!)
-                : 'muted';
+                : hasAmount
+                  ? bucket.remainingAmount! <= 0
+                    ? 'warning'
+                    : 'success'
+                  : 'muted';
               const pctLabel = hasFraction ? formatQuotaPercent(bucket.remainingFraction!) : '';
               const reset = formatQuotaResetDisplay(bucket, now);
               const resetNode =
@@ -1187,6 +1203,22 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
                         bucket.description ||
                         (isZh ? `剩余 ${pctLabel}` : `${pctLabel} remaining`)
                       }
+                    />
+                  ) : hasAmount ? (
+                    <text
+                      key="amount"
+                      role="oma.usage.amount"
+                      wrap="none"
+                      spans={[
+                        {
+                          t: tr('overlay.usage.remainingAmount', {
+                            amount: Number.isInteger(bucket.remainingAmount!)
+                              ? String(bucket.remainingAmount!)
+                              : bucket.remainingAmount!.toFixed(2),
+                          }),
+                          s: `${tone} strong mono`,
+                        },
+                      ]}
                     />
                   ) : (
                     <text
