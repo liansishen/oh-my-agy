@@ -18,6 +18,7 @@ import {
 import type { SlashCommandDef } from '../commands/registry';
 import {
   parseOrchestratorModelSpec,
+  resolveEffectiveContextCeiling,
   type AgyUsageIndicator,
 } from '../config/agy_settings';
 import type { DraftState } from '../editor/draft';
@@ -1323,6 +1324,7 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
             gitStatus: state.gitStatus,
             sessionMetrics: state.sessionMetrics,
             usage: state.usage,
+            autoCompactOverrideRaw: state.autoCompactOverrideRaw,
             usageIndicators: state.usageIndicators,
             usageQuota: state.usageQuota,
             currentModelId: state.controls.currentModelId,
@@ -1598,6 +1600,7 @@ interface ComposerExtrasParams {
   readonly gitStatus: GitStatusSnapshot | null;
   readonly sessionMetrics: SessionMetricsSnapshot | null;
   readonly usage: AppState['usage'];
+  readonly autoCompactOverrideRaw?: string;
   readonly usageIndicators?: readonly AgyUsageIndicator[];
   readonly usageQuota?: UsageQuotaSnapshot | null;
   readonly currentModelId?: string | null;
@@ -1614,24 +1617,25 @@ function selectActiveQuotaGroup(
   currentModelId?: string | null,
   currentModelName?: string | null,
 ): UsageQuotaGroup | undefined {
-  if (groups.length === 0) return undefined;
+  const metered = groups.filter(g => g.buckets.length > 0);
+  if (metered.length === 0) return undefined;
   const needles = [currentModelName, currentModelId]
     .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
     .map(v => v.trim().toLowerCase());
   for (const needle of needles) {
-    const byDesc = groups.find(g => g.description?.toLowerCase().includes(needle));
+    const byDesc = metered.find(g => g.description?.toLowerCase().includes(needle));
     if (byDesc) return byDesc;
   }
   const combined = needles.join(' ');
   if (/(claude|opus|sonnet|gpt|oss)/.test(combined)) {
-    const byThirdParty = groups.find(g => /claude|gpt/i.test(g.name));
+    const byThirdParty = metered.find(g => /claude|gpt/i.test(g.name));
     if (byThirdParty) return byThirdParty;
   }
   if (/(gemini|orchestrator|neon|carbon|argon|hydrogen|flash)/.test(combined)) {
-    const byGemini = groups.find(g => /gemini/i.test(g.name));
+    const byGemini = metered.find(g => /gemini/i.test(g.name));
     if (byGemini) return byGemini;
   }
-  return groups[0];
+  return metered[0];
 }
 
 function selectPrimaryQuotaBucket(group: UsageQuotaGroup): UsageQuotaBucket | undefined {
@@ -1730,6 +1734,7 @@ function renderComposerExtras(params: ComposerExtrasParams): JSX.Element {
     gitStatus,
     sessionMetrics,
     usage,
+    autoCompactOverrideRaw,
     usageIndicators,
     usageQuota,
     currentModelId,
@@ -1745,6 +1750,14 @@ function renderComposerExtras(params: ComposerExtrasParams): JSX.Element {
 
   const indicatorSet = new Set(usageIndicators ?? []);
   const showContextIndicator = indicatorSet.has('context') && Boolean(usage && usage.size > 0);
+  const contextCeiling =
+    showContextIndicator && usage
+      ? resolveEffectiveContextCeiling(usage.size, autoCompactOverrideRaw)
+      : null;
+  const contextPct =
+    usage && contextCeiling && contextCeiling.ceiling > 0
+      ? Math.min(100, (usage.used / contextCeiling.ceiling) * 100)
+      : (usage?.percent ?? 0);
   const quotaSeg = buildQuotaStatusSegment({
     showQuota: indicatorSet.has('quota'),
     showReset: indicatorSet.has('reset'),
@@ -1832,23 +1845,23 @@ function renderComposerExtras(params: ComposerExtrasParams): JSX.Element {
           onClick={() => onOpenContext()}
         />
       ) : null}
-      {showContextIndicator && usage ? (
+      {showContextIndicator && usage && contextCeiling ? (
         <seg
           key="ctx"
           role="omp.composer.fact"
           side="right"
           priority={6}
-          tone={usage.percent >= 90 ? 'warning' : usage.percent >= 70 ? 'warning' : 'muted'}
+          tone={contextPct >= 90 ? 'warning' : contextPct >= 70 ? 'warning' : 'muted'}
           spans={[
             {
-              t: `ctx ${formatCompactTokens(usage.used)}/${formatCompactTokens(usage.size)}`,
-              s: usage.percent >= 90 ? 'warning' : 'muted',
+              t: `ctx ${Math.round(contextPct)}%`,
+              s: contextPct >= 90 ? 'warning' : 'muted',
             },
           ]}
           title={
             isZh
-              ? `上下文窗口：${usage.used.toLocaleString('en-US')} / ${usage.size.toLocaleString('en-US')} (${formatExactPercent(usage.percent)}) — 点击打开 /context`
-              : `Context window: ${usage.used.toLocaleString('en-US')} / ${usage.size.toLocaleString('en-US')} (${formatExactPercent(usage.percent)}) — click for /context`
+              ? `上下文窗口：${usage.used.toLocaleString('en-US')} / ${contextCeiling.ceiling.toLocaleString('en-US')} (${formatExactPercent(contextPct)})${contextCeiling.isOverride ? `，原始容量 ${usage.size.toLocaleString('en-US')}` : ''} — 点击打开 /context`
+              : `Context window: ${usage.used.toLocaleString('en-US')} / ${contextCeiling.ceiling.toLocaleString('en-US')} (${formatExactPercent(contextPct)})${contextCeiling.isOverride ? `, capacity ${usage.size.toLocaleString('en-US')}` : ''} — click for /context`
           }
           actions={{ click: 'status.context.indicator' }}
           onClick={() => onOpenContext()}

@@ -8,7 +8,10 @@ import {
   type TableRow,
   type Tone,
 } from '@stencil-hq/tern';
-import { formatAutoCompactSummary } from '../config/agy_settings';
+import {
+  formatAutoCompactSummary,
+  resolveEffectiveContextCeiling,
+} from '../config/agy_settings';
 import { createTranslator, type SupportedLocale } from '../i18n';
 import {
   formatQuotaPercent,
@@ -837,9 +840,17 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
     const tr = createTranslator(locale);
     const breakdown = info.contextBreakdown;
     const hasUsage = Boolean(state.usage && state.usage.size > 0);
-    const meterValue =
+    const effectiveContext =
       hasUsage && state.usage
-        ? Math.min(1, Math.max(0, state.usage.used / state.usage.size))
+        ? resolveEffectiveContextCeiling(state.usage.size, state.autoCompactOverrideRaw)
+        : null;
+    const effectiveContextPercent =
+      hasUsage && state.usage && effectiveContext && effectiveContext.ceiling > 0
+        ? Math.min(100, (state.usage.used / effectiveContext.ceiling) * 100)
+        : 0;
+    const meterValue =
+      hasUsage && state.usage && effectiveContext && effectiveContext.ceiling > 0
+        ? Math.min(1, Math.max(0, state.usage.used / effectiveContext.ceiling))
         : undefined;
     const autoCompact = formatAutoCompactSummary(state.autoCompactOverrideRaw, state.usage?.size);
 
@@ -881,10 +892,14 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
             thresholds={{ warn: 0.7, bad: 0.9 }}
             label={
               hasUsage && state.usage
-                ? `${formatCompactTokens(state.usage.used)} (${Math.round(state.usage.percent)}%)`
+                ? `${formatCompactTokens(state.usage.used)} (${Math.round(effectiveContextPercent)}%)`
                 : tr('overlay.context.noUsage')
             }
-            total={hasUsage && state.usage ? formatCompactTokens(state.usage.size) : undefined}
+            total={
+              hasUsage && effectiveContext
+                ? formatCompactTokens(effectiveContext.ceiling)
+                : undefined
+            }
             title={usageText ?? undefined}
           />
 
@@ -985,10 +1000,18 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
     const tr = createTranslator(locale);
     const totalTools = turns.reduce((sum, t) => sum + t.toolCalls.length, 0);
     const totalThoughts = turns.reduce((sum, t) => sum + t.thoughts.length, 0);
+    const effectiveUsageContext =
+      state.usage && state.usage.size > 0
+        ? resolveEffectiveContextCeiling(state.usage.size, state.autoCompactOverrideRaw)
+        : null;
+    const effectiveUsagePercent =
+      state.usage && effectiveUsageContext && effectiveUsageContext.ceiling > 0
+        ? Math.min(100, (state.usage.used / effectiveUsageContext.ceiling) * 100)
+        : (state.usage?.percent ?? 0);
     const contextTone: Tone | undefined = state.usage
-      ? state.usage.percent >= 90
+      ? effectiveUsagePercent >= 90
         ? 'error'
-        : state.usage.percent >= 70
+        : effectiveUsagePercent >= 70
           ? 'warning'
           : undefined
       : undefined;
@@ -1006,10 +1029,10 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
       {
         label: tr('overlay.usage.contextUsed'),
         value: state.usage ? formatCompactTokens(state.usage.used) : '—',
-        sub: state.usage
+        sub: state.usage && effectiveUsageContext
           ? isZh
-            ? `共 ${formatCompactTokens(state.usage.size)} (${state.usage.percent.toFixed(1)}%)`
-            : `of ${formatCompactTokens(state.usage.size)} (${state.usage.percent.toFixed(1)}%)`
+            ? `共 ${formatCompactTokens(effectiveUsageContext.ceiling)} (${effectiveUsagePercent.toFixed(1)}%)`
+            : `of ${formatCompactTokens(effectiveUsageContext.ceiling)} (${effectiveUsagePercent.toFixed(1)}%)`
           : isZh
             ? '等待 usage_update 上报'
             : 'Waiting for usage_update',
@@ -1063,6 +1086,7 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
     ];
 
     const groupCards: JSX.Element[] = (info.quota?.groups ?? []).map((group, gIdx) => {
+      const isInformationalOnly = group.buckets.length === 0 && Boolean(group.description);
       const knownFractions = group.buckets
         .map(b => b.remainingFraction)
         .filter((f): f is number => typeof f === 'number');
@@ -1074,7 +1098,9 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
         group.buckets.length > 0 &&
         group.buckets.every(b => (b.remainingPercent ?? -1) >= 100);
       const minAmount = knownAmounts.length > 0 ? Math.min(...knownAmounts) : undefined;
-      const groupBadge = allFull ? (
+      const groupBadge = isInformationalOnly ? (
+        <badge key="st" text={isZh ? '说明' : 'Info'} tone="info" />
+      ) : allFull ? (
         <badge key="st" text={tr('overlay.usage.full')} tone="success" />
       ) : knownFractions.length > 0 ? (
         <badge
@@ -1092,7 +1118,7 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
         <badge key="st" text={isZh ? '暂不可用' : 'Unavailable'} tone="muted" />
       );
       const groupIcon: IconName = /gemini/i.test(group.name) ? 'sparkles' : 'model';
-      const modelsText = formatQuotaGroupModels(group.description);
+      const modelsText = isInformationalOnly ? null : formatQuotaGroupModels(group.description);
 
       return (
         <card
@@ -1103,7 +1129,14 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
           end={groupBadge}
         >
           <col key="body" role="oma.usage.group.body" gap="sm">
-            {modelsText ? (
+            {isInformationalOnly && group.description ? (
+              <text
+                key="info-desc"
+                role="oma.usage.info"
+                wrap="word"
+                spans={[{ t: group.description, s: 'muted' }]}
+              />
+            ) : modelsText ? (
               <text
                 key="models"
                 role="oma.usage.models"

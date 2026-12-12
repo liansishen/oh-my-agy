@@ -26,6 +26,7 @@ import {
 } from '../acp/model';
 import { sameDir } from '../acp/path';
 import { fuzzyMatchText, type SlashCommandDef } from '../commands/registry';
+import { resolvePluginTargetId } from '../ecosystem/cli';
 import { createTranslator, type SupportedLocale } from '../i18n';
 import {
   formatAutoCompactSummary,
@@ -1075,14 +1076,18 @@ export function computePickerData(
         hits = nameM?.hits ?? [];
       }
 
-      byId.set(plugin.name, plugin);
-      visibleIds.push(plugin.name);
+      const itemId = resolvePluginTargetId(plugin, allPlugins);
+      byId.set(itemId, plugin);
+      visibleIds.push(itemId);
       items.push({
-        id: plugin.name,
+        id: itemId,
         label: plugin.name,
         dot: plugin.enabled ? 'success' : 'muted',
         detail: plugin.description || plugin.source,
         badges: [
+          ...(itemId !== plugin.name && plugin.source
+            ? [{ text: plugin.source, tone: 'info' as Tone }]
+            : []),
           ...(plugin.version ? [{ text: `v${plugin.version}`, tone: 'muted' as Tone }] : []),
           {
             text: plugin.enabled ? 'enabled' : 'disabled',
@@ -1091,7 +1096,7 @@ export function computePickerData(
         ],
         ...(hits.length > 0 ? { hits } : {}),
       });
-      if (hits.length > 0) hitsMap[plugin.name] = hits;
+      if (hits.length > 0) hitsMap[itemId] = hits;
     }
 
     const selectedId = resolveSelectedId(picker.selectedId, visibleIds);

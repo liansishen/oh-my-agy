@@ -99,6 +99,7 @@ import {
   listPlugins,
   removeMcpServer,
   resolveAgyLoginArgs,
+  resolvePluginTargetId,
   scanLocalSkills,
   setMcpServerEnabled,
   setPluginEnabled,
@@ -7665,20 +7666,24 @@ export class AppController {
     }
   }
 
-  async #togglePlugin(pluginName: string): Promise<void> {
+  async #togglePlugin(pluginId: string): Promise<void> {
     const picker = this.store.getState().picker;
     if (!picker || picker.kind !== 'plugins') return;
-    const target = picker.plugins?.find(p => p.name === pluginName);
+    const allPlugins = picker.plugins ?? [];
+    const target =
+      allPlugins.find(p => resolvePluginTargetId(p, allPlugins) === pluginId) ??
+      allPlugins.find(p => p.name === pluginId);
     if (!target) return;
+    const cliTarget = resolvePluginTargetId(target, allPlugins);
     const nextEnabled = !target.enabled;
-    const res = await setPluginEnabled(this.#resolveAgyBin(), pluginName, nextEnabled, {
+    const res = await setPluginEnabled(this.#resolveAgyBin(), cliTarget, nextEnabled, {
       execCommand: this.#ecosystemRunner,
       cwd: this.store.getState().cwd,
     });
     this.store.pushToast(
       res.ok
-        ? `Plugin "${pluginName}" ${nextEnabled ? 'enabled' : 'disabled'} — reconnect to apply`
-        : res.error ?? `Failed to toggle plugin "${pluginName}"`,
+        ? `Plugin "${cliTarget}" ${nextEnabled ? 'enabled' : 'disabled'} — reconnect to apply`
+        : res.error ?? `Failed to toggle plugin "${cliTarget}"`,
       res.ok ? 'success' : 'error'
     );
     if (res.ok && this.store.getState().picker?.kind === 'plugins') {

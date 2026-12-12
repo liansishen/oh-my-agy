@@ -140,7 +140,7 @@ export const EN_MESSAGES = {
   'settings.row.ui.reopenAnchor.hint': 'Allow Tern to restore this session automatically when reopening tabs',
 
   'settings.row.usageInd.context.label': 'Status Line: Context Window',
-  'settings.row.usageInd.context.hint': 'Show context window usage (e.g. ctx 420k/512k) in bottom status bar (agy settings.json)',
+  'settings.row.usageInd.context.hint': 'Show context window usage (e.g. ctx 42%) in bottom status bar (agy settings.json)',
   'settings.row.usageInd.quota.label': 'Status Line: Model Quota',
   'settings.row.usageInd.quota.hint': 'Show active model remaining quota percentage in bottom status bar (agy settings.json)',
   'settings.row.usageInd.reset.label': 'Status Line: Quota Reset Time',

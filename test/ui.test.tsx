@@ -15216,6 +15216,7 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
             ]
           : [],
       controllerOptions: {
+        env: { ...process.env, AGY_CLI_AUTO_COMPACT_OVERRIDE: '' },
         agySettingsPath,
         ecosystemRunner,
       },
@@ -15272,7 +15273,7 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     const segTexts = statusSegs.map(n =>
       ((n.p['spans'] as Array<{ t?: string }> | undefined) ?? []).map(s => s.t ?? '').join(''),
     );
-    expect(segTexts.some(t => t.startsWith('ctx 420k/'))).toBe(true);
+    expect(segTexts.some(t => t === 'ctx 82%')).toBe(true);
     expect(segTexts.some(t => /^64% · in /.test(t))).toBe(true);
 
     // 3. Open /usage and confirm unavailable bucket renders without error
@@ -16101,6 +16102,182 @@ describe('agy 1.5.29 adaptation & UX parity', () => {
       meta: false,
     });
     expect(ctx.controller.store.getState().gitOverlay).toBeNull();
+
+    await ctx.shutdown();
+  });
+});
+
+describe('agy 1.5.30 adaptation', () => {
+  test('renders ctx <N>% aligned to auto-compact ceiling, informational-only /usage groups, and multi-marketplace plugin toggle disambiguation', async () => {
+    const tmp = makeTempDir();
+    const previewStore = new PreviewStore({ sessionsDir: join(tmp, 'sessions') });
+    const host = new FakeTernHost();
+    const agySettingsPath = join(tmp, 'agy-settings.json');
+    const pluginCmds: string[][] = [];
+
+    const ecosystemRunner: ExecCommandFn = async (cmd) => {
+      if (cmd[1] === 'usage') {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            status: 'SUCCESS',
+            command: {
+              name: 'usage',
+              data: {
+                groups: [
+                  {
+                    name: 'Workspace Shared Pool',
+                    description: 'Shared pool across workspace users.',
+                    buckets: [],
+                  },
+                ],
+              },
+            },
+          }),
+          stderr: '',
+        };
+      }
+      if (cmd[1] === 'plugin' && cmd[2] === 'list') {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            plugins: [
+              { name: 'review', version: '1.0.0', enabled: true, source: 'official' },
+              { name: 'review', version: '2.0.0', enabled: true, source: 'internal' },
+            ],
+          }),
+          stderr: '',
+        };
+      }
+      if (cmd[1] === 'plugin') {
+        pluginCmds.push([...cmd]);
+        return { exitCode: 0, stdout: 'ok\n', stderr: '' };
+      }
+      return { exitCode: 0, stdout: '', stderr: '' };
+    };
+
+    const ctx = await createTestController({
+      tmp,
+      cwd: tmp,
+      tag: 'agy-1530-adapt',
+      host,
+      previewStore,
+      agentVersion: '1.5.30',
+      onPrompt: (rec, msg, h) => {
+        h.sendUpdate(rec.sessionId, {
+          sessionUpdate: 'usage_update',
+          used: 200_000,
+          size: 512_000,
+        });
+        h.sendUpdate(rec.sessionId, {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'Done' },
+        });
+        h.reply(msg.id, { stopReason: 'end_turn' });
+        return true;
+      },
+      controllerOptions: {
+        env: { ...process.env, AGY_CLI_AUTO_COMPACT_OVERRIDE: '400K' },
+        ecosystemRunner,
+        agySettingsPath,
+      },
+    });
+    await ctx.boot();
+
+    // 1. Trigger a turn with 200k used under 400K auto-compact ceiling, then enable `context` & `quota` indicators
+    await ctx.controller.submitInput('Check ceiling');
+    await waitFor(() => ctx.controller.store.transcript.turns[0]?.status === 'done');
+
+    await ctx.controller.submitInput('/settings interface');
+    await waitFor(() => ctx.controller.store.getState().settings?.page === 'interface');
+    host.input.emitTspEvent({
+      ev: 'change',
+      sf: 'oma',
+      id: 'layer.settings',
+      item: 'agy.usageIndicator.context',
+      value: true,
+    });
+    host.input.emitTspEvent({
+      ev: 'change',
+      sf: 'oma',
+      id: 'layer.settings',
+      item: 'agy.usageIndicator.quota',
+      value: true,
+    });
+    await waitFor(() => Boolean(ctx.controller.store.getState().usageQuota));
+    await ctx.controller.handleKey({
+      name: 'escape',
+      ctrl: false,
+      alt: false,
+      shift: false,
+      meta: false,
+    });
+    await waitFor(() => !ctx.controller.store.getState().settings);
+
+    const factTexts = Array.from(replayWire(host).values())
+      .filter(n => n.p['role'] === 'omp.composer.fact')
+      .map(n => ((n.p['spans'] as Array<{ t?: string }> | undefined) ?? []).map(s => s.t ?? '').join(''));
+    expect(factTexts).toContain('ctx 50%');
+    expect(factTexts.some(t => t === 'quota n/a')).toBe(false);
+
+    // 2. Open /context and confirm meter aligns to 400K ceiling -> 200k (50%)
+    await ctx.controller.submitInput('/context');
+    await waitFor(() => ctx.controller.store.getState().infoOverlay?.kind === 'context');
+    const contextMeter = Array.from(replayWire(host).values()).find(
+      n => n.k === 'meter' && n.id.startsWith('layer.info'),
+    );
+    expect(JSON.stringify(contextMeter?.p ?? {})).toContain('200k (50%)');
+    await ctx.controller.handleKey({
+      name: 'escape',
+      ctrl: false,
+      alt: false,
+      shift: false,
+      meta: false,
+    });
+    await waitFor(() => !ctx.controller.store.getState().infoOverlay);
+
+    // 3. Open /usage and confirm informational-only group renders cleanly without error
+    await ctx.controller.submitInput('/usage');
+    await waitFor(() => ctx.controller.store.getState().infoOverlay?.kind === 'usage');
+    const infoNodes = Array.from(replayWire(host).values()).filter(
+      n => n.p['role'] === 'oma.usage.info',
+    );
+    expect(infoNodes.length).toBe(1);
+    expect(JSON.stringify(infoNodes[0]?.p)).toContain('Shared pool across workspace users.');
+    await ctx.controller.handleKey({
+      name: 'escape',
+      ctrl: false,
+      alt: false,
+      shift: false,
+      meta: false,
+    });
+    await waitFor(() => !ctx.controller.store.getState().infoOverlay);
+
+    // 4. Open /plugins with duplicate names across marketplaces and toggle internal entry
+    await ctx.controller.submitInput('/plugins');
+    await waitFor(
+      () =>
+        ctx.controller.store.getState().picker?.kind === 'plugins' &&
+        !ctx.controller.store.getState().picker?.loading &&
+        (ctx.controller.store.getState().picker?.plugins?.length ?? 0) === 2,
+    );
+    await ctx.controller.handleKey({
+      name: 'down',
+      ctrl: false,
+      alt: false,
+      shift: false,
+      meta: false,
+    });
+    expect(ctx.controller.store.getState().picker?.selectedId).toBe('review@internal');
+    await ctx.controller.handleKey({
+      name: 'enter',
+      ctrl: false,
+      alt: false,
+      shift: false,
+      meta: false,
+    });
+    await waitFor(() => pluginCmds.length === 1);
+    expect(pluginCmds[0]?.slice(1)).toEqual(['plugin', 'disable', 'review@internal']);
 
     await ctx.shutdown();
   });

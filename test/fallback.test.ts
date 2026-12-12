@@ -12,6 +12,7 @@ import {
   OMA_VERSION,
   createAcpPlainAdapter,
   formatVersionText,
+  isValidLocalResumeSessionId,
   parseCliArgs,
   resolveResumeTarget,
   runFallbackAgy,
@@ -247,6 +248,25 @@ describe('resolveResumeTarget & stripOuterQuotes', () => {
     const resolved = resolveResumeTarget('d9834138-aa41-4c57-8242-dbca52334d8f');
     expect(resolved.source).toBe('id');
     expect(resolved.sessionId).toBe('d9834138-aa41-4c57-8242-dbca52334d8f');
+  });
+
+  test('agy 1.5.30: rejects path separators and . / .. traversal segments in local /resume IDs', () => {
+    expect(isValidLocalResumeSessionId('abc-123_DEF')).toBe(true);
+    for (const bad of ['.', '..', '../secret', 'foo/bar', 'foo\\bar', 'sub/../id', '']) {
+      expect(isValidLocalResumeSessionId(bad)).toBe(false);
+      if (bad) {
+        const res = resolveResumeTarget(bad);
+        expect(res.source).toBe('invalid_anchor');
+        expect(res.sessionId).toBeUndefined();
+      }
+    }
+
+    const dir = makeTempDir();
+    const traversalAnchor = join(dir, 'bad-anchor.json');
+    writeFileSync(traversalAnchor, JSON.stringify({ version: 1, sessionId: '../escape' }), 'utf8');
+    const resolvedAnchor = resolveResumeTarget(traversalAnchor);
+    expect(resolvedAnchor.source).toBe('invalid_anchor');
+    expect(resolvedAnchor.sessionId).toBeUndefined();
   });
 });
 

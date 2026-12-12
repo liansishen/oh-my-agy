@@ -142,7 +142,7 @@ export const ZH_CN_MESSAGES: TranslationMessages = {
   'settings.row.ui.reopenAnchor.hint': '允许 Tern 在重启或重开标签页时自动恢复本会话',
 
   'settings.row.usageInd.context.label': '底栏指示器：上下文窗口',
-  'settings.row.usageInd.context.hint': '在底部状态栏显示上下文占用（如 ctx 420k/512k，写入 agy settings.json）',
+  'settings.row.usageInd.context.hint': '在底部状态栏显示上下文占用（如 ctx 42%，写入 agy settings.json）',
   'settings.row.usageInd.quota.label': '底栏指示器：模型配额',
   'settings.row.usageInd.quota.hint': '在底部状态栏显示当前模型剩余配额百分比（写入 agy settings.json）',
   'settings.row.usageInd.reset.label': '底栏指示器：配额重置倒计时',

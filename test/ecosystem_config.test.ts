@@ -31,6 +31,7 @@ import {
   loadAgySettings,
   parseAutoCompactOverride,
   parseOrchestratorModelSpec,
+  resolveEffectiveContextCeiling,
   saveAgySettings,
   updateAgySetting,
 } from '../src/config/agy_settings.ts';
@@ -66,6 +67,7 @@ import {
   probeAgyVersion,
   removeMcpServer,
   resolveAgyLoginArgs,
+  resolvePluginTargetId,
   scanLocalSkills,
   setMcpServerEnabled,
   setPluginEnabled,
@@ -1559,5 +1561,80 @@ describe('Usage quota parsing & fetching (agy -p /usage)', () => {
     expect(parsedPlain?.groups[0]?.buckets[0]?.remainingAmount).toBe(8);
     expect(parsedPlain?.groups[0]?.buckets[0]?.resetTime).toBe('2026-12-15T00:00:00Z');
     expect(parsedPlain?.groups[1]?.buckets[0]?.remainingAmount).toBeUndefined();
+  });
+
+  test('agy 1.5.30: informational-only quota groups, resolveEffectiveContextCeiling, and multi-marketplace plugin disambiguation', () => {
+    const infoGroupJson = JSON.stringify({
+      status: 'SUCCESS',
+      command: {
+        name: 'usage',
+        data: {
+          groups: [
+            {
+              name: 'Workspace Shared Pool',
+              description: 'Shared quota pool managed by your organization.',
+              buckets: [],
+            },
+          ],
+        },
+      },
+    });
+    const parsedGroup = parseUsageQuotaOutput(infoGroupJson);
+    expect(parsedGroup?.groups).toEqual([
+      {
+        name: 'Workspace Shared Pool',
+        description: 'Shared quota pool managed by your organization.',
+        buckets: [],
+      },
+    ]);
+
+    const topDescOnlyJson = JSON.stringify({
+      status: 'SUCCESS',
+      command: {
+        name: 'usage',
+        data: {
+          description: 'Unlimited enterprise plan pool.',
+          groups: [],
+        },
+      },
+    });
+    const parsedTopDesc = parseUsageQuotaOutput(topDescOnlyJson);
+    expect(parsedTopDesc?.groups).toEqual([
+      {
+        name: 'Plan Quota',
+        description: 'Unlimited enterprise plan pool.',
+        buckets: [],
+      },
+    ]);
+
+    expect(resolveEffectiveContextCeiling(512_000)).toEqual({
+      ceiling: 512_000,
+      isOverride: false,
+      rawCapacity: 512_000,
+    });
+    expect(resolveEffectiveContextCeiling(512_000, '400K')).toEqual({
+      ceiling: 400_000,
+      isOverride: true,
+      rawCapacity: 512_000,
+    });
+    expect(resolveEffectiveContextCeiling(500_000, '80%')).toEqual({
+      ceiling: 400_000,
+      isOverride: true,
+      rawCapacity: 500_000,
+    });
+    expect(resolveEffectiveContextCeiling(512_000, '900K')).toEqual({
+      ceiling: 512_000,
+      isOverride: true,
+      rawCapacity: 512_000,
+    });
+
+    const plugins = [
+      { name: 'review', source: 'official' },
+      { name: 'review', source: 'internal' },
+      { name: 'unique-tool', source: 'official' },
+    ];
+    expect(resolvePluginTargetId(plugins[0]!, plugins)).toBe('review@official');
+    expect(resolvePluginTargetId(plugins[1]!, plugins)).toBe('review@internal');
+    expect(resolvePluginTargetId(plugins[2]!, plugins)).toBe('unique-tool');
   });
 });

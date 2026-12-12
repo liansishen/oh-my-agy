@@ -636,6 +636,22 @@ export async function listPlugins(
   }
 }
 
+export function resolvePluginTargetId(
+  plugin: Pick<PluginItem, 'name' | 'source'>,
+  allPlugins: readonly Pick<PluginItem, 'name' | 'source'>[],
+): string {
+  const lowerName = plugin.name.toLowerCase();
+  const duplicateCount = allPlugins.reduce(
+    (cnt, item) => (item.name.toLowerCase() === lowerName ? cnt + 1 : cnt),
+    0,
+  );
+  const source = plugin.source?.trim();
+  if (duplicateCount > 1 && source && !plugin.name.includes('@')) {
+    return `${plugin.name}@${source}`;
+  }
+  return plugin.name;
+}
+
 export async function setPluginEnabled(
   agyBin: string | undefined,
   name: string,
@@ -1192,7 +1208,7 @@ function parseUsageQuotaGroupObject(raw: unknown): UsageQuotaGroup | null {
     });
   }
 
-  if (buckets.length === 0) return null;
+  if (buckets.length === 0 && !description) return null;
   return {
     name,
     ...(description ? { description } : {}),
@@ -1245,6 +1261,13 @@ export function parseUsageQuotaOutput(
             return {
               ...(description ? { description } : {}),
               groups,
+              fetchedAt: nowMs,
+            };
+          }
+          if (description) {
+            return {
+              description,
+              groups: [{ name: 'Plan Quota', description, buckets: [] }],
               fetchedAt: nowMs,
             };
           }
