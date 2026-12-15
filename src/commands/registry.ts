@@ -450,6 +450,7 @@ const ACP_NON_SKILL_COMMAND_ICONS: Readonly<Record<string, string>> = {
   schedule: 'timer',
   browser: 'globe',
   compact: 'compress',
+  usage: 'stats',
 };
 
 const ZH_ACP_KNOWN_COMMAND_DESC: Readonly<Record<string, string>> = {
@@ -462,6 +463,7 @@ const ZH_ACP_KNOWN_COMMAND_DESC: Readonly<Record<string, string>> = {
   learn: '将本轮纠偏经验或复杂配置沉淀为长期规则',
   schedule: '创建定时周期任务或一次性倒计时提醒',
   browser: '使用内置浏览器搜索并交互操作网页',
+  usage: '查看当前会话上下文占用、累计 token 与账号配额',
 };
 
 function stripLeadingSlash(name: string): string {

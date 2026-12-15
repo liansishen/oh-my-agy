@@ -5275,7 +5275,16 @@ export class AppController {
     };
   }
 
+  #clearPendingTurnInteractions(): boolean {
+    const cancelledPerms = this.store.approvals.cancelAll();
+    for (const perm of cancelledPerms) {
+      this.store.transcript.resolvePermissionOnTool(perm.toolCallId, 'cancelled');
+    }
+    return this.store.cancelAllQuestions() > 0;
+  }
+
   #abortStreamingTurn(status: 'cancelled' | 'error', message: string): void {
+    const cancelledQ = this.#clearPendingTurnInteractions();
     const state = this.store.getState();
     this.store.transcript.finishActiveTurn(undefined, status, message, {
       autoCollapseThought: this.store.autoCollapseThought,
@@ -5297,6 +5306,9 @@ export class AppController {
       if (status === 'cancelled' && state.connectionStatus === 'ready') {
         this.osc.setStatusIdle();
       }
+    }
+    if (cancelledQ) {
+      this.syncFocus();
     }
   }
 
@@ -5853,7 +5865,9 @@ export class AppController {
 
     const wasCancelled = effectiveResult.stopReason === 'cancelled' || this.#turnCancelRequested;
     this.#turnCancelRequested = false;
+    let cancelledQuestions = false;
     if (wasCancelled) {
+      cancelledQuestions = this.#clearPendingTurnInteractions();
       const remainingQueued = this.store.clearQueuedMessages();
       if (remainingQueued.length > 0) {
         this.#restoreQueuedMessagesToEditor(remainingQueued);
@@ -5910,6 +5924,9 @@ export class AppController {
     // Flush final non-streaming frame & settle turns BEFORE emitting OSC 7501 `state=done`
     this.#refreshTray(false);
     this.scheduler.renderNow();
+    if (cancelledQuestions) {
+      this.syncFocus();
+    }
     if (!stillBusy) {
       const toSettle = [...this.#unsettledSteerTurnIndices];
       if (finishedTurn) {
@@ -8516,8 +8533,14 @@ export class AppController {
       };
       void this.#saveConfigSafe();
 
-      const label = applied.appliedThoughtLevel
-        ? `${applied.appliedModelId} (${applied.appliedThoughtLevel})`
+      const nextControls = this.store.getState().controls;
+      const effectiveThought =
+        applied.appliedThoughtLevel ??
+        (nextControls.supportsThoughtLevel
+          ? (nextControls.currentThoughtLevel ?? undefined)
+          : undefined);
+      const label = effectiveThought
+        ? `${applied.appliedModelId} (${effectiveThought})`
         : isOrchestratorModelId(applied.appliedModelId)
           ? 'Orchestrator'
           : applied.appliedModelId;

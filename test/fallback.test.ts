@@ -1506,5 +1506,61 @@ describe('runPlainRepl (--plain)', () => {
       '[permission] echo probe (escalated from accept-edits: default fallback)',
     );
   });
+
+  test('plain mode /model resets stale selectedThought across model families on /new', async () => {
+    const configCalls: Array<{ sessionId: string; configId: string; value: string }> = [];
+    let sessionSeq = 0;
+
+    const adapter: PlainAcpAdapter = {
+      async start() {},
+      async initialize() {
+        return { agentInfo: { name: 'agy', version: '1.5.31' }, supportsFork: false };
+      },
+      async newSession() {
+        sessionSeq += 1;
+        return { sessionId: `sess-plain-${sessionSeq}` };
+      },
+      async loadSession(sessionId) {
+        return { sessionId };
+      },
+      async listSessions() {
+        return [];
+      },
+      async prompt() {
+        return { stopReason: 'end_turn' };
+      },
+      async cancel() {},
+      async setConfigOption(sessionId, configId, value) {
+        configCalls.push({ sessionId, configId, value });
+      },
+      async closeSession() {},
+      async shutdown() {},
+      onUpdate() {},
+      onPermission() {},
+    };
+
+    const stdin = new PassThrough();
+    stdin.write('/thought xhigh\n');
+    stdin.write('/model claude-opus-5-5\n');
+    stdin.write('/new\n');
+    stdin.write('/quit\n');
+    stdin.end();
+
+    const code = await runPlainRepl({
+      cli: parseCliArgs(['--plain']),
+      cwd: '/work/oma',
+      adapter,
+      stdin,
+      stdout: { write: () => true },
+      stderr: { write: () => true },
+    });
+
+    expect(code).toBe(0);
+    expect(configCalls).toEqual([
+      { sessionId: 'sess-plain-1', configId: 'thought_level', value: 'xhigh' },
+      { sessionId: 'sess-plain-1', configId: 'model', value: 'claude-opus-5-5' },
+      { sessionId: 'sess-plain-2', configId: 'model', value: 'claude-opus-5-5' },
+    ]);
+  });
 });
 

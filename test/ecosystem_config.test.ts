@@ -46,6 +46,7 @@ import {
   saveConfig,
   type OmaConfig,
 } from '../src/config/config.ts';
+import { isAcpSkillCommand, resolveAcpCommandIcon } from '../src/commands/registry.ts';
 import {
   addMcpServer,
   checkAgyAuthStatus,
@@ -56,6 +57,7 @@ import {
   formatQuotaResetCountdown,
   formatQuotaResetDisplay,
   formatTranscriptMarkdown,
+  isSafeHttpsUrl,
   listAgents,
   listMcpServers,
   listPlugins,
@@ -68,6 +70,7 @@ import {
   removeMcpServer,
   resolveAgyLoginArgs,
   resolvePluginTargetId,
+  sanitizeCliText,
   scanLocalSkills,
   setMcpServerEnabled,
   setPluginEnabled,
@@ -1636,5 +1639,50 @@ describe('Usage quota parsing & fetching (agy -p /usage)', () => {
     expect(resolvePluginTargetId(plugins[0]!, plugins)).toBe('review@official');
     expect(resolvePluginTargetId(plugins[1]!, plugins)).toBe('review@internal');
     expect(resolvePluginTargetId(plugins[2]!, plugins)).toBe('unique-tool');
+  });
+
+  test('adapts to agy 1.5.31 usage command classification, text sanitization, URL guard, and eligibility error capture', async () => {
+    expect(isAcpSkillCommand('usage')).toBe(false);
+    expect(resolveAcpCommandIcon('usage')).toBe('stats');
+
+    const polluted =
+      '\x1b[33mModel\x1b[0m\t\x1b]8;;https://evil.example\x07Bucket\x1b]8;;\x07\u202E\u200B\x07\nLine2';
+    expect(sanitizeCliText(polluted)).toBe('Model\tBucket\nLine2');
+
+    expect(isSafeHttpsUrl('https://antigravity.google/upgrade')).toBe(true);
+    expect(isSafeHttpsUrl('http://antigravity.google/upgrade')).toBe(false);
+    expect(isSafeHttpsUrl('javascript:alert(1)')).toBe(false);
+    expect(isSafeHttpsUrl('file:///etc/passwd')).toBe(false);
+    expect(isSafeHttpsUrl('https://user:pass@antigravity.google/upgrade')).toBe(false);
+    expect(isSafeHttpsUrl('https://antigravity.google/\u200Bupgrade')).toBe(false);
+
+    const eligibilityMsg =
+      'Account verification required before quota access. Verify at https://accounts.google.com/verify';
+    const jsonEligibilityExec: ExecCommandFn = async () => ({
+      exitCode: 0,
+      stdout: JSON.stringify({
+        status: 'ERROR',
+        command: {
+          name: 'usage',
+          data: {
+            eligibilityMessage: `\x1b[31m${eligibilityMsg}\x1b[0m\u200B`,
+          },
+        },
+      }),
+      stderr: '',
+    });
+    const jsonEligibilityRes = await fetchUsageQuota('agy', { execCommand: jsonEligibilityExec });
+    expect(jsonEligibilityRes.ok).toBe(false);
+    expect(jsonEligibilityRes.error).toBe(eligibilityMsg);
+
+    const plainAppealText = 'Quota unavailable for this account. Appeal: https://support.google.com/appeal';
+    const plainEligibilityExec: ExecCommandFn = async () => ({
+      exitCode: 0,
+      stdout: `\x1b[33m${plainAppealText}\x1b[0m`,
+      stderr: '',
+    });
+    const plainEligibilityRes = await fetchUsageQuota('agy', { execCommand: plainEligibilityExec });
+    expect(plainEligibilityRes.ok).toBe(false);
+    expect(plainEligibilityRes.error).toBe(plainAppealText);
   });
 });

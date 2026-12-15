@@ -1013,9 +1013,7 @@ export async function runPlainRepl(opts: RunPlainReplOptions): Promise<number> {
         if (value) {
           await applyInteractiveControl('model', value, () => {
             selectedModel = value;
-            if (splitModelThoughtSuffix(value)) {
-              selectedThought = undefined;
-            }
+            selectedThought = undefined;
           });
         }
         continue;

@@ -108,8 +108,51 @@ function resolveBin(agyBin?: string): string {
   return trimmed && trimmed.length > 0 ? trimmed : 'agy';
 }
 
+const ANSI_CSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
+const ANSI_OSC_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
+const ANSI_ESC_TWO_BYTE_RE = /\x1b[@-Z\\-_]/g;
+const CONTROL_EXCEPT_WHITESPACE_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g;
+const UNICODE_FORMAT_CHAR_RE = /\p{Cf}/gu;
+const UNSAFE_URL_CONTROL_RE = /[\x00-\x1f\x7f-\x9f]|\p{Cf}/u;
+
+/**
+ * Strips ANSI escape sequences (CSI/OSC/2-byte ESC), C0/DEL/C1 control characters
+ * (preserving `\t`, `\n`, `\r`), and Unicode format characters from CLI text output.
+ */
+export function sanitizeCliText(text: string): string {
+  return text
+    .replace(ANSI_OSC_RE, '')
+    .replace(ANSI_CSI_RE, '')
+    .replace(ANSI_ESC_TWO_BYTE_RE, '')
+    .replace(CONTROL_EXCEPT_WHITESPACE_RE, '')
+    .replace(UNICODE_FORMAT_CHAR_RE, '');
+}
+
+/**
+ * Validates that a URL uses strict `https://` with a non-empty host, no embedded
+ * credentials, and no control or Unicode format characters.
+ */
+export function isSafeHttpsUrl(raw: string | undefined | null): boolean {
+  if (!raw) return false;
+  const trimmed = raw.trim();
+  if (!trimmed || UNSAFE_URL_CONTROL_RE.test(trimmed)) {
+    return false;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    return (
+      parsed.protocol === 'https:' &&
+      parsed.hostname.length > 0 &&
+      !parsed.username &&
+      !parsed.password
+    );
+  } catch {
+    return false;
+  }
+}
+
 function stripAnsi(text: string): string {
-  return text.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '');
+  return sanitizeCliText(text);
 }
 
 // ---------------------------------------------------------------------------
@@ -1216,16 +1259,7 @@ function parseUsageQuotaGroupObject(raw: unknown): UsageQuotaGroup | null {
   };
 }
 
-/**
- * Parses stdout from `agy -p /usage --output-format json` or plain-text `agy -p /usage`.
- */
-export function parseUsageQuotaOutput(
-  stdout: string,
-  nowMs = Date.now(),
-): UsageQuotaSnapshot | null {
-  const clean = stripAnsi(stdout).trim();
-  if (!clean) return null;
-
+function extractJsonCandidateObject(clean: string): Record<string, unknown> | null {
   let jsonCandidate = clean;
   if (!clean.startsWith('{')) {
     const jsonLine = clean
@@ -1236,50 +1270,132 @@ export function parseUsageQuotaOutput(
       jsonCandidate = jsonLine;
     }
   }
-
-  if (jsonCandidate.startsWith('{')) {
-    try {
-      const parsed: unknown = JSON.parse(jsonCandidate);
-      if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
-        const rec = parsed as Record<string, unknown>;
-        const command = rec['command'];
-        const data =
-          typeof command === 'object' && command !== null && !Array.isArray(command)
-            ? (command as Record<string, unknown>)['data']
-            : undefined;
-        if (typeof data === 'object' && data !== null && !Array.isArray(data)) {
-          const dataRec = data as Record<string, unknown>;
-          const description =
-            typeof dataRec['description'] === 'string' && dataRec['description'].trim()
-              ? dataRec['description'].trim()
-              : undefined;
-          const rawGroups = Array.isArray(dataRec['groups']) ? dataRec['groups'] : [];
-          const groups = rawGroups
-            .map((g) => parseUsageQuotaGroupObject(g))
-            .filter((g): g is UsageQuotaGroup => g !== null);
-          if (groups.length > 0) {
-            return {
-              ...(description ? { description } : {}),
-              groups,
-              fetchedAt: nowMs,
-            };
-          }
-          if (description) {
-            return {
-              description,
-              groups: [{ name: 'Plan Quota', description, buckets: [] }],
-              fetchedAt: nowMs,
-            };
-          }
-        }
-        if (typeof rec['response'] === 'string' && rec['response'].trim()) {
-          return parseUsageQuotaTextLines(rec['response'], nowMs);
-        }
-        return null;
-      }
-    } catch {
-      // Fall through to plain-text parser
+  if (!jsonCandidate.startsWith('{')) return null;
+  try {
+    const parsed: unknown = JSON.parse(jsonCandidate);
+    if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
     }
+  } catch {
+    // Not a valid JSON object
+  }
+  return null;
+}
+
+function pickFirstNonEmptyString(values: readonly unknown[]): string | undefined {
+  for (const val of values) {
+    if (typeof val === 'string') {
+      const cleaned = sanitizeCliText(val).trim();
+      if (cleaned) return cleaned;
+    }
+  }
+  return undefined;
+}
+
+function formatBoundedFailureText(raw: string): string | undefined {
+  const cleaned = sanitizeCliText(raw)
+    .replace(/\r\n?/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+  if (!cleaned || cleaned === '{}' || cleaned === '[]') {
+    return undefined;
+  }
+  return cleaned.length > 600 ? `${cleaned.slice(0, 599)}…` : cleaned;
+}
+
+function extractUsageFailureMessage(stdout: string, stderr: string, exitCode: number): string | undefined {
+  const cleanStderr = exitCode !== 0 ? formatBoundedFailureText(stderr) : undefined;
+  const cleanStdout = sanitizeCliText(stdout).trim();
+
+  if (cleanStdout) {
+    const rec = extractJsonCandidateObject(cleanStdout);
+    if (rec) {
+      const topErr = rec['error'];
+      const topErrMsg =
+        typeof topErr === 'object' && topErr !== null && !Array.isArray(topErr)
+          ? (topErr as Record<string, unknown>)['message']
+          : topErr;
+      const command =
+        typeof rec['command'] === 'object' && rec['command'] !== null && !Array.isArray(rec['command'])
+          ? (rec['command'] as Record<string, unknown>)
+          : undefined;
+      const data =
+        command && typeof command['data'] === 'object' && command['data'] !== null && !Array.isArray(command['data'])
+          ? (command['data'] as Record<string, unknown>)
+          : undefined;
+      const extracted = pickFirstNonEmptyString([
+        topErrMsg,
+        rec['message'],
+        command?.['error'],
+        command?.['message'],
+        data?.['eligibilityMessage'],
+        data?.['eligibility_message'],
+        data?.['error'],
+        data?.['message'],
+        rec['response'],
+      ]);
+      if (extracted) {
+        return formatBoundedFailureText(extracted);
+      }
+      return cleanStderr;
+    }
+
+    const plain = formatBoundedFailureText(cleanStdout);
+    if (plain && cleanStderr && !plain.includes(cleanStderr)) {
+      return `${cleanStderr}\n${plain}`;
+    }
+    return cleanStderr ?? plain;
+  }
+
+  return cleanStderr;
+}
+
+/**
+ * Parses stdout from `agy -p /usage --output-format json` or plain-text `agy -p /usage`.
+ */
+export function parseUsageQuotaOutput(
+  stdout: string,
+  nowMs = Date.now(),
+): UsageQuotaSnapshot | null {
+  const clean = stripAnsi(stdout).trim();
+  if (!clean) return null;
+
+  const rec = extractJsonCandidateObject(clean);
+  if (rec) {
+    const command = rec['command'];
+    const data =
+      typeof command === 'object' && command !== null && !Array.isArray(command)
+        ? (command as Record<string, unknown>)['data']
+        : undefined;
+    if (typeof data === 'object' && data !== null && !Array.isArray(data)) {
+      const dataRec = data as Record<string, unknown>;
+      const description =
+        typeof dataRec['description'] === 'string' && dataRec['description'].trim()
+          ? dataRec['description'].trim()
+          : undefined;
+      const rawGroups = Array.isArray(dataRec['groups']) ? dataRec['groups'] : [];
+      const groups = rawGroups
+        .map((g) => parseUsageQuotaGroupObject(g))
+        .filter((g): g is UsageQuotaGroup => g !== null);
+      if (groups.length > 0) {
+        return {
+          ...(description ? { description } : {}),
+          groups,
+          fetchedAt: nowMs,
+        };
+      }
+      if (description) {
+        return {
+          description,
+          groups: [{ name: 'Plan Quota', description, buckets: [] }],
+          fetchedAt: nowMs,
+        };
+      }
+    }
+    if (typeof rec['response'] === 'string' && rec['response'].trim()) {
+      return parseUsageQuotaTextLines(rec['response'], nowMs);
+    }
+    return null;
   }
 
   return parseUsageQuotaTextLines(clean, nowMs);
@@ -1435,8 +1551,7 @@ export async function fetchUsageQuota(
       quota: null,
       rawOutput: res.stdout,
       error:
-        res.stderr.trim() ||
-        res.stdout.trim() ||
+        extractUsageFailureMessage(res.stdout, res.stderr, res.exitCode) ||
         `agy usage exited with code ${res.exitCode}`,
     };
   }
@@ -1447,7 +1562,9 @@ export async function fetchUsageQuota(
       ok: false,
       quota: null,
       rawOutput: res.stdout,
-      error: 'No quota data returned by agy usage',
+      error:
+        extractUsageFailureMessage(res.stdout, res.stderr, 0) ||
+        'No quota data returned by agy usage',
     };
   }
 

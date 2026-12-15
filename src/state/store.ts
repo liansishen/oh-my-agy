@@ -582,6 +582,8 @@ export interface AppState {
   readonly controls: SessionControlState;
   /** Authoritative per-model thought_level options observed from ACP `configOptions` in this session. */
   readonly modelThoughtLevels: Readonly<Record<string, readonly ConfigOptionChoice[]>>;
+  /** Authoritative per-model active `thought_level` values observed from ACP `configOptions` in this session. */
+  readonly modelSelectedThoughtLevels: Readonly<Record<string, string>>;
   /** Persisted `agy` Orchestrator Planner / Executor configuration from `settings.json`. */
   readonly orchestratorSettings: AgyOrchestratorSettings;
   /** Opt-in `agy` status line usage indicators from `settings.json` (`context` / `quota` / `reset`). */
@@ -770,6 +772,7 @@ export class AppStore {
   private _modes: SessionModeState | undefined;
   private _controls: SessionControlState;
   private _modelThoughtLevels: Record<string, readonly ConfigOptionChoice[]> = {};
+  private _modelSelectedThoughtLevels: Record<string, string> = {};
   private _orchestratorSettings: AgyOrchestratorSettings;
   private _usageIndicators: AgyUsageIndicator[];
   private _terminalRows: number;
@@ -1438,6 +1441,7 @@ export class AppStore {
       ...(this._modes ? { modes: this._modes } : {}),
       controls: this._controls,
       modelThoughtLevels: this._modelThoughtLevels,
+      modelSelectedThoughtLevels: this._modelSelectedThoughtLevels,
       orchestratorSettings: this._orchestratorSettings,
       usageIndicators: this._usageIndicators,
       terminalRows: this._terminalRows,
@@ -1832,6 +1836,12 @@ export class AppStore {
           ? [...this._controls.availableThoughtLevels]
           : [],
       };
+      if (this._controls.supportsThoughtLevel && this._controls.currentThoughtLevel) {
+        this._modelSelectedThoughtLevels = {
+          ...this._modelSelectedThoughtLevels,
+          [this._controls.currentModelId]: this._controls.currentThoughtLevel,
+        };
+      }
     }
   }
 
@@ -2225,7 +2235,10 @@ export class AppStore {
     if (choices.length === 0) return null;
     const defaultActive =
       this._picker.kind === 'model' && !isOrchestratorModelId(targetModelId)
-        ? this._controls.currentThoughtLevel
+        ? targetModelId === this._controls.currentModelId
+          ? this._controls.currentThoughtLevel
+          : ((targetModelId ? this._modelSelectedThoughtLevels[targetModelId] : undefined) ??
+            this._controls.currentThoughtLevel)
         : configuredRole?.thoughtLevel;
     const rawCurrent =
       this._picker.modelPickerThinking ?? defaultActive ?? choices[0]!.value;
@@ -2630,11 +2643,14 @@ export class AppStore {
           selectedId &&
           selectedId.toLowerCase() === configuredRole.modelId.toLowerCase()
         );
+        const cachedModelThought = selectedId
+          ? this._modelSelectedThoughtLevels[selectedId]
+          : undefined;
         const currentThoughtForSelected =
-          this._picker.kind === 'model' &&
-          !isOrchestratorModelId(selectedId) &&
-          selectedId === this._controls.currentModelId
-            ? this._controls.currentThoughtLevel
+          this._picker.kind === 'model' && !isOrchestratorModelId(selectedId)
+            ? selectedId === this._controls.currentModelId
+              ? this._controls.currentThoughtLevel
+              : cachedModelThought
             : matchesConfiguredRole
               ? configuredRole?.thoughtLevel
               : undefined;

@@ -17,6 +17,7 @@ import {
   formatQuotaPercent,
   formatQuotaRemainingAmount,
   formatQuotaResetDisplay,
+  isSafeHttpsUrl,
   type UsageQuotaBucket,
 } from '../ecosystem/cli';
 import {
@@ -270,6 +271,37 @@ function resolveQuotaRemainingTone(fraction: number): Tone {
   if (fraction <= 0.1) return 'error';
   if (fraction <= 0.3) return 'warning';
   return 'success';
+}
+
+const HTTPS_URL_CANDIDATE_RE = /https:\/\/[^\s<>"'`]+/gi;
+
+function buildSpansWithSafeHttpsLinks(text: string, baseStyle: SpanData['s']): SpanData[] {
+  const spans: SpanData[] = [];
+  let cursor = 0;
+  HTTPS_URL_CANDIDATE_RE.lastIndex = 0;
+
+  let match: RegExpExecArray | null;
+  while ((match = HTTPS_URL_CANDIDATE_RE.exec(text)) !== null) {
+    const rawCandidate = match[0];
+    const url = rawCandidate.replace(/[.,;:!?)\]]+$/, '');
+    if (!url || !isSafeHttpsUrl(url)) {
+      continue;
+    }
+    const start = match.index;
+    if (start > cursor) {
+      spans.push({ t: text.slice(cursor, start), s: baseStyle });
+    }
+    spans.push({ t: url, s: 'link', href: url });
+    cursor = start + url.length;
+  }
+
+  if (spans.length === 0) {
+    return [{ t: text, s: baseStyle }];
+  }
+  if (cursor < text.length) {
+    spans.push({ t: text.slice(cursor), s: baseStyle });
+  }
+  return spans;
 }
 
 function renderCloseFooter(onClose: () => void, extra?: JSX.Element): JSX.Element {
@@ -1075,11 +1107,17 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
           ? state.controls.currentThoughtLevelName || state.controls.currentThoughtLevel || '—'
           : [{ t: tr('common.notSupported'), s: 'muted' }],
       },
-      ...(state.tier?.upgradeUri
+      ...(isSafeHttpsUrl(state.tier?.upgradeUri)
         ? [
             {
               k: [{ t: isZh ? '套餐详情' : 'Plan details', s: 'muted' as const }],
-              v: [{ t: state.tier.upgradeUri, s: 'link' as const, href: state.tier.upgradeUri }],
+              v: [
+                {
+                  t: state.tier!.upgradeUri!.trim(),
+                  s: 'link' as const,
+                  href: state.tier!.upgradeUri!.trim(),
+                },
+              ],
             },
           ]
         : []),
@@ -1329,15 +1367,12 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
                   <text
                     key="quota-warn"
                     wrap="word"
-                    spans={[
-                      {
-                        t:
-                          getInfoLocale(state) === 'zh-CN'
-                            ? `刷新失败：${info.quotaError}`
-                            : `Refresh failed: ${info.quotaError}`,
-                        s: 'warning',
-                      },
-                    ]}
+                    spans={buildSpansWithSafeHttpsLinks(
+                      getInfoLocale(state) === 'zh-CN'
+                        ? `刷新失败：${info.quotaError}`
+                        : `Refresh failed: ${info.quotaError}`,
+                      'warning',
+                    )}
                   />
                 ) : null}
               </col>
@@ -1366,18 +1401,16 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
                   <text
                     key="lbl"
                     wrap="word"
-                    spans={[
-                      {
-                        t: info.quotaError
-                          ? getInfoLocale(state) === 'zh-CN'
-                            ? `无法通过 agy usage 获取配额：${info.quotaError}`
-                            : `Unable to fetch quota via agy usage: ${info.quotaError}`
-                          : getInfoLocale(state) === 'zh-CN'
-                            ? '配额暂不可用，请按 Ctrl+R 重试。'
-                            : 'Quota unavailable. Press Ctrl+R to retry.',
-                        s: 'warning',
-                      },
-                    ]}
+                    spans={buildSpansWithSafeHttpsLinks(
+                      info.quotaError
+                        ? getInfoLocale(state) === 'zh-CN'
+                          ? `无法通过 agy usage 获取配额：${info.quotaError}`
+                          : `Unable to fetch quota via agy usage: ${info.quotaError}`
+                        : getInfoLocale(state) === 'zh-CN'
+                          ? '配额暂不可用，请按 Ctrl+R 重试。'
+                          : 'Quota unavailable. Press Ctrl+R to retry.',
+                      'warning',
+                    )}
                   />
                 </row>
               </card>

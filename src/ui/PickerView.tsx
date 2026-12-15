@@ -735,13 +735,16 @@ export function computePickerData(
       ? []
       : resolveThoughtLevelsForModel(selectedId, state.controls, state.modelThoughtLevels);
     const supportsThought = thoughtChoices.length > 0;
+    const cachedModelThought = selectedId
+      ? state.modelSelectedThoughtLevels[selectedId]
+      : undefined;
     const rawSelectedThought =
       picker.modelPickerThinking ??
       (isOrchestratorRole
         ? (currentRoleSpec?.thoughtLevel ?? 'high')
         : selectedId === state.controls.currentModelId
           ? state.controls.currentThoughtLevel
-          : undefined) ??
+          : cachedModelThought) ??
       thoughtChoices[0]?.value;
     const selectedThought = clampThoughtLevelForChoices(rawSelectedThought, thoughtChoices);
 

@@ -4,6 +4,7 @@ import {
   createTestController,
   DEFAULT_TEST_CONFIG_OPTIONS,
   replayWire,
+  TestTernHost,
 } from './helpers/controller_harness';
 import {
   appendFileSync,
@@ -25,6 +26,11 @@ import {
   type WireNode,
 } from '@stencil-hq/tern';
 import type { AcpChildProcess, AcpSpawnFn } from '../src/acp/client';
+import type {
+  ConfigOption,
+  ElicitationCreateResult,
+  RequestPermissionResult,
+} from '../src/acp/protocol';
 import { AppController, isSemverAtLeast } from '../src/app/controller';
 import { parseCliArgs } from '../src/app/fallback';
 import { DEFAULT_CONFIG, parseConfigToml } from '../src/config/config';
@@ -16278,6 +16284,262 @@ describe('agy 1.5.30 adaptation', () => {
     });
     await waitFor(() => pluginCmds.length === 1);
     expect(pluginCmds[0]?.slice(1)).toEqual(['plugin', 'disable', 'review@internal']);
+
+    await ctx.shutdown();
+  });
+
+  test('adapts to agy 1.5.31 orphan interaction cleanup, usage link safety, and server-default model thought levels', async () => {
+    const tmp = makeTempDir();
+    const host = new TestTernHost();
+
+    let serverModelId = 'gemini-4-neon';
+    let serverThought = 'xhigh';
+    const setConfigCalls: Array<{ configId: string; value: string }> = [];
+    const permissionResponses: Array<{ id: string | number | undefined; result: RequestPermissionResult }> = [];
+    const elicitationResponses: Array<{ id: string | number | undefined; result: ElicitationCreateResult }> = [];
+    let promptTurn = 0;
+
+    const buildDynamicOptions = (): ConfigOption[] => {
+      const thoughtOpts =
+        serverModelId === 'claude-opus-5-5'
+          ? [
+              { value: 'low', name: 'Low' },
+              { value: 'medium', name: 'Medium' },
+              { value: 'high', name: 'High' },
+            ]
+          : [
+              { value: 'low', name: 'Low' },
+              { value: 'medium', name: 'Medium' },
+              { value: 'high', name: 'High' },
+              { value: 'xhigh', name: 'Extra' },
+            ];
+      return [
+        {
+          id: 'model',
+          name: 'Model',
+          category: 'model',
+          type: 'select',
+          currentValue: serverModelId,
+          options: [
+            { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+            { value: 'claude-opus-5-5', name: 'Claude Opus 5.5' },
+          ],
+        },
+        {
+          id: 'thought_level',
+          name: 'Thought Level',
+          category: 'thought_level',
+          type: 'select',
+          currentValue: serverThought,
+          options: thoughtOpts,
+        },
+        DEFAULT_TEST_CONFIG_OPTIONS[2]!,
+      ];
+    };
+
+    const ctx = await createTestController({
+      tmp,
+      host,
+      agentVersion: '1.5.31',
+      onRpc: (msg, acp) => {
+        if (msg.method === 'initialize') {
+          acp.reply(msg.id, {
+            protocolVersion: 1,
+            agentInfo: { name: 'Antigravity ACP Server', version: '1.5.31' },
+            agentCapabilities: { loadSession: true },
+          });
+          return true;
+        }
+        if (msg.method === 'session/new') {
+          acp.reply(msg.id, {
+            sessionId: 'sess-1531',
+            configOptions: buildDynamicOptions(),
+            _meta: {
+              antigravity: {
+                tier: { name: 'Free', upgradeUri: 'javascript:alert(1)' },
+              },
+            },
+          });
+          return true;
+        }
+        if (msg.method === 'session/set_config_option') {
+          const p = (msg.params ?? {}) as { configId?: string; value?: string };
+          if (p.configId && p.value) {
+            setConfigCalls.push({ configId: p.configId, value: p.value });
+            if (p.configId === 'model') {
+              serverModelId = p.value;
+              serverThought = p.value === 'claude-opus-5-5' ? 'medium' : 'xhigh';
+            } else if (p.configId === 'thought_level') {
+              serverThought = p.value;
+            }
+          }
+          acp.reply(msg.id, { configOptions: buildDynamicOptions() });
+          return true;
+        }
+        if (msg.method === 'session/prompt') {
+          promptTurn += 1;
+          if (promptTurn === 1) {
+            acp.send({
+              jsonrpc: '2.0',
+              id: 'perm-orphan-1',
+              method: 'session/request_permission',
+              params: {
+                sessionId: 'sess-1531',
+                toolCall: { toolCallId: 'tc-orphan-1', name: 'run_command', title: 'echo 1' },
+                options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
+              },
+            });
+            acp.send({
+              jsonrpc: '2.0',
+              id: 'elicit-orphan-1',
+              method: 'elicitation/create',
+              params: {
+                sessionId: 'sess-1531',
+                mode: 'form',
+                message: 'Pick one',
+                requestedSchema: {
+                  type: 'object',
+                  properties: { choice: { type: 'string', enum: ['A', 'B'] } },
+                  required: ['choice'],
+                },
+              },
+            });
+            setTimeout(() => {
+              acp.replyError(msg.id, -32001, 'Authentication rebind aborted turn');
+            }, 30);
+            return true;
+          }
+          acp.send({
+            jsonrpc: '2.0',
+            id: 'elicit-orphan-2',
+            method: 'elicitation/create',
+            params: {
+              sessionId: 'sess-1531',
+              mode: 'form',
+              message: 'Pick again',
+              requestedSchema: {
+                type: 'object',
+                properties: { choice: { type: 'string', enum: ['X', 'Y'] } },
+                required: ['choice'],
+              },
+            },
+          });
+          setTimeout(() => {
+            acp.reply(msg.id, { stopReason: 'cancelled' });
+          }, 30);
+          return true;
+        }
+        if (msg.id === 'perm-orphan-1' && msg.result) {
+          permissionResponses.push({ id: msg.id, result: msg.result as RequestPermissionResult });
+          return true;
+        }
+        if ((msg.id === 'elicit-orphan-1' || msg.id === 'elicit-orphan-2') && msg.result) {
+          elicitationResponses.push({ id: msg.id, result: msg.result as ElicitationCreateResult });
+          return true;
+        }
+        return false;
+      },
+      controllerOptions: {
+        ecosystemRunner: async () => ({
+          exitCode: 0,
+          stdout: JSON.stringify({
+            status: 'ERROR',
+            command: {
+              name: 'usage',
+              data: {
+                eligibilityMessage:
+                  'Verify account at https://accounts.google.com/verify to view quota.',
+              },
+            },
+          }),
+          stderr: '',
+        }),
+      },
+    });
+
+    await ctx.boot();
+    await waitFor(() => ctx.controller.store.getState().sessionId === 'sess-1531');
+
+    // 1. Server-side prompt failure cleans up pending permission & question card and restores editor focus
+    await ctx.controller.submitInput('trigger orphan abort');
+    await waitFor(
+      () =>
+        Boolean(ctx.controller.store.getState().activeQuestion) &&
+        ctx.controller.store.approvals.hasPending(),
+    );
+    await waitFor(
+      () =>
+        !ctx.controller.store.getState().isStreaming &&
+        ctx.controller.store.getState().activeQuestion === null &&
+        !ctx.controller.store.approvals.hasPending() &&
+        ctx.controller.store.getState().focusMode === 'editor',
+    );
+    await waitFor(
+      () =>
+        permissionResponses.some(r => r.id === 'perm-orphan-1') &&
+        elicitationResponses.some(r => r.id === 'elicit-orphan-1'),
+    );
+    expect(permissionResponses.find(r => r.id === 'perm-orphan-1')?.result).toEqual({
+      outcome: { outcome: 'cancelled' },
+    });
+    expect(elicitationResponses.find(r => r.id === 'elicit-orphan-1')?.result).toEqual({
+      action: 'cancel',
+    });
+
+    // 2. Server-side stopReason: 'cancelled' also cleans up active question card
+    await ctx.controller.submitInput('trigger orphan cancel');
+    await waitFor(() => Boolean(ctx.controller.store.getState().activeQuestion));
+    await waitFor(
+      () =>
+        !ctx.controller.store.getState().isStreaming &&
+        ctx.controller.store.getState().activeQuestion === null &&
+        ctx.controller.store.getState().focusMode === 'editor',
+    );
+
+    // 3. Switching to Claude honors server-configured default effort ('medium'), shows it in toast,
+    // caches per-model effort for future picker highlighting, and never sends thought_level override
+    await ctx.controller.submitInput('/model claude-opus-5-5');
+    await waitFor(() => ctx.controller.store.getState().controls.currentModelId === 'claude-opus-5-5');
+    expect(setConfigCalls).toEqual([{ configId: 'model', value: 'claude-opus-5-5' }]);
+    expect(
+      ctx.controller.store.getState().toasts.some(t => t.text.includes('claude-opus-5-5 (medium)')),
+    ).toBe(true);
+
+    // Switch back to Neon (server default xhigh), then highlight Claude in /model picker -> previews medium!
+    await ctx.controller.submitInput('/model gemini-4-neon');
+    await waitFor(() => ctx.controller.store.getState().controls.currentModelId === 'gemini-4-neon');
+    await ctx.controller.submitInput('/model');
+    await waitFor(() => ctx.controller.store.getState().picker?.kind === 'model');
+    ctx.controller.store.setPickerSelected('claude-opus-5-5');
+    const claudePreview = computePickerData(
+      ctx.controller.store.getState(),
+      ctx.controller.store.getState().picker!,
+      [],
+    );
+    expect(claudePreview.level?.value).toBe('medium');
+    await ctx.controller.handleKey({
+      name: 'escape',
+      ctrl: false,
+      alt: false,
+      shift: false,
+      meta: false,
+    });
+    await waitFor(() => ctx.controller.store.getState().picker === null);
+
+    // 4. /usage preserves eligibility verification https:// link and drops unsafe tier.upgradeUri
+    await ctx.controller.submitInput('/usage');
+    await waitFor(
+      () =>
+        ctx.controller.store.getState().infoOverlay?.kind === 'usage' &&
+        !ctx.controller.store.getState().infoOverlay?.quotaLoading,
+    );
+    const wireNodes = Array.from(replayWire(host).values());
+    const errorNode = wireNodes.find(n =>
+      JSON.stringify(n.p).includes('https://accounts.google.com/verify'),
+    );
+    expect(errorNode).toBeDefined();
+    expect(JSON.stringify(errorNode?.p)).toContain('"href":"https://accounts.google.com/verify"');
+    expect(wireNodes.some(n => JSON.stringify(n.p).includes('javascript:alert(1)'))).toBe(false);
 
     await ctx.shutdown();
   });
