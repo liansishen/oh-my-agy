@@ -421,4 +421,41 @@ describe('Background daemon non-blocking tracking', () => {
     expect(transcript.hasActiveBackgroundTasks()).toBe(false);
     expect(transcript.getBackgroundJobsSnapshot().recent.find(j => j.id === 'tc-notify-2')?.status).toBe('failed');
   });
+
+  test('agy 1.5.29: manage_task kill returning "Skipped killing" settles task cleanly as completed/failed instead of cancelled', () => {
+    const store = new AppStore({ cwd: '/tmp/proj', now: () => 2_000 });
+    const transcript = store.transcript;
+
+    transcript.beginUserTurn('Kill already finished task');
+    transcript.applySessionUpdate({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'tc-run-done',
+      name: 'run_command',
+      title: 'run_command',
+      kind: 'execute',
+      status: 'completed',
+      rawInput: { CommandLine: 'echo done', WaitMsBeforeAsync: 500 },
+      rawOutput: 'Command is running in background with task id: sess-1/task-done',
+    });
+    transcript.finishActiveTurn('end_turn');
+    expect(transcript.getBackgroundJobsSnapshot().running.map(j => j.id)).toEqual(['tc-run-done']);
+
+    transcript.beginUserTurn('Stop task');
+    transcript.applySessionUpdate({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'tc-kill-skipped',
+      name: 'manage_task',
+      title: 'manage_task',
+      kind: 'other',
+      status: 'completed',
+      rawInput: { Action: 'kill', TaskId: 'sess-1/task-done' },
+      rawOutput: 'Skipped killing sess-1/task-done: task already finished',
+    });
+    transcript.finishActiveTurn('end_turn');
+
+    expect(transcript.hasActiveBackgroundTasks()).toBe(false);
+    expect(transcript.getBackgroundJobsSnapshot().recent.find(j => j.id === 'tc-run-done')?.status).toBe(
+      'completed',
+    );
+  });
 });

@@ -26,6 +26,7 @@ import {
 } from '../acp/model';
 import { sameDir } from '../acp/path';
 import { fuzzyMatchText, type SlashCommandDef } from '../commands/registry';
+import { resolvePluginTargetId } from '../ecosystem/cli';
 import { createTranslator, type SupportedLocale } from '../i18n';
 import {
   formatAutoCompactSummary,
@@ -734,13 +735,16 @@ export function computePickerData(
       ? []
       : resolveThoughtLevelsForModel(selectedId, state.controls, state.modelThoughtLevels);
     const supportsThought = thoughtChoices.length > 0;
+    const cachedModelThought = selectedId
+      ? state.modelSelectedThoughtLevels[selectedId]
+      : undefined;
     const rawSelectedThought =
       picker.modelPickerThinking ??
       (isOrchestratorRole
         ? (currentRoleSpec?.thoughtLevel ?? 'high')
         : selectedId === state.controls.currentModelId
           ? state.controls.currentThoughtLevel
-          : undefined) ??
+          : cachedModelThought) ??
       thoughtChoices[0]?.value;
     const selectedThought = clampThoughtLevelForChoices(rawSelectedThought, thoughtChoices);
 
@@ -1075,14 +1079,18 @@ export function computePickerData(
         hits = nameM?.hits ?? [];
       }
 
-      byId.set(plugin.name, plugin);
-      visibleIds.push(plugin.name);
+      const itemId = resolvePluginTargetId(plugin, allPlugins);
+      byId.set(itemId, plugin);
+      visibleIds.push(itemId);
       items.push({
-        id: plugin.name,
+        id: itemId,
         label: plugin.name,
         dot: plugin.enabled ? 'success' : 'muted',
         detail: plugin.description || plugin.source,
         badges: [
+          ...(itemId !== plugin.name && plugin.source
+            ? [{ text: plugin.source, tone: 'info' as Tone }]
+            : []),
           ...(plugin.version ? [{ text: `v${plugin.version}`, tone: 'muted' as Tone }] : []),
           {
             text: plugin.enabled ? 'enabled' : 'disabled',
@@ -1091,7 +1099,7 @@ export function computePickerData(
         ],
         ...(hits.length > 0 ? { hits } : {}),
       });
-      if (hits.length > 0) hitsMap[plugin.name] = hits;
+      if (hits.length > 0) hitsMap[itemId] = hits;
     }
 
     const selectedId = resolveSelectedId(picker.selectedId, visibleIds);
@@ -2260,7 +2268,7 @@ const SHORT_BUILTIN_COMMAND_DESC: Readonly<Record<string, string>> = {
   login: 'Sign in to Antigravity',
   logout: 'Sign out of session',
   export: 'Export chat as Markdown',
-  copy: 'Copy reply [n] as Markdown',
+  copy: 'Copy reply or prompt [n]',
   log: 'Inspect ACP & Tern traffic',
   compact: 'Compact context via agy',
   help: 'Show shortcuts & commands',
@@ -2368,6 +2376,13 @@ export function HelpOverlayView(props: HelpOverlayViewProps): JSX.Element {
       cells: {
         keys: keycapSpans(['alt+s']),
         action: isZh ? '打开/关闭 Swarm 看板' : 'Toggle swarm board',
+      },
+    },
+    {
+      id: 'copy-prompt',
+      cells: {
+        keys: keycapSpans(['alt+c']),
+        action: isZh ? '复制最新用户提示词' : 'Copy latest prompt',
       },
     },
     {

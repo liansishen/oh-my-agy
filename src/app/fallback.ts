@@ -265,6 +265,15 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
   return options;
 }
 
+export function isValidLocalResumeSessionId(id: string): boolean {
+  if (!id) return false;
+  if (id === '.' || id === '..') return false;
+  if (id.includes('/') || id.includes('\\') || id.includes('\0') || id.includes('..')) {
+    return false;
+  }
+  return true;
+}
+
 export function resolveResumeTarget(raw: string): ResolvedResumeTarget {
   const cleaned = stripOuterQuotes(raw);
   if (!cleaned) {
@@ -296,12 +305,14 @@ export function resolveResumeTarget(raw: string): ResolvedResumeTarget {
       }
       const obj = parsed as Record<string, unknown>;
       const sessionId = typeof obj['sessionId'] === 'string' ? obj['sessionId'].trim() : '';
-      if (!sessionId) {
+      if (!sessionId || !isValidLocalResumeSessionId(sessionId)) {
         return {
           source: 'invalid_anchor',
           rawInput: raw,
           anchorPath: cleaned,
-          error: 'Anchor JSON missing valid sessionId',
+          error: sessionId
+            ? `Anchor JSON contains invalid sessionId: ${sessionId}`
+            : 'Anchor JSON missing valid sessionId',
         };
       }
       const normalizedAnchor = parseSessionAnchorJson(parsed);
@@ -334,6 +345,14 @@ export function resolveResumeTarget(raw: string): ResolvedResumeTarget {
       rawInput: raw,
       anchorPath: cleaned,
       error: `Anchor file not found: ${cleaned}`,
+    };
+  }
+
+  if (!isValidLocalResumeSessionId(cleaned)) {
+    return {
+      source: 'invalid_anchor',
+      rawInput: raw,
+      error: `Invalid resume session ID (must not contain path separators or '.'/'..'): ${cleaned}`,
     };
   }
 
@@ -994,9 +1013,7 @@ export async function runPlainRepl(opts: RunPlainReplOptions): Promise<number> {
         if (value) {
           await applyInteractiveControl('model', value, () => {
             selectedModel = value;
-            if (splitModelThoughtSuffix(value)) {
-              selectedThought = undefined;
-            }
+            selectedThought = undefined;
           });
         }
         continue;

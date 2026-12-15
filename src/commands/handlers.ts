@@ -46,7 +46,7 @@ export type CommandAction =
   | { readonly type: 'login'; readonly noBrowser?: boolean; readonly statusOnly?: boolean }
   | { readonly type: 'logout' }
   | { readonly type: 'export_transcript'; readonly path?: string }
-  | { readonly type: 'copy_last_assistant'; readonly index?: number }
+  | { readonly type: 'copy_last_assistant'; readonly index?: number; readonly target?: 'assistant' | 'prompt' }
   | { readonly type: 'new_session' }
   | { readonly type: 'set_model'; readonly query: string }
   | { readonly type: 'set_thought'; readonly level: string }
@@ -98,6 +98,7 @@ export interface CommandActionExecutor {
   copyLastAssistant?(index?: number): void | Promise<void>;
   /** Legacy alias kept for compatibility when `copyLastAssistant` is not provided. */
   copyLastReply?(index?: number): void | Promise<void>;
+  copyUserPrompt?(index?: number): void | Promise<void>;
   newSession(): void | Promise<void>;
   setModel(query: string): void | Promise<void>;
   setThought(level: string): void | Promise<void>;
@@ -354,11 +355,20 @@ function buildBuiltinAction(
       return parsed.argsText.length > 0
         ? { type: 'set_mode', mode: parsed.argsText }
         : { type: 'open_picker', picker: 'mode', initialQuery: '' };
-    case 'copy':
+    case 'copy': {
+      const firstArg = parsed.args[0]?.toLowerCase();
+      if (firstArg === 'prompt' || firstArg === 'p') {
+        return {
+          type: 'copy_last_assistant',
+          target: 'prompt',
+          index: parseCopyReverseIndex(parsed.args.slice(1).join(' ')),
+        };
+      }
       return {
         type: 'copy_last_assistant',
         index: parseCopyReverseIndex(parsed.argsText),
       };
+    }
     case 'log':
       return { type: 'open_picker', picker: 'log', initialQuery: parsed.argsText };
     case 'compact':
@@ -498,6 +508,10 @@ export async function executeCommandAction(
       await executor.exportTranscript?.(action.path);
       return;
     case 'copy_last_assistant':
+      if (action.target === 'prompt') {
+        await executor.copyUserPrompt?.(action.index);
+        return;
+      }
       if (executor.copyLastAssistant) {
         await executor.copyLastAssistant(action.index);
       } else {

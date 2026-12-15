@@ -140,7 +140,7 @@ export const EN_MESSAGES = {
   'settings.row.ui.reopenAnchor.hint': 'Allow Tern to restore this session automatically when reopening tabs',
 
   'settings.row.usageInd.context.label': 'Status Line: Context Window',
-  'settings.row.usageInd.context.hint': 'Show context window usage (e.g. ctx 420k/512k) in bottom status bar (agy settings.json)',
+  'settings.row.usageInd.context.hint': 'Show context window usage (e.g. ctx 42%) in bottom status bar (agy settings.json)',
   'settings.row.usageInd.quota.label': 'Status Line: Model Quota',
   'settings.row.usageInd.quota.hint': 'Show active model remaining quota percentage in bottom status bar (agy settings.json)',
   'settings.row.usageInd.reset.label': 'Status Line: Quota Reset Time',
@@ -263,6 +263,7 @@ export const EN_MESSAGES = {
   'overlay.usage.reportedCost': 'Reported Cost',
   'overlay.usage.section': 'Model quota',
   'overlay.usage.unavailable': 'Quota info unavailable',
+  'overlay.usage.remainingAmount': '{amount} remaining',
   'overlay.usage.full': 'Full',
   'overlay.usage.refreshing': 'Refreshing…',
   'overlay.usage.refreshingVia': 'Refreshing quota via agy usage…',
@@ -295,6 +296,11 @@ export const EN_MESSAGES = {
   'transcript.menu.retryTurn': 'Retry turn',
   'transcript.menu.forkTurn': 'Fork session from here',
   'transcript.question.progress': 'Question {current} of {total}',
+  'transcript.embed.interactive': 'Interactive widget',
+
+  // Toasts
+  'toast.copiedPrompt': 'Copied prompt',
+  'toast.noPromptToCopy': 'No prompt to copy yet',
 
   // Pickers
   'picker.resume.title': 'Resume session',

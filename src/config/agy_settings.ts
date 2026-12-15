@@ -720,3 +720,39 @@ export function formatAutoCompactSummary(
     info,
   };
 }
+
+export interface EffectiveContextCeiling {
+  readonly ceiling: number;
+  readonly isOverride: boolean;
+  readonly rawCapacity: number;
+}
+
+/**
+ * Resolves the effective auto-compaction context ceiling (honoring
+ * `AGY_CLI_AUTO_COMPACT_OVERRIDE`), falling back to raw `contextWindowSize`.
+ */
+export function resolveEffectiveContextCeiling(
+  contextWindowSize: number,
+  autoCompactOverrideRaw?: string,
+): EffectiveContextCeiling {
+  const safeCapacity =
+    typeof contextWindowSize === 'number' && Number.isFinite(contextWindowSize) && contextWindowSize > 0
+      ? Math.round(contextWindowSize)
+      : 0;
+  if (safeCapacity <= 0) {
+    return { ceiling: 0, isOverride: false, rawCapacity: 0 };
+  }
+  const info = parseAutoCompactOverride(autoCompactOverrideRaw, safeCapacity);
+  if (info?.effectiveTokens !== undefined && info.effectiveTokens > 0) {
+    return {
+      ceiling: info.effectiveTokens,
+      isOverride: true,
+      rawCapacity: safeCapacity,
+    };
+  }
+  return {
+    ceiling: safeCapacity,
+    isOverride: false,
+    rawCapacity: safeCapacity,
+  };
+}

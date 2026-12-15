@@ -1722,3 +1722,323 @@ describe('SessionMetricsTracker background task tracking & resume baseline', () 
     }
   });
 });
+
+// ---------------------------------------------------------------------------
+// 5. Per-turn telemetry, per-step TTFT/TPS, and transcript summaries
+// ---------------------------------------------------------------------------
+
+describe('Per-turn telemetry, per-step TTFT/TPS, and transcript summaries', () => {
+  test('markRequestDispatched excludes pre-dispatch delay and endStreamTurn summarizes single-step cost and usage', () => {
+    let clock = 10_000;
+    const tracker = new SessionMetricsTracker({ now: () => clock });
+
+    tracker.beginStreamTurn();
+    // Simulate 2s attachment prep before dispatching client.prompt()
+    clock = 12_000;
+    tracker.markRequestDispatched();
+    clock = 12_400; // 400ms TTFT from dispatch (NOT 2400ms from beginStreamTurn)
+    tracker.recordStreamText('First token');
+    clock = 14_400; // 2400ms total since dispatch
+    tracker.endStreamTurn({
+      authoritativeOutputTokens: 240,
+      authoritativeInputTokens: 3_000,
+      authoritativeCacheReadTokens: 1_500,
+      costUsd: 0.19,
+    });
+
+    const summary = tracker.getLastCompletedTurnSummary();
+    expect(summary).not.toBeNull();
+    expect(summary!.ttftMs).toBe(400);
+    expect(summary!.lastStepDurationMs).toBe(2_400);
+    expect(summary!.turnElapsedMs).toBe(2_400);
+    expect(summary!.stepTps).toBeCloseTo(100, 5);
+    expect(summary!.stepInputTokens).toBe(3_000);
+    expect(summary!.stepCacheReadTokens).toBe(1_500);
+    expect(summary!.stepOutputTokens).toBe(240);
+    expect(summary!.turnInputTokens).toBe(3_000);
+    expect(summary!.turnCacheReadTokens).toBe(1_500);
+    expect(summary!.turnOutputTokens).toBe(240);
+    expect(summary!.costUsd).toBe(0.19);
+  });
+
+  test('multi-step turn with tool pause isolates final-step TTFT/TPS, excludes CHECKPOINT, and sums whole-turn tokens', async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'oma-turn-telemetry-'));
+    try {
+      const transcriptFile = path.join(tmpDir, 'transcript.jsonl');
+      let clock = 20_000;
+      const tracker = new SessionMetricsTracker({
+        transcriptPath: transcriptFile,
+        now: () => clock,
+      });
+
+      tracker.beginStreamTurn();
+      clock = 20_100;
+      tracker.markRequestDispatched();
+      clock = 20_500;
+      tracker.recordStreamText('Checking files...');
+      clock = 20_700;
+      tracker.pauseForTools();
+
+      const step1Ts = '2026-12-10T18:10:00Z';
+      const step2Ts = '2026-12-10T18:15:30Z';
+      await writeFile(
+        transcriptFile,
+        [
+          JSON.stringify({
+            step_index: 0,
+            source: 'USER_EXPLICIT',
+            type: 'USER_INPUT',
+            status: 'DONE',
+            content: '<USER_REQUEST>Inspect code</USER_REQUEST>',
+          }),
+          JSON.stringify({
+            step_index: 1,
+            source: 'MODEL',
+            type: 'PLANNER_RESPONSE',
+            status: 'DONE',
+            created_at: step1Ts,
+            input_tokens: 1_000,
+            cache_read_tokens: 500,
+            output_tokens: 40,
+          }),
+          JSON.stringify({
+            step_index: 2,
+            type: 'CHECKPOINT',
+            status: 'DONE',
+            input_tokens: 9_999,
+            cache_read_tokens: 8_888,
+            output_tokens: 777,
+            content: '<summary>compacted</summary>',
+          }),
+        ].join('\n') + '\n',
+        'utf8',
+      );
+
+      // 10s tool execution followed by Step 2
+      clock = 30_700;
+      tracker.resumeAfterTools();
+      clock = 31_900; // Step 2 TTFT = 1200ms
+      tracker.recordStreamText('Final answer.');
+      clock = 33_700; // Step 2 total duration = 3000ms
+
+      await appendFile(
+        transcriptFile,
+        JSON.stringify({
+          step_index: 3,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: step2Ts,
+          input_tokens: 1_500,
+          cache_read_tokens: 12_000,
+          output_tokens: 300,
+        }) + '\n',
+        'utf8',
+      );
+
+      await tracker.syncFromTranscript();
+      tracker.endStreamTurn();
+
+      const summary = tracker.getLastCompletedTurnSummary();
+      expect(summary).not.toBeNull();
+      expect(summary!.timestampMs).toBe(Date.parse(step2Ts));
+      expect(summary!.ttftMs).toBe(1_200);
+      expect(summary!.lastStepDurationMs).toBe(3_000);
+      expect(summary!.turnElapsedMs).toBe(13_600);
+      expect(summary!.stepInputTokens).toBe(1_500);
+      expect(summary!.stepCacheReadTokens).toBe(12_000);
+      expect(summary!.stepOutputTokens).toBe(300);
+      expect(summary!.turnInputTokens).toBe(2_500);
+      expect(summary!.turnCacheReadTokens).toBe(12_500);
+      expect(summary!.turnOutputTokens).toBe(340);
+      expect(summary!.stepTps).toBeCloseTo(100, 5);
+      expect(summary!.transcriptRecordCount).toBe(2);
+
+      const perTurn = tracker.getTurnTokenSummaries();
+      expect(perTurn).toHaveLength(1);
+      expect(perTurn[0]).toEqual({
+        turnInputTokens: 2_500,
+        turnCacheReadTokens: 12_500,
+        turnOutputTokens: 340,
+        stepInputTokens: 1_500,
+        stepCacheReadTokens: 12_000,
+        stepOutputTokens: 300,
+        lastStepTimestampMs: Date.parse(step2Ts),
+        recordCount: 2,
+      });
+      expect(tracker.isTranscriptHeadTruncated()).toBe(false);
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test('supports post-turn delayed transcript calibration and marks truncatedHead on oversized files', async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'oma-turn-calibrate-'));
+    try {
+      const transcriptFile = path.join(tmpDir, 'transcript.jsonl');
+      await writeFile(transcriptFile, '', 'utf8');
+
+      let clock = 50_000;
+      const tracker = new SessionMetricsTracker({
+        transcriptPath: transcriptFile,
+        now: () => clock,
+      });
+
+      tracker.beginStreamTurn();
+      clock = 50_100;
+      tracker.markRequestDispatched();
+      clock = 50_400;
+      tracker.recordStreamText('Quick answer');
+      clock = 52_100;
+      // End turn BEFORE transcript.jsonl flushes
+      tracker.endStreamTurn();
+
+      const initial = tracker.getLastCompletedTurnSummary();
+      expect(initial).not.toBeNull();
+      expect(initial!.transcriptRecordCount).toBe(0);
+      expect(initial!.lastStepDurationMs).toBe(2_000);
+
+      // Late flush from agy
+      await appendFile(
+        transcriptFile,
+        [
+          JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'hi' }),
+          JSON.stringify({
+            type: 'PLANNER_RESPONSE',
+            status: 'DONE',
+            created_at: '2026-12-10T18:20:00Z',
+            input_tokens: 4_000,
+            cache_read_tokens: 2_000,
+            output_tokens: 240,
+          }),
+        ].join('\n') + '\n',
+        'utf8',
+      );
+      await tracker.syncFromTranscript();
+
+      const calibrated = tracker.getLastLiveTurnTokenSummary(initial!.transcriptSummaryIndex);
+      expect(calibrated).toEqual({
+        turnInputTokens: 4_000,
+        turnCacheReadTokens: 2_000,
+        turnOutputTokens: 240,
+        stepInputTokens: 4_000,
+        stepCacheReadTokens: 2_000,
+        stepOutputTokens: 240,
+        lastStepTimestampMs: Date.parse('2026-12-10T18:20:00Z'),
+        recordCount: 1,
+      });
+
+      // Truncated head detection when tail-seeking past maxSyncBytes
+      const bigFile = path.join(tmpDir, 'big.jsonl');
+      const pad = JSON.stringify({ type: 'PLANNER_RESPONSE', input_tokens: 1, output_tokens: 1, content: 'x'.repeat(200) });
+      const tail = JSON.stringify({ type: 'USER_INPUT', content: 'last' });
+      await writeFile(bigFile, `${pad}\n${pad}\n${tail}\n`, 'utf8');
+      const tailTracker = new SessionMetricsTracker({
+        transcriptPath: bigFile,
+        maxSyncBytes: Buffer.byteLength(tail, 'utf8') + 10,
+      });
+      await tailTracker.syncFromTranscript();
+      expect(tailTracker.isTranscriptHeadTruncated()).toBe(true);
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test('pauseForTools captures intermediate step timings across parallel tools and maps each step cleanly to transcript PLANNER_RESPONSE records', async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'oma-step-telemetry-'));
+    try {
+      const transcriptFile = path.join(tmpDir, 'transcript.jsonl');
+      await writeFile(transcriptFile, '', 'utf8');
+
+      let clock = 100_000;
+      const tracker = new SessionMetricsTracker({
+        transcriptPath: transcriptFile,
+        now: () => clock,
+      });
+
+      tracker.beginStreamTurn();
+      clock = 100_100;
+      tracker.markRequestDispatched();
+      clock = 100_350;
+      tracker.recordStreamText('Step 0 text');
+      clock = 100_600;
+
+      // First tool call captures Step 0 (ttft 250ms, duration 500ms)
+      const step0 = tracker.pauseForTools({ captureStep: true });
+      expect(step0).toEqual({
+        stepOrdinal: 0,
+        endedAt: 100_600,
+        ttftMs: 250,
+        durationMs: 500,
+      });
+
+      // Parallel second tool while already paused must NOT capture a duplicate step
+      clock = 100_650;
+      expect(tracker.pauseForTools({ captureStep: true })).toBeNull();
+      // Even completion updates with captureStep=false keep pause active
+      expect(tracker.pauseForTools({ captureStep: false })).toBeNull();
+
+      clock = 105_000;
+      tracker.markNextStepReady();
+      clock = 105_900; // Step 1 TTFT = 900ms
+      tracker.recordStreamText('Step 1 text');
+      clock = 106_500; // Step 1 duration = 1500ms
+      const step1 = tracker.pauseForTools({ captureStep: true });
+      expect(step1).toEqual({
+        stepOrdinal: 1,
+        endedAt: 106_500,
+        ttftMs: 900,
+        durationMs: 1_500,
+      });
+
+      await appendFile(
+        transcriptFile,
+        [
+          JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'multi step' }),
+          JSON.stringify({
+            type: 'PLANNER_RESPONSE',
+            status: 'DONE',
+            created_at: '2026-12-10T18:30:01Z',
+            input_tokens: 1_100,
+            cache_read_tokens: 400,
+            output_tokens: 50,
+          }),
+          JSON.stringify({
+            type: 'CHECKPOINT',
+            status: 'DONE',
+            input_tokens: 9_999,
+            output_tokens: 999,
+          }),
+          JSON.stringify({
+            type: 'PLANNER_RESPONSE',
+            status: 'DONE',
+            created_at: '2026-12-10T18:30:06Z',
+            input_tokens: 1_600,
+            cache_read_tokens: 9_000,
+            output_tokens: 180,
+          }),
+        ].join('\n') + '\n',
+        'utf8',
+      );
+
+      await tracker.syncFromTranscript();
+      const stepRecords = tracker.getLiveTurnStepTokenRecords();
+      expect(stepRecords).toEqual([
+        {
+          inputTokens: 1_100,
+          cacheReadTokens: 400,
+          outputTokens: 50,
+          timestampMs: Date.parse('2026-12-10T18:30:01Z'),
+        },
+        {
+          inputTokens: 1_600,
+          cacheReadTokens: 9_000,
+          outputTokens: 180,
+          timestampMs: Date.parse('2026-12-10T18:30:06Z'),
+        },
+      ]);
+    } finally {
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+});

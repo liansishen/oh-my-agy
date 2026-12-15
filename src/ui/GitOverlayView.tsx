@@ -2,16 +2,19 @@ import type { EditEvent, JSX, SpanData, Tone, UndoEvent } from '@stencil-hq/tern
 import { createTranslator, type SupportedLocale } from '../i18n';
 import {
   buildGitSidebarEntries,
+  filterGitFiles,
   gitFileKey,
   type GitChangeArea,
   type GitChangedFile,
   type GitChangeKind,
   type GitDiffViewMode,
+  type GitFocusedField,
   type GitOverlayState,
   type GitSidebarEntry,
   type GitSidebarStyle,
 } from '../state/git_tui';
 
+export const GIT_FILTER_INPUT_ID = 'layer.git.app.side.filter.input';
 export const GIT_SUMMARY_INPUT_ID = 'layer.git.app.side.commit.summary.input';
 export const GIT_BODY_EDITOR_ID = 'layer.git.app.side.commit.body';
 export const GIT_LIST_UNSTAGED_PREFIX = 'layer.git.app.side.changes.unstaged.';
@@ -34,7 +37,10 @@ export interface GitOverlayCallbacks {
   readonly onUnstageFile: (file: GitChangedFile) => void;
   readonly onStageAll: () => void;
   readonly onUnstageAll: () => void;
-  readonly onFocusField: (field: 'summary' | 'description' | null) => void;
+  readonly onFocusField: (field: GitFocusedField) => void;
+  readonly onFilterEdit: (ev: EditEvent) => void;
+  readonly onFilterUndo: (ev: UndoEvent) => void;
+  readonly onClearFilter: () => void;
   readonly onSummaryEdit: (ev: EditEvent) => void;
   readonly onSummaryUndo: (ev: UndoEvent) => void;
   readonly onBodyEdit: (ev: EditEvent) => void;
@@ -481,7 +487,13 @@ export function GitOverlayView(props: GitOverlayViewProps): JSX.Element {
           key="t"
           spans={[
             {
-              t: snap?.clean && !snap.headCommit ? 'No commits yet' : 'No file selected',
+              t: git.filterQuery.trim()
+                ? isZh
+                  ? '没有匹配的文件'
+                  : 'No matching files'
+                : snap?.clean && !snap.headCommit
+                  ? 'No commits yet'
+                  : 'No file selected',
               s: 'strong',
             },
           ]}
@@ -490,9 +502,13 @@ export function GitOverlayView(props: GitOverlayViewProps): JSX.Element {
           key="m"
           spans={[
             {
-              t: snap?.clean
-                ? 'The working tree is clean. Pick a file on the right to inspect the HEAD commit.'
-                : 'Pick a changed file on the right to inspect its diff.',
+              t: git.filterQuery.trim()
+                ? isZh
+                  ? `当前过滤条件 "${git.filterQuery}" 未匹配到文件，按 Esc 清除过滤。`
+                  : `No files match "${git.filterQuery}". Press Esc to clear filter.`
+                : snap?.clean
+                  ? 'The working tree is clean. Pick a file on the right to inspect the HEAD commit.'
+                  : 'Pick a changed file on the right to inspect its diff.',
               s: 'muted',
             },
           ]}
@@ -519,10 +535,57 @@ export function GitOverlayView(props: GitOverlayViewProps): JSX.Element {
     />
   );
 
+  const renderFilterBar = (totalCount: number, matchedCount: number): JSX.Element => (
+    <row
+      key="filter"
+      role={git.focusedField === 'filter' ? 'omp.app.git.summary.on' : 'omp.app.git.summary'}
+      gap="xs"
+      align="center"
+      actions={{ click: 'git.focus-filter' }}
+      onClick={() => callbacks.onFocusField('filter')}
+    >
+      <icon key="ic" name="search" tone={git.filterQuery.trim() ? 'accent' : 'muted'} />
+      <input
+        key="input"
+        text={git.filterQuery}
+        cursor={git.filterQuery.length}
+        placeholder={isZh ? '过滤 (/): f:src/ -f:*.test.ts' : 'Filter (/): f:src/ -f:*.test.ts'}
+        grow={1}
+        onEdit={ev => callbacks.onFilterEdit(ev)}
+        onUndo={ev => callbacks.onFilterUndo(ev)}
+        onFocus={() => callbacks.onFocusField('filter')}
+      />
+      {git.filterQuery.trim().length > 0 ? (
+        <text
+          key="match-count"
+          role="omp.app.git.count"
+          spans={[
+            {
+              t: `${matchedCount}/${totalCount}`,
+              s: matchedCount > 0 ? 'accent num' : 'warning num',
+            },
+          ]}
+        />
+      ) : null}
+      {git.filterQuery.length > 0 ? (
+        <button
+          key="clear"
+          role="omp.app.ibtn"
+          icon="x"
+          title={isZh ? '清除过滤 (Esc)' : 'Clear filter (Esc)'}
+          actions={{ click: 'git.clear-filter' }}
+          onClick={() => callbacks.onClearFilter()}
+        />
+      ) : null}
+    </row>
+  );
+
   const renderSection = (
     area: 'unstaged' | 'staged',
-    files: readonly GitChangedFile[],
+    allFiles: readonly GitChangedFile[],
   ): JSX.Element[] => {
+    const filteredFiles = filterGitFiles(allFiles, git.filterQuery);
+    const hasFilter = git.filterQuery.trim().length > 0;
     const folded = Boolean(git.foldedSections[area]);
     const listPrefix = area === 'unstaged' ? GIT_LIST_UNSTAGED_PREFIX : GIT_LIST_STAGED_PREFIX;
     const out: JSX.Element[] = [
@@ -542,10 +605,19 @@ export function GitOverlayView(props: GitOverlayViewProps): JSX.Element {
         >
           <icon key="ic" name={folded ? 'chev-r' : 'chev'} />
           <text key="lbl" text={area === 'unstaged' ? 'Unstaged' : 'Staged'} />
-          <text key="cnt" role="omp.app.git.count" spans={[{ t: String(files.length), s: 'num' }]} />
+          <text
+            key="cnt"
+            role="omp.app.git.count"
+            spans={[
+              {
+                t: hasFilter ? `${filteredFiles.length}/${allFiles.length}` : String(allFiles.length),
+                s: 'num',
+              },
+            ]}
+          />
         </row>
         <row key="acts" role="omp.app.git.acts" gap="xs" align="center">
-          {files.length > 0 ? (
+          {allFiles.length > 0 ? (
             area === 'unstaged' ? (
               <button
                 key="stage-all"
@@ -575,7 +647,7 @@ export function GitOverlayView(props: GitOverlayViewProps): JSX.Element {
     ];
 
     if (!folded) {
-      const entries = buildGitSidebarEntries(files, area, git.sidebarStyle, git.foldedDirs);
+      const entries = buildGitSidebarEntries(filteredFiles, area, git.sidebarStyle, git.foldedDirs);
       out.push(
         renderFileList(
           area,
@@ -583,7 +655,13 @@ export function GitOverlayView(props: GitOverlayViewProps): JSX.Element {
           entries,
           git.selectedFileKey,
           git.sidebarStyle,
-          area === 'unstaged' ? 'Nothing to stage' : 'Nothing staged yet',
+          hasFilter
+            ? isZh
+              ? '无匹配文件'
+              : 'No matching files'
+            : area === 'unstaged'
+              ? 'Nothing to stage'
+              : 'Nothing staged yet',
           callbacks,
         ),
       );
@@ -749,8 +827,9 @@ export function GitOverlayView(props: GitOverlayViewProps): JSX.Element {
 
       const totalAdd = head.files.reduce((sum, f) => sum + (f.additions ?? 0), 0);
       const totalDel = head.files.reduce((sum, f) => sum + (f.deletions ?? 0), 0);
+      const filteredHeadFiles = filterGitFiles(head.files, git.filterQuery);
       const entries = buildGitSidebarEntries(
-        head.files,
+        filteredHeadFiles,
         'commit',
         git.sidebarStyle,
         git.foldedDirs,
@@ -789,6 +868,7 @@ export function GitOverlayView(props: GitOverlayViewProps): JSX.Element {
             </row>
             {kvItems.length > 0 ? <kv key="meta" items={kvItems} layout="grid" /> : null}
           </col>
+          {renderFilterBar(head.files.length, filteredHeadFiles.length)}
           <row key="files-head" role="omp.app.git.head" justify="between" align="center">
             <text
               key="summary"
@@ -813,7 +893,13 @@ export function GitOverlayView(props: GitOverlayViewProps): JSX.Element {
               entries,
               git.selectedFileKey,
               git.sidebarStyle,
-              isZh ? 'HEAD 提交中没有变更文件' : 'No files in HEAD commit',
+              git.filterQuery.trim()
+                ? isZh
+                  ? '无匹配文件'
+                  : 'No matching files'
+                : isZh
+                  ? 'HEAD 提交中没有变更文件'
+                  : 'No files in HEAD commit',
               callbacks,
             )}
           </col>
@@ -822,6 +908,9 @@ export function GitOverlayView(props: GitOverlayViewProps): JSX.Element {
     }
 
     const totalChanges = snap.unstaged.length + snap.staged.length;
+    const matchedChanges =
+      filterGitFiles(snap.unstaged, git.filterQuery).length +
+      filterGitFiles(snap.staged, git.filterQuery).length;
     return (
       <col key="side" role="omp.app.git.side" gap="sm">
         <row key="head" role="omp.app.git.head" justify="between" align="center">
@@ -851,6 +940,7 @@ export function GitOverlayView(props: GitOverlayViewProps): JSX.Element {
           </row>
           {renderStyleToggle()}
         </row>
+        {renderFilterBar(totalChanges, matchedChanges)}
         <col key="changes" role="omp.app.git.changes" gap="sm">
           {renderSection('unstaged', snap.unstaged)}
           {renderSection('staged', snap.staged)}

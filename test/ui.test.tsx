@@ -4,6 +4,7 @@ import {
   createTestController,
   DEFAULT_TEST_CONFIG_OPTIONS,
   replayWire,
+  TestTernHost,
 } from './helpers/controller_harness';
 import {
   appendFileSync,
@@ -25,6 +26,11 @@ import {
   type WireNode,
 } from '@stencil-hq/tern';
 import type { AcpChildProcess, AcpSpawnFn } from '../src/acp/client';
+import type {
+  ConfigOption,
+  ElicitationCreateResult,
+  RequestPermissionResult,
+} from '../src/acp/protocol';
 import { AppController, isSemverAtLeast } from '../src/app/controller';
 import { parseCliArgs } from '../src/app/fallback';
 import { DEFAULT_CONFIG, parseConfigToml } from '../src/config/config';
@@ -32,7 +38,12 @@ import { formatQuotaResetClock, type ExecCommandFn } from '../src/ecosystem/cli'
 import { PreviewStore } from '../src/preview/store';
 import type { GitExecFn } from '../src/state/git_status';
 import { getTranscriptPath } from '../src/state/session_metrics';
-import { COMPLETION_LIST_PREFIX, EDITOR_NODE_ID, inferModelProvider } from '../src/state/store';
+import {
+  COMPLETION_LIST_PREFIX,
+  EDITOR_NODE_ID,
+  GIT_FILTER_NODE_ID,
+  inferModelProvider,
+} from '../src/state/store';
 import { HIDE_CURSOR, SHOW_CURSOR } from '../src/termio/osc';
 import { SafeTermOutput } from '../src/termio/output';
 import {
@@ -15211,6 +15222,7 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
             ]
           : [],
       controllerOptions: {
+        env: { ...process.env, AGY_CLI_AUTO_COMPACT_OVERRIDE: '' },
         agySettingsPath,
         ecosystemRunner,
       },
@@ -15267,7 +15279,7 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     const segTexts = statusSegs.map(n =>
       ((n.p['spans'] as Array<{ t?: string }> | undefined) ?? []).map(s => s.t ?? '').join(''),
     );
-    expect(segTexts.some(t => t.startsWith('ctx 420k/'))).toBe(true);
+    expect(segTexts.some(t => t === 'ctx 82%')).toBe(true);
     expect(segTexts.some(t => /^64% · in /.test(t))).toBe(true);
 
     // 3. Open /usage and confirm unavailable bucket renders without error
@@ -15313,6 +15325,1221 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
         },
       },
     });
+
+    await ctx.shutdown();
+  });
+});
+
+describe('Turn dual-row usage telemetry (omp.usage.turn + omp.turn.usage)', () => {
+  test('renders omp.usage.turn + omp.turn.usage with foreground tool TTFT/TPS isolation, post-turn calibration, and zh-CN localization', async () => {
+    const tmp = makeTempDir();
+    const previewStore = new PreviewStore({ sessionsDir: join(tmp, 'sessions') });
+    const baseBrainDir = join(tmp, 'brain');
+    const transcriptFile = getTranscriptPath('sess-dual-usage', { baseBrainDir });
+    mkdirSync(dirname(transcriptFile), { recursive: true });
+    writeFileSync(transcriptFile, '', 'utf8');
+
+    let clock = Date.parse('2026-12-10T18:15:00.000Z');
+    let releaseToolFinish!: () => void;
+    const toolGate = new Promise<void>(resolve => {
+      releaseToolFinish = resolve;
+    });
+
+    const ctx = await createTestController({
+      tmp,
+      tag: 'dual-usage-live',
+      previewStore,
+      newSessionId: 'sess-dual-usage',
+      config: {
+        ...DEFAULT_CONFIG,
+        ui: { ...DEFAULT_CONFIG.ui, locale: 'en' },
+      },
+      onPrompt: (rec, msg, h) => {
+        const promptText = JSON.stringify(msg.params?.['prompt'] ?? '');
+        if (promptText.includes('Inspect repo')) {
+          void (async () => {
+            await Bun.sleep(15);
+            clock += 200;
+            h.sendUpdate(rec.sessionId, {
+              sessionUpdate: 'agent_message_chunk',
+              content: { type: 'text', text: 'Running read...' },
+            });
+            await Bun.sleep(15);
+            clock += 100;
+            // Write USER_INPUT + Step 0 PLANNER_RESPONSE before tool finishes to verify live intermediate display
+            appendFileSync(
+              transcriptFile,
+              [
+                JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'Inspect repo' }),
+                JSON.stringify({
+                  type: 'PLANNER_RESPONSE',
+                  status: 'DONE',
+                  created_at: '2026-12-10T18:15:00Z',
+                  input_tokens: 1_000,
+                  cache_read_tokens: 0,
+                  output_tokens: 25,
+                }),
+              ].join('\n') + '\n',
+              'utf8',
+            );
+            h.sendUpdate(rec.sessionId, {
+              sessionUpdate: 'tool_call',
+              toolCallId: 'tc-fg-read',
+              title: 'Read',
+              kind: 'read',
+              status: 'in_progress',
+            });
+            await toolGate;
+            // Foreground tool executes for 8s (must be excluded from Step 2 TTFT and TPS)
+            clock += 8_000;
+            h.sendUpdate(rec.sessionId, {
+              sessionUpdate: 'tool_call_update',
+              toolCallId: 'tc-fg-read',
+              status: 'completed',
+              rawOutput: { content: 'ok' },
+            });
+            await Bun.sleep(15);
+            // Step 2 waits 1.5s for TTFT, then finishes 3.0s after tool completion
+            clock += 1_500;
+            h.sendUpdate(rec.sessionId, {
+              sessionUpdate: 'agent_message_chunk',
+              content: { type: 'text', text: 'Here is the analysis.' },
+            });
+            await Bun.sleep(15);
+            clock += 1_500;
+            appendFileSync(
+              transcriptFile,
+              JSON.stringify({
+                type: 'PLANNER_RESPONSE',
+                status: 'DONE',
+                created_at: '2026-12-10T18:15:11Z',
+                input_tokens: 62_100,
+                cache_read_tokens: 55_600,
+                output_tokens: 375,
+              }) + '\n',
+              'utf8',
+            );
+            h.reply(msg.id, { stopReason: 'end_turn', usage: { costUsd: 0.19 } });
+          })();
+          return true;
+        }
+        void (async () => {
+          await Bun.sleep(15);
+          clock += 500;
+          h.sendUpdate(rec.sessionId, {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: 'Second localized answer.' },
+          });
+          await Bun.sleep(15);
+          clock += 500;
+          h.reply(msg.id, {
+            stopReason: 'end_turn',
+            usage: { inputTokens: 1_200, cachedInputTokens: 300, outputTokens: 200 },
+          });
+        })();
+        return true;
+      },
+      controllerOptions: {
+        baseBrainDir,
+        now: () => clock,
+      },
+    });
+    await ctx.boot();
+
+    await ctx.controller.submitInput('Inspect repo');
+    // Assert intermediate request row renders immediately while Turn 0 is still streaming Step 0 tool
+    await waitFor(() => Boolean(replayWire(ctx.host).get('main.t0-step-usage-0')));
+    expect(ctx.controller.store.transcript.turns[0]!.status).toBe('streaming');
+    const midNodes = replayWire(ctx.host);
+    const midMetrics = midNodes.get('main.t0-step-usage-0.usage.metrics');
+    const midMetricsStr = ((midMetrics?.p['spans'] as Array<{ t?: string }> | undefined) ?? [])
+      .map(s => s.t ?? '')
+      .join('');
+    expect(midMetricsStr).toMatch(/^\d{2}:\d{2} · in 1K · out 25 · ttft 200ms$/);
+    const midRate = midNodes.get('main.t0-step-usage-0.usage.rate');
+    expect(midRate?.p['unit']).toBe('tok/s');
+    expect(Number(midRate?.p['value'])).toBeCloseTo(25 / 0.3, 1);
+
+    releaseToolFinish();
+    await waitFor(
+      () =>
+        ctx.controller.store.transcript.turns.length === 1 &&
+        ctx.controller.store.transcript.turns[0]!.status === 'done' &&
+        Boolean(replayWire(ctx.host).get('main.t0-usage')),
+    );
+
+    const nodesAfterCalibrate = replayWire(ctx.host);
+    const usageRow = [...nodesAfterCalibrate.values()].find(
+      n => n.k === 'row' && n.p['role'] === 'omp.usage.turn',
+    );
+    expect(usageRow).toBeDefined();
+    expect(String(usageRow?.p['title'] ?? '')).toContain('2026-');
+
+    const metricsText = nodesAfterCalibrate.get('main.t0-usage.usage.metrics');
+    const spans = (metricsText?.p['spans'] as Array<{ t?: string; s?: string }> | undefined) ?? [];
+    const metricsStr = spans.map(s => s.t ?? '').join('');
+    expect(metricsStr).toMatch(/^\d{2}:\d{2} · in 62K · out 375 · cache 56K · ttft 1\.5s$/);
+
+    const rateNode = nodesAfterCalibrate.get('main.t0-usage.usage.rate');
+    expect(rateNode?.k).toBe('rate');
+    expect(rateNode?.p['unit']).toBe('tok/s');
+    expect(Number(rateNode?.p['value'])).toBeCloseTo(125, 2);
+
+    const turnUsageText = [...nodesAfterCalibrate.entries()].find(
+      ([id]) => id.startsWith('main.t0-') && id.endsWith('.turn-usage.text'),
+    )?.[1];
+    expect(String(turnUsageText?.p['text'] ?? '')).toBe('11.3s · 119K tok · $0.19 this turn');
+
+    const turnUsageRow = [...nodesAfterCalibrate.entries()].find(
+      ([id, n]) => id.startsWith('main.t0-') && n.p['role'] === 'omp.turn.usage',
+    )?.[1];
+    expect(String(turnUsageRow?.p['title'] ?? '')).toContain(
+      'This turn: 11.3s · 119,100 tokens (63,100 in · 55,600 cache · 400 out) · $0.1900 · first token 1.5s',
+    );
+
+    // Verify `main.t0-usage` sits immediately after the final `omp.assistant` column in `main`
+    const mainChildren: string[] = [];
+    for (const op of ctx.host.allOps) {
+      if ((op[0] === 'add' || op[0] === 'move') && op[2] === 'main') {
+        const existingIdx = mainChildren.indexOf(op[1]);
+        if (existingIdx >= 0) mainChildren.splice(existingIdx, 1);
+        const beforeIdx = op[3] !== null ? mainChildren.indexOf(op[3]) : -1;
+        if (beforeIdx >= 0) mainChildren.splice(beforeIdx, 0, op[1]);
+        else mainChildren.push(op[1]);
+      } else if (op[0] === 'del') {
+        const existingIdx = mainChildren.indexOf(op[1]);
+        if (existingIdx >= 0) mainChildren.splice(existingIdx, 1);
+      }
+    }
+    const assistantChildIds = mainChildren.filter(
+      id => nodesAfterCalibrate.get(id)?.p['role'] === 'omp.assistant',
+    );
+    const finalAssistantId = assistantChildIds.at(-1);
+    expect(finalAssistantId).toBeDefined();
+    const finalAssistantIdx = mainChildren.indexOf(finalAssistantId!);
+    expect(mainChildren[finalAssistantIdx + 1]).toBe('main.t0-usage');
+    // Intermediate step usage sits directly after `main.t0-tc-fg-read` so Tern folds it on next step
+    const toolIdx = mainChildren.indexOf('main.t0-tc-fg-read');
+    expect(toolIdx).toBeGreaterThan(-1);
+    expect(mainChildren[toolIdx + 1]).toBe('main.t0-step-usage-0');
+
+    // Switch locale to zh-CN and verify localized turn footer
+    ctx.controller.store.setLocalePreference('zh-CN');
+    await ctx.controller.submitInput('再来一轮');
+    await waitFor(
+      () =>
+        ctx.controller.store.transcript.turns.length >= 2 &&
+        ctx.controller.store.transcript.turns[1]!.status === 'done',
+    );
+    const zhTurnUsageText = [...replayWire(ctx.host).entries()].find(
+      ([id]) => id.startsWith('main.t1-') && id.endsWith('.turn-usage.text'),
+    )?.[1];
+    expect(String(zhTurnUsageText?.p['text'] ?? '')).toBe('1.0s · 1.7K tok 本轮');
+
+    await ctx.shutdown();
+  });
+
+  test('/resume backfills token rows from aligned transcript.jsonl without fake TTFT, TPS, or duration', async () => {
+    const tmp = makeTempDir();
+    const previewStore = new PreviewStore({ sessionsDir: join(tmp, 'sessions') });
+    const baseBrainDir = join(tmp, 'brain');
+    const transcriptFile = getTranscriptPath('sess-resume-usage', { baseBrainDir });
+    mkdirSync(dirname(transcriptFile), { recursive: true });
+    writeFileSync(
+      transcriptFile,
+      [
+        JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'Earlier turn' }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: '2026-12-10T10:30:00Z',
+          input_tokens: 4_900,
+          cache_read_tokens: 12_000,
+          output_tokens: 350,
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+
+    const ctx = await createTestController({
+      tmp,
+      tag: 'resume-usage',
+      previewStore,
+      cliArgs: ['--resume', 'sess-resume-usage'],
+      replayUpdates: () => [
+        { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'Earlier turn' } },
+        {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'Historical answer' },
+        },
+      ],
+      controllerOptions: { baseBrainDir },
+    });
+    await ctx.boot();
+
+    const nodes = replayWire(ctx.host);
+    const metricsNode = nodes.get('main.t0-usage.usage.metrics');
+    expect(metricsNode).toBeDefined();
+    const metricsStr = (
+      (metricsNode?.p['spans'] as Array<{ t?: string }> | undefined) ?? []
+    )
+      .map(s => s.t ?? '')
+      .join('');
+    expect(metricsStr).toMatch(/^\d{2}:\d{2} · in 4\.9K · out 350 · cache 12K$/);
+    expect(metricsStr).not.toContain('ttft');
+    expect(nodes.get('main.t0-usage.usage.rate')).toBeUndefined();
+
+    const turnUsageText = [...nodes.entries()].find(
+      ([id]) => id.startsWith('main.t0-') && id.endsWith('.turn-usage.text'),
+    )?.[1];
+    expect(String(turnUsageText?.p['text'] ?? '')).toBe('17K tok this turn');
+
+    await ctx.shutdown();
+  });
+
+  test('anchors single step-usage after parallel tool batch and nests consecutive read steps inside read-group', async () => {
+    const tmp = makeTempDir();
+    const previewStore = new PreviewStore({ sessionsDir: join(tmp, 'sessions') });
+    const baseBrainDir = join(tmp, 'brain');
+    const transcriptFile = getTranscriptPath('sess-multi-step-usage', { baseBrainDir });
+    mkdirSync(dirname(transcriptFile), { recursive: true });
+    writeFileSync(transcriptFile, '', 'utf8');
+
+    let clock = Date.parse('2026-12-10T19:00:00.000Z');
+
+    const ctx = await createTestController({
+      tmp,
+      tag: 'multi-step-usage',
+      previewStore,
+      newSessionId: 'sess-multi-step-usage',
+      onPrompt: (rec, msg, h) => {
+        void (async () => {
+          await Bun.sleep(15);
+          // Step 0: 200ms TTFT, 500ms total before emitting 2 parallel bash calls
+          clock += 200;
+          h.sendUpdate(rec.sessionId, {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: 'Checking status...' },
+          });
+          await Bun.sleep(15);
+          clock += 300;
+          appendFileSync(
+            transcriptFile,
+            [
+              JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'Check all' }),
+              JSON.stringify({
+                type: 'PLANNER_RESPONSE',
+                status: 'DONE',
+                created_at: '2026-12-10T19:00:00Z',
+                input_tokens: 1_500,
+                cache_read_tokens: 500,
+                output_tokens: 50,
+              }),
+            ].join('\n') + '\n',
+            'utf8',
+          );
+          h.sendUpdate(rec.sessionId, {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'tc-b1',
+            title: 'Bash',
+            kind: 'execute',
+            status: 'in_progress',
+          });
+          await Bun.sleep(15);
+          h.sendUpdate(rec.sessionId, {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'tc-b2',
+            title: 'Bash',
+            kind: 'execute',
+            status: 'in_progress',
+          });
+          await Bun.sleep(15);
+          clock += 1_000;
+          h.sendUpdate(rec.sessionId, {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'tc-b1',
+            status: 'completed',
+            rawOutput: { exit_code: 0, output: 'ok1' },
+          });
+          h.sendUpdate(rec.sessionId, {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'tc-b2',
+            status: 'completed',
+            rawOutput: { exit_code: 0, output: 'ok2' },
+          });
+          await Bun.sleep(15);
+
+          // Step 1 -> first read (tc-r1)
+          clock += 400;
+          h.sendUpdate(rec.sessionId, {
+            sessionUpdate: 'agent_thought_chunk',
+            content: { type: 'text', text: 'Reading first file' },
+          });
+          await Bun.sleep(15);
+          clock += 600; // 1.0s step duration
+          appendFileSync(
+            transcriptFile,
+            JSON.stringify({
+              type: 'PLANNER_RESPONSE',
+              status: 'DONE',
+              created_at: '2026-12-10T19:00:02Z',
+              input_tokens: 2_000,
+              cache_read_tokens: 1_000,
+              output_tokens: 100,
+            }) + '\n',
+            'utf8',
+          );
+          h.sendUpdate(rec.sessionId, {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'tc-r1',
+            title: 'Read',
+            kind: 'read',
+            rawInput: { path: 'src/a.ts' },
+            status: 'in_progress',
+          });
+          await Bun.sleep(15);
+          clock += 200;
+          h.sendUpdate(rec.sessionId, {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'tc-r1',
+            status: 'completed',
+            rawOutput: { content: 'file a' },
+          });
+          await Bun.sleep(15);
+
+          // Step 2 -> second consecutive read (tc-r2), merges with tc-r1 into read-group
+          clock += 1_000; // 1.0s step duration without intermediate prose/thought
+          appendFileSync(
+            transcriptFile,
+            JSON.stringify({
+              type: 'PLANNER_RESPONSE',
+              status: 'DONE',
+              created_at: '2026-12-10T19:00:03Z',
+              input_tokens: 2_500,
+              cache_read_tokens: 2_000,
+              output_tokens: 150,
+            }) + '\n',
+            'utf8',
+          );
+          h.sendUpdate(rec.sessionId, {
+            sessionUpdate: 'tool_call',
+            toolCallId: 'tc-r2',
+            title: 'Read',
+            kind: 'read',
+            rawInput: { path: 'src/b.ts' },
+            status: 'in_progress',
+          });
+          await Bun.sleep(15);
+          clock += 200;
+          h.sendUpdate(rec.sessionId, {
+            sessionUpdate: 'tool_call_update',
+            toolCallId: 'tc-r2',
+            status: 'completed',
+            rawOutput: { content: 'file b' },
+          });
+          await Bun.sleep(15);
+
+          // Step 3 -> final answer
+          clock += 500;
+          h.sendUpdate(rec.sessionId, {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: 'Finished inspecting all files.' },
+          });
+          await Bun.sleep(15);
+          clock += 500;
+          appendFileSync(
+            transcriptFile,
+            JSON.stringify({
+              type: 'PLANNER_RESPONSE',
+              status: 'DONE',
+              created_at: '2026-12-10T19:00:05Z',
+              input_tokens: 3_000,
+              cache_read_tokens: 4_000,
+              output_tokens: 200,
+            }) + '\n',
+            'utf8',
+          );
+          h.reply(msg.id, { stopReason: 'end_turn' });
+        })();
+        return true;
+      },
+      controllerOptions: {
+        baseBrainDir,
+        now: () => clock,
+      },
+    });
+    await ctx.boot();
+
+    await ctx.controller.submitInput('Check all');
+    await waitFor(
+      () =>
+        ctx.controller.store.transcript.turns.length === 1 &&
+        ctx.controller.store.transcript.turns[0]!.status === 'done' &&
+        Boolean(replayWire(ctx.host).get('main.t0-usage')),
+    );
+
+    const nodes = replayWire(ctx.host);
+    // Track `main` children order cleanly
+    const mainChildren: string[] = [];
+    for (const op of ctx.host.allOps) {
+      if ((op[0] === 'add' || op[0] === 'move') && op[2] === 'main') {
+        const existingIdx = mainChildren.indexOf(op[1]);
+        if (existingIdx >= 0) mainChildren.splice(existingIdx, 1);
+        const beforeIdx = op[3] !== null ? mainChildren.indexOf(op[3]) : -1;
+        if (beforeIdx >= 0) mainChildren.splice(beforeIdx, 0, op[1]);
+        else mainChildren.push(op[1]);
+      } else if (op[0] === 'del') {
+        const existingIdx = mainChildren.indexOf(op[1]);
+        if (existingIdx >= 0) mainChildren.splice(existingIdx, 1);
+      }
+    }
+
+    // Parallel bash batch produces ONE `step-usage-0` right after the 2nd parallel bash call `tc-b2`
+    const b2Idx = mainChildren.indexOf('main.t0-tc-b2');
+    expect(b2Idx).toBeGreaterThan(-1);
+    expect(mainChildren[b2Idx + 1]).toBe('main.t0-step-usage-0');
+    expect(nodes.get('main.t0-step-usage-1')).toBeUndefined();
+    expect(nodes.get('main.t0-step-usage-2')).toBeUndefined();
+
+    // Consecutive completed reads stay merged in ONE read-group with inline `omp.usage` rows
+    const readGroupNode = nodes.get('main.t0-read-group-tc-r1');
+    expect(readGroupNode?.k).toBe('tool');
+    expect(readGroupNode?.p['role']).toBe('omp.tool.read');
+
+    const inlineUsage1 = nodes.get('main.t0-read-group-tc-r1.items.usage-1');
+    const inlineUsage2 = nodes.get('main.t0-read-group-tc-r1.items.usage-2');
+    expect(inlineUsage1?.p['role']).toBe('omp.usage');
+    expect(inlineUsage2?.p['role']).toBe('omp.usage');
+    const text1 = ((inlineUsage1?.p['spans'] as Array<{ t?: string }> | undefined) ?? [])
+      .map(s => s.t ?? '')
+      .join('');
+    const text2 = ((inlineUsage2?.p['spans'] as Array<{ t?: string }> | undefined) ?? [])
+      .map(s => s.t ?? '')
+      .join('');
+    expect(text1).toContain('in 2K · out 100 · cache 1K · ttft 400ms · 100.0 tok/s');
+    expect(text2).toContain('in 2.5K · out 150 · cache 2K · 150.0 tok/s');
+
+    await ctx.shutdown();
+  });
+});
+
+describe('agy 1.5.29 adaptation & UX parity', () => {
+  test('renders count-based quota, local HTML <agent-embed>, Alt+C / /copy prompt, and /git f:/-f: filtering', async () => {
+    const tmp = makeTempDir();
+    const previewStore = new PreviewStore({ sessionsDir: join(tmp, 'sessions') });
+    const host = new FakeTernHost();
+    const agySettingsPath = join(tmp, 'agy-settings.json');
+    const copiedTexts: string[] = [];
+
+    writeFileSync(
+      join(tmp, 'static-report.html'),
+      '<h1>Daily Report</h1><table><tr><th>Item</th><th>Status</th></tr><tr><td>Build</td><td>Green</td></tr></table>',
+      'utf8',
+    );
+    writeFileSync(
+      join(tmp, 'interactive-chart.html'),
+      '<div><canvas id="c"></canvas><script>console.log(1)</script></div>',
+      'utf8',
+    );
+
+    const ecosystemRunner: ExecCommandFn = async (cmd) => {
+      if (cmd[1] === 'usage') {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            status: 'SUCCESS',
+            command: {
+              name: 'usage',
+              data: {
+                groups: [
+                  {
+                    name: 'Gemini Models',
+                    buckets: [
+                      {
+                        id: 'gemini-counted',
+                        name: 'Image Quota',
+                        remaining_amount: 12,
+                        reset_time: new Date(Date.now() + 30 * 60_000).toISOString(),
+                      },
+                    ],
+                  },
+                  {
+                    name: 'Claude and GPT models',
+                    buckets: [
+                      {
+                        id: '3p-weekly',
+                        name: 'Weekly Limit Remaining',
+                        window: 'weekly',
+                      },
+                    ],
+                  },
+                ],
+              },
+            },
+          }),
+          stderr: '',
+        };
+      }
+      return { exitCode: 0, stdout: '', stderr: '' };
+    };
+
+    const mockGitExec: GitExecFn = async (args) => {
+      if (args[0] === 'rev-parse' && args[1] === '--show-toplevel') {
+        return { exitCode: 0, stdout: `${tmp}\n`, stderr: '' };
+      }
+      if (args[0] === 'rev-parse') {
+        return { exitCode: 1, stdout: '', stderr: '' };
+      }
+      if (args[0] === 'status' && args.includes('--porcelain=v1')) {
+        return {
+          exitCode: 0,
+          stdout: ' M src/app/controller.ts\0 M src/app/updater.ts\0 M test/updater.test.ts\0',
+          stderr: '',
+        };
+      }
+      if (args[0] === 'symbolic-ref') {
+        return { exitCode: 0, stdout: 'main\n', stderr: '' };
+      }
+      if (args[0] === 'log') {
+        return {
+          exitCode: 0,
+          stdout: 'abc1234\x1fabc1234\x1finit\x1f\x1fDev\x1fdev@test\x1f2026-12-12T00:00:00Z\x1f',
+          stderr: '',
+        };
+      }
+      if (args[0] === 'diff' && args.includes('--numstat')) {
+        return {
+          exitCode: 0,
+          stdout:
+            '1\t0\tsrc/app/controller.ts\x001\t0\tsrc/app/updater.ts\x001\t0\ttest/updater.test.ts\x00',
+          stderr: '',
+        };
+      }
+      if (args[0] === 'diff') {
+        const target = args[args.length - 1] ?? 'file';
+        return {
+          exitCode: 0,
+          stdout: `diff --git a/${target} b/${target}\n--- a/${target}\n+++ b/${target}\n@@ -1 +1 @@\n-old\n+new ${target}\n`,
+          stderr: '',
+        };
+      }
+      return { exitCode: 0, stdout: '', stderr: '' };
+    };
+
+    const ctx = await createTestController({
+      tmp,
+      cwd: tmp,
+      tag: 'agy-1529-parity',
+      host,
+      previewStore,
+      agentVersion: '1.5.29',
+      onPrompt: (rec, msg, h) => {
+        const raw = JSON.stringify(msg.params?.['prompt'] ?? '');
+        if (raw.includes('First prompt')) {
+          h.sendUpdate(rec.sessionId, {
+            sessionUpdate: 'agent_message_chunk',
+            content: {
+              type: 'text',
+              text: [
+                'Report output:',
+                '<agent-embed src="static-report.html" />',
+                '<agent-embed path="interactive-chart.html" title="Perf Chart" />',
+              ].join('\n'),
+            },
+          });
+        } else {
+          h.sendUpdate(rec.sessionId, {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: 'Second reply' },
+          });
+        }
+        h.reply(msg.id, { stopReason: 'end_turn' });
+        return true;
+      },
+      controllerOptions: {
+        ecosystemRunner,
+        agySettingsPath,
+        gitExec: mockGitExec,
+        clipboard: {
+          readImage: async () => null,
+          readText: async () => null,
+          writeText: async text => {
+            copiedTexts.push(text);
+            return true;
+          },
+          isRemoteSshWithoutDisplay: () => false,
+        },
+      },
+    });
+    await ctx.boot();
+
+    // 1. First prompt triggers static & interactive <agent-embed> rendering
+    await ctx.controller.submitInput('First prompt');
+    await waitFor(() => ctx.controller.store.transcript.turns.length === 1);
+    await waitFor(() => !ctx.controller.store.getState().isBusy);
+
+    const mdNodesAfterFirst = Array.from(replayWire(host).values()).filter(n => n.k === 'md');
+    const mdCombined = mdNodesAfterFirst.map(n => String(n.p['text'] ?? '')).join('\n');
+    expect(mdCombined).toContain('# Daily Report');
+    expect(mdCombined).toContain('| Item | Status |');
+    expect(mdCombined).toContain('> Interactive widget: [Perf Chart](file://');
+
+    // 2. Enable quota status indicator -> shows `12 left`, and /usage distinguishes amount vs unavailable
+    await ctx.controller.submitInput('/settings interface');
+    await waitFor(() => ctx.controller.store.getState().settings !== null);
+    host.input.emitTspEvent({
+      ev: 'change',
+      sf: 'oma',
+      id: 'layer.settings',
+      item: 'agy.usageIndicator.quota',
+      value: true,
+    });
+    await waitFor(() => Boolean(ctx.controller.store.getState().usageQuota));
+    await ctx.controller.handleKey({
+      name: 'escape',
+      ctrl: false,
+      alt: false,
+      shift: false,
+      meta: false,
+    });
+    await waitFor(() => !ctx.controller.store.getState().settings);
+
+    const statusFacts = Array.from(replayWire(host).values())
+      .filter(n => n.p['role'] === 'omp.composer.fact')
+      .map(n => ((n.p['spans'] as Array<{ t?: string }> | undefined) ?? []).map(s => s.t ?? '').join(''));
+    expect(statusFacts.some(t => t === '12 left')).toBe(true);
+
+    await ctx.controller.submitInput('/usage');
+    await waitFor(() => ctx.controller.store.getState().infoOverlay?.kind === 'usage');
+    const usageAmountNodes = Array.from(replayWire(host).values()).filter(
+      n => n.p['role'] === 'oma.usage.amount',
+    );
+    const usageUnavailableNodes = Array.from(replayWire(host).values()).filter(
+      n => n.p['role'] === 'oma.usage.unavailable',
+    );
+    expect(usageAmountNodes.length).toBe(1);
+    expect(JSON.stringify(usageAmountNodes[0]?.p)).toContain('12 remaining');
+    expect(usageUnavailableNodes.length).toBe(1);
+
+    await ctx.controller.handleKey({
+      name: 'escape',
+      ctrl: false,
+      alt: false,
+      shift: false,
+      meta: false,
+    });
+    await waitFor(() => !ctx.controller.store.getState().infoOverlay);
+
+    // 3. Second prompt + Alt+C & /copy prompt 2 copy exact user prompts with "Copied prompt" toast
+    await ctx.controller.submitInput('Second prompt');
+    await waitFor(() => ctx.controller.store.transcript.turns.length === 2);
+    await waitFor(() => !ctx.controller.store.getState().isBusy);
+
+    await ctx.controller.handleKey({
+      name: 'c',
+      text: 'c',
+      ctrl: false,
+      alt: true,
+      shift: false,
+      meta: false,
+    });
+    await waitFor(() => copiedTexts.length === 1);
+    expect(copiedTexts[0]).toBe('Second prompt');
+    expect(ctx.controller.store.getState().toasts.some(t => t.text === 'Copied prompt')).toBe(true);
+
+    await ctx.controller.submitInput('/copy prompt 2');
+    await waitFor(() => copiedTexts.length === 2);
+    expect(copiedTexts[1]).toBe('First prompt');
+
+    // 4. /git overlay `/` filter focus, `f:src/ -f:*updater*` filtering, `Enter` commit, `Esc` clear, `Esc` close
+    await ctx.controller.submitInput('/git');
+    await waitFor(() => Boolean(ctx.controller.store.getState().gitOverlay && !ctx.controller.store.getState().gitOverlay!.loading));
+
+    await ctx.controller.handleKey({
+      name: '/',
+      text: '/',
+      ctrl: false,
+      alt: false,
+      shift: false,
+      meta: false,
+    });
+    expect(ctx.controller.store.getState().gitOverlay?.focusedField).toBe('filter');
+    expect(ctx.controller.store.getDesiredSurfaceFocus()).toBe(GIT_FILTER_NODE_ID);
+
+    const filterText = 'f:src/ -f:*updater*';
+    for (const ch of filterText) {
+      await ctx.controller.handleKey({
+        name: ch,
+        text: ch,
+        ctrl: false,
+        alt: false,
+        shift: false,
+        meta: false,
+      });
+    }
+    await waitFor(() => ctx.controller.store.getState().gitOverlay?.selectedFileKey === 'unstaged:src/app/controller.ts');
+    const filteredWireJson = JSON.stringify(Array.from(replayWire(host).values()));
+    expect(filteredWireJson).toContain('1/3');
+
+    await ctx.controller.handleKey({
+      name: 'enter',
+      ctrl: false,
+      alt: false,
+      shift: false,
+      meta: false,
+    });
+    expect(ctx.controller.store.getState().gitOverlay?.focusedField).toBeNull();
+
+    await ctx.controller.handleKey({
+      name: 'escape',
+      ctrl: false,
+      alt: false,
+      shift: false,
+      meta: false,
+    });
+    expect(ctx.controller.store.getState().gitOverlay?.filterQuery).toBe('');
+    expect(ctx.controller.store.getState().gitOverlay).not.toBeNull();
+
+    await ctx.controller.handleKey({
+      name: 'escape',
+      ctrl: false,
+      alt: false,
+      shift: false,
+      meta: false,
+    });
+    expect(ctx.controller.store.getState().gitOverlay).toBeNull();
+
+    await ctx.shutdown();
+  });
+});
+
+describe('agy 1.5.30 adaptation', () => {
+  test('renders ctx <N>% aligned to auto-compact ceiling, informational-only /usage groups, and multi-marketplace plugin toggle disambiguation', async () => {
+    const tmp = makeTempDir();
+    const previewStore = new PreviewStore({ sessionsDir: join(tmp, 'sessions') });
+    const host = new FakeTernHost();
+    const agySettingsPath = join(tmp, 'agy-settings.json');
+    const pluginCmds: string[][] = [];
+
+    const ecosystemRunner: ExecCommandFn = async (cmd) => {
+      if (cmd[1] === 'usage') {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            status: 'SUCCESS',
+            command: {
+              name: 'usage',
+              data: {
+                groups: [
+                  {
+                    name: 'Workspace Shared Pool',
+                    description: 'Shared pool across workspace users.',
+                    buckets: [],
+                  },
+                ],
+              },
+            },
+          }),
+          stderr: '',
+        };
+      }
+      if (cmd[1] === 'plugin' && cmd[2] === 'list') {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            plugins: [
+              { name: 'review', version: '1.0.0', enabled: true, source: 'official' },
+              { name: 'review', version: '2.0.0', enabled: true, source: 'internal' },
+            ],
+          }),
+          stderr: '',
+        };
+      }
+      if (cmd[1] === 'plugin') {
+        pluginCmds.push([...cmd]);
+        return { exitCode: 0, stdout: 'ok\n', stderr: '' };
+      }
+      return { exitCode: 0, stdout: '', stderr: '' };
+    };
+
+    const ctx = await createTestController({
+      tmp,
+      cwd: tmp,
+      tag: 'agy-1530-adapt',
+      host,
+      previewStore,
+      agentVersion: '1.5.30',
+      onPrompt: (rec, msg, h) => {
+        h.sendUpdate(rec.sessionId, {
+          sessionUpdate: 'usage_update',
+          used: 200_000,
+          size: 512_000,
+        });
+        h.sendUpdate(rec.sessionId, {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'Done' },
+        });
+        h.reply(msg.id, { stopReason: 'end_turn' });
+        return true;
+      },
+      controllerOptions: {
+        env: { ...process.env, AGY_CLI_AUTO_COMPACT_OVERRIDE: '400K' },
+        ecosystemRunner,
+        agySettingsPath,
+      },
+    });
+    await ctx.boot();
+
+    // 1. Trigger a turn with 200k used under 400K auto-compact ceiling, then enable `context` & `quota` indicators
+    await ctx.controller.submitInput('Check ceiling');
+    await waitFor(() => ctx.controller.store.transcript.turns[0]?.status === 'done');
+
+    await ctx.controller.submitInput('/settings interface');
+    await waitFor(() => ctx.controller.store.getState().settings?.page === 'interface');
+    host.input.emitTspEvent({
+      ev: 'change',
+      sf: 'oma',
+      id: 'layer.settings',
+      item: 'agy.usageIndicator.context',
+      value: true,
+    });
+    host.input.emitTspEvent({
+      ev: 'change',
+      sf: 'oma',
+      id: 'layer.settings',
+      item: 'agy.usageIndicator.quota',
+      value: true,
+    });
+    await waitFor(() => Boolean(ctx.controller.store.getState().usageQuota));
+    await ctx.controller.handleKey({
+      name: 'escape',
+      ctrl: false,
+      alt: false,
+      shift: false,
+      meta: false,
+    });
+    await waitFor(() => !ctx.controller.store.getState().settings);
+
+    const factTexts = Array.from(replayWire(host).values())
+      .filter(n => n.p['role'] === 'omp.composer.fact')
+      .map(n => ((n.p['spans'] as Array<{ t?: string }> | undefined) ?? []).map(s => s.t ?? '').join(''));
+    expect(factTexts).toContain('ctx 50%');
+    expect(factTexts.some(t => t === 'quota n/a')).toBe(false);
+
+    // 2. Open /context and confirm meter aligns to 400K ceiling -> 200k (50%)
+    await ctx.controller.submitInput('/context');
+    await waitFor(() => ctx.controller.store.getState().infoOverlay?.kind === 'context');
+    const contextMeter = Array.from(replayWire(host).values()).find(
+      n => n.k === 'meter' && n.id.startsWith('layer.info'),
+    );
+    expect(JSON.stringify(contextMeter?.p ?? {})).toContain('200k (50%)');
+    await ctx.controller.handleKey({
+      name: 'escape',
+      ctrl: false,
+      alt: false,
+      shift: false,
+      meta: false,
+    });
+    await waitFor(() => !ctx.controller.store.getState().infoOverlay);
+
+    // 3. Open /usage and confirm informational-only group renders cleanly without error
+    await ctx.controller.submitInput('/usage');
+    await waitFor(() => ctx.controller.store.getState().infoOverlay?.kind === 'usage');
+    const infoNodes = Array.from(replayWire(host).values()).filter(
+      n => n.p['role'] === 'oma.usage.info',
+    );
+    expect(infoNodes.length).toBe(1);
+    expect(JSON.stringify(infoNodes[0]?.p)).toContain('Shared pool across workspace users.');
+    await ctx.controller.handleKey({
+      name: 'escape',
+      ctrl: false,
+      alt: false,
+      shift: false,
+      meta: false,
+    });
+    await waitFor(() => !ctx.controller.store.getState().infoOverlay);
+
+    // 4. Open /plugins with duplicate names across marketplaces and toggle internal entry
+    await ctx.controller.submitInput('/plugins');
+    await waitFor(
+      () =>
+        ctx.controller.store.getState().picker?.kind === 'plugins' &&
+        !ctx.controller.store.getState().picker?.loading &&
+        (ctx.controller.store.getState().picker?.plugins?.length ?? 0) === 2,
+    );
+    await ctx.controller.handleKey({
+      name: 'down',
+      ctrl: false,
+      alt: false,
+      shift: false,
+      meta: false,
+    });
+    expect(ctx.controller.store.getState().picker?.selectedId).toBe('review@internal');
+    await ctx.controller.handleKey({
+      name: 'enter',
+      ctrl: false,
+      alt: false,
+      shift: false,
+      meta: false,
+    });
+    await waitFor(() => pluginCmds.length === 1);
+    expect(pluginCmds[0]?.slice(1)).toEqual(['plugin', 'disable', 'review@internal']);
+
+    await ctx.shutdown();
+  });
+
+  test('adapts to agy 1.5.31 orphan interaction cleanup, usage link safety, and server-default model thought levels', async () => {
+    const tmp = makeTempDir();
+    const host = new TestTernHost();
+
+    let serverModelId = 'gemini-4-neon';
+    let serverThought = 'xhigh';
+    const setConfigCalls: Array<{ configId: string; value: string }> = [];
+    const permissionResponses: Array<{ id: string | number | undefined; result: RequestPermissionResult }> = [];
+    const elicitationResponses: Array<{ id: string | number | undefined; result: ElicitationCreateResult }> = [];
+    let promptTurn = 0;
+
+    const buildDynamicOptions = (): ConfigOption[] => {
+      const thoughtOpts =
+        serverModelId === 'claude-opus-5-5'
+          ? [
+              { value: 'low', name: 'Low' },
+              { value: 'medium', name: 'Medium' },
+              { value: 'high', name: 'High' },
+            ]
+          : [
+              { value: 'low', name: 'Low' },
+              { value: 'medium', name: 'Medium' },
+              { value: 'high', name: 'High' },
+              { value: 'xhigh', name: 'Extra' },
+            ];
+      return [
+        {
+          id: 'model',
+          name: 'Model',
+          category: 'model',
+          type: 'select',
+          currentValue: serverModelId,
+          options: [
+            { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+            { value: 'claude-opus-5-5', name: 'Claude Opus 5.5' },
+          ],
+        },
+        {
+          id: 'thought_level',
+          name: 'Thought Level',
+          category: 'thought_level',
+          type: 'select',
+          currentValue: serverThought,
+          options: thoughtOpts,
+        },
+        DEFAULT_TEST_CONFIG_OPTIONS[2]!,
+      ];
+    };
+
+    const ctx = await createTestController({
+      tmp,
+      host,
+      agentVersion: '1.5.31',
+      onRpc: (msg, acp) => {
+        if (msg.method === 'initialize') {
+          acp.reply(msg.id, {
+            protocolVersion: 1,
+            agentInfo: { name: 'Antigravity ACP Server', version: '1.5.31' },
+            agentCapabilities: { loadSession: true },
+          });
+          return true;
+        }
+        if (msg.method === 'session/new') {
+          acp.reply(msg.id, {
+            sessionId: 'sess-1531',
+            configOptions: buildDynamicOptions(),
+            _meta: {
+              antigravity: {
+                tier: { name: 'Free', upgradeUri: 'javascript:alert(1)' },
+              },
+            },
+          });
+          return true;
+        }
+        if (msg.method === 'session/set_config_option') {
+          const p = (msg.params ?? {}) as { configId?: string; value?: string };
+          if (p.configId && p.value) {
+            setConfigCalls.push({ configId: p.configId, value: p.value });
+            if (p.configId === 'model') {
+              serverModelId = p.value;
+              serverThought = p.value === 'claude-opus-5-5' ? 'medium' : 'xhigh';
+            } else if (p.configId === 'thought_level') {
+              serverThought = p.value;
+            }
+          }
+          acp.reply(msg.id, { configOptions: buildDynamicOptions() });
+          return true;
+        }
+        if (msg.method === 'session/prompt') {
+          promptTurn += 1;
+          if (promptTurn === 1) {
+            acp.send({
+              jsonrpc: '2.0',
+              id: 'perm-orphan-1',
+              method: 'session/request_permission',
+              params: {
+                sessionId: 'sess-1531',
+                toolCall: { toolCallId: 'tc-orphan-1', name: 'run_command', title: 'echo 1' },
+                options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
+              },
+            });
+            acp.send({
+              jsonrpc: '2.0',
+              id: 'elicit-orphan-1',
+              method: 'elicitation/create',
+              params: {
+                sessionId: 'sess-1531',
+                mode: 'form',
+                message: 'Pick one',
+                requestedSchema: {
+                  type: 'object',
+                  properties: { choice: { type: 'string', enum: ['A', 'B'] } },
+                  required: ['choice'],
+                },
+              },
+            });
+            setTimeout(() => {
+              acp.replyError(msg.id, -32001, 'Authentication rebind aborted turn');
+            }, 30);
+            return true;
+          }
+          acp.send({
+            jsonrpc: '2.0',
+            id: 'elicit-orphan-2',
+            method: 'elicitation/create',
+            params: {
+              sessionId: 'sess-1531',
+              mode: 'form',
+              message: 'Pick again',
+              requestedSchema: {
+                type: 'object',
+                properties: { choice: { type: 'string', enum: ['X', 'Y'] } },
+                required: ['choice'],
+              },
+            },
+          });
+          setTimeout(() => {
+            acp.reply(msg.id, { stopReason: 'cancelled' });
+          }, 30);
+          return true;
+        }
+        if (msg.id === 'perm-orphan-1' && msg.result) {
+          permissionResponses.push({ id: msg.id, result: msg.result as RequestPermissionResult });
+          return true;
+        }
+        if ((msg.id === 'elicit-orphan-1' || msg.id === 'elicit-orphan-2') && msg.result) {
+          elicitationResponses.push({ id: msg.id, result: msg.result as ElicitationCreateResult });
+          return true;
+        }
+        return false;
+      },
+      controllerOptions: {
+        ecosystemRunner: async () => ({
+          exitCode: 0,
+          stdout: JSON.stringify({
+            status: 'ERROR',
+            command: {
+              name: 'usage',
+              data: {
+                eligibilityMessage:
+                  'Verify account at https://accounts.google.com/verify to view quota.',
+              },
+            },
+          }),
+          stderr: '',
+        }),
+      },
+    });
+
+    await ctx.boot();
+    await waitFor(() => ctx.controller.store.getState().sessionId === 'sess-1531');
+
+    // 1. Server-side prompt failure cleans up pending permission & question card and restores editor focus
+    await ctx.controller.submitInput('trigger orphan abort');
+    await waitFor(
+      () =>
+        Boolean(ctx.controller.store.getState().activeQuestion) &&
+        ctx.controller.store.approvals.hasPending(),
+    );
+    await waitFor(
+      () =>
+        !ctx.controller.store.getState().isStreaming &&
+        ctx.controller.store.getState().activeQuestion === null &&
+        !ctx.controller.store.approvals.hasPending() &&
+        ctx.controller.store.getState().focusMode === 'editor',
+    );
+    await waitFor(
+      () =>
+        permissionResponses.some(r => r.id === 'perm-orphan-1') &&
+        elicitationResponses.some(r => r.id === 'elicit-orphan-1'),
+    );
+    expect(permissionResponses.find(r => r.id === 'perm-orphan-1')?.result).toEqual({
+      outcome: { outcome: 'cancelled' },
+    });
+    expect(elicitationResponses.find(r => r.id === 'elicit-orphan-1')?.result).toEqual({
+      action: 'cancel',
+    });
+
+    // 2. Server-side stopReason: 'cancelled' also cleans up active question card
+    await ctx.controller.submitInput('trigger orphan cancel');
+    await waitFor(() => Boolean(ctx.controller.store.getState().activeQuestion));
+    await waitFor(
+      () =>
+        !ctx.controller.store.getState().isStreaming &&
+        ctx.controller.store.getState().activeQuestion === null &&
+        ctx.controller.store.getState().focusMode === 'editor',
+    );
+
+    // 3. Switching to Claude honors server-configured default effort ('medium'), shows it in toast,
+    // caches per-model effort for future picker highlighting, and never sends thought_level override
+    await ctx.controller.submitInput('/model claude-opus-5-5');
+    await waitFor(() => ctx.controller.store.getState().controls.currentModelId === 'claude-opus-5-5');
+    expect(setConfigCalls).toEqual([{ configId: 'model', value: 'claude-opus-5-5' }]);
+    expect(
+      ctx.controller.store.getState().toasts.some(t => t.text.includes('claude-opus-5-5 (medium)')),
+    ).toBe(true);
+
+    // Switch back to Neon (server default xhigh), then highlight Claude in /model picker -> previews medium!
+    await ctx.controller.submitInput('/model gemini-4-neon');
+    await waitFor(() => ctx.controller.store.getState().controls.currentModelId === 'gemini-4-neon');
+    await ctx.controller.submitInput('/model');
+    await waitFor(() => ctx.controller.store.getState().picker?.kind === 'model');
+    ctx.controller.store.setPickerSelected('claude-opus-5-5');
+    const claudePreview = computePickerData(
+      ctx.controller.store.getState(),
+      ctx.controller.store.getState().picker!,
+      [],
+    );
+    expect(claudePreview.level?.value).toBe('medium');
+    await ctx.controller.handleKey({
+      name: 'escape',
+      ctrl: false,
+      alt: false,
+      shift: false,
+      meta: false,
+    });
+    await waitFor(() => ctx.controller.store.getState().picker === null);
+
+    // 4. /usage preserves eligibility verification https:// link and drops unsafe tier.upgradeUri
+    await ctx.controller.submitInput('/usage');
+    await waitFor(
+      () =>
+        ctx.controller.store.getState().infoOverlay?.kind === 'usage' &&
+        !ctx.controller.store.getState().infoOverlay?.quotaLoading,
+    );
+    const wireNodes = Array.from(replayWire(host).values());
+    const errorNode = wireNodes.find(n =>
+      JSON.stringify(n.p).includes('https://accounts.google.com/verify'),
+    );
+    expect(errorNode).toBeDefined();
+    expect(JSON.stringify(errorNode?.p)).toContain('"href":"https://accounts.google.com/verify"');
+    expect(wireNodes.some(n => JSON.stringify(n.p).includes('javascript:alert(1)'))).toBe(false);
 
     await ctx.shutdown();
   });

@@ -128,6 +128,7 @@ export type FocusMode =
   | 'settings'
   | 'info';
 
+export const GIT_FILTER_NODE_ID = 'layer.git.app.side.filter.input';
 export const GIT_SUMMARY_NODE_ID = 'layer.git.app.side.commit.summary.input';
 export const GIT_BODY_NODE_ID = 'layer.git.app.side.commit.body';
 export const PLAN_REVIEW_SAVE_INPUT_ID = 'layer.planReview.root.save.input';
@@ -581,6 +582,8 @@ export interface AppState {
   readonly controls: SessionControlState;
   /** Authoritative per-model thought_level options observed from ACP `configOptions` in this session. */
   readonly modelThoughtLevels: Readonly<Record<string, readonly ConfigOptionChoice[]>>;
+  /** Authoritative per-model active `thought_level` values observed from ACP `configOptions` in this session. */
+  readonly modelSelectedThoughtLevels: Readonly<Record<string, string>>;
   /** Persisted `agy` Orchestrator Planner / Executor configuration from `settings.json`. */
   readonly orchestratorSettings: AgyOrchestratorSettings;
   /** Opt-in `agy` status line usage indicators from `settings.json` (`context` / `quota` / `reset`). */
@@ -769,6 +772,7 @@ export class AppStore {
   private _modes: SessionModeState | undefined;
   private _controls: SessionControlState;
   private _modelThoughtLevels: Record<string, readonly ConfigOptionChoice[]> = {};
+  private _modelSelectedThoughtLevels: Record<string, string> = {};
   private _orchestratorSettings: AgyOrchestratorSettings;
   private _usageIndicators: AgyUsageIndicator[];
   private _terminalRows: number;
@@ -1269,6 +1273,7 @@ export class AppStore {
       return this._planReview?.saving !== null ? PLAN_REVIEW_SAVE_INPUT_ID : null;
     }
     if (mode === 'git') {
+      if (this._gitOverlay?.focusedField === 'filter') return GIT_FILTER_NODE_ID;
       if (this._gitOverlay?.focusedField === 'summary') return GIT_SUMMARY_NODE_ID;
       if (this._gitOverlay?.focusedField === 'description') return GIT_BODY_NODE_ID;
       return null;
@@ -1303,6 +1308,10 @@ export class AppStore {
         : null;
     }
     if (mode === 'git') {
+      if (nodeId === GIT_FILTER_NODE_ID) {
+        this.setGitFocusedField('filter');
+        return GIT_FILTER_NODE_ID;
+      }
       if (nodeId === GIT_SUMMARY_NODE_ID) {
         this.setGitFocusedField('summary');
         return GIT_SUMMARY_NODE_ID;
@@ -1432,6 +1441,7 @@ export class AppStore {
       ...(this._modes ? { modes: this._modes } : {}),
       controls: this._controls,
       modelThoughtLevels: this._modelThoughtLevels,
+      modelSelectedThoughtLevels: this._modelSelectedThoughtLevels,
       orchestratorSettings: this._orchestratorSettings,
       usageIndicators: this._usageIndicators,
       terminalRows: this._terminalRows,
@@ -1826,6 +1836,12 @@ export class AppStore {
           ? [...this._controls.availableThoughtLevels]
           : [],
       };
+      if (this._controls.supportsThoughtLevel && this._controls.currentThoughtLevel) {
+        this._modelSelectedThoughtLevels = {
+          ...this._modelSelectedThoughtLevels,
+          [this._controls.currentModelId]: this._controls.currentThoughtLevel,
+        };
+      }
     }
   }
 
@@ -2219,7 +2235,10 @@ export class AppStore {
     if (choices.length === 0) return null;
     const defaultActive =
       this._picker.kind === 'model' && !isOrchestratorModelId(targetModelId)
-        ? this._controls.currentThoughtLevel
+        ? targetModelId === this._controls.currentModelId
+          ? this._controls.currentThoughtLevel
+          : ((targetModelId ? this._modelSelectedThoughtLevels[targetModelId] : undefined) ??
+            this._controls.currentThoughtLevel)
         : configuredRole?.thoughtLevel;
     const rawCurrent =
       this._picker.modelPickerThinking ?? defaultActive ?? choices[0]!.value;
@@ -2624,11 +2643,14 @@ export class AppStore {
           selectedId &&
           selectedId.toLowerCase() === configuredRole.modelId.toLowerCase()
         );
+        const cachedModelThought = selectedId
+          ? this._modelSelectedThoughtLevels[selectedId]
+          : undefined;
         const currentThoughtForSelected =
-          this._picker.kind === 'model' &&
-          !isOrchestratorModelId(selectedId) &&
-          selectedId === this._controls.currentModelId
-            ? this._controls.currentThoughtLevel
+          this._picker.kind === 'model' && !isOrchestratorModelId(selectedId)
+            ? selectedId === this._controls.currentModelId
+              ? this._controls.currentThoughtLevel
+              : cachedModelThought
             : matchesConfiguredRole
               ? configuredRole?.thoughtLevel
               : undefined;
@@ -2793,6 +2815,7 @@ export class AppStore {
       viewMode: 'split',
       wrap: false,
       sidebarStyle: 'path',
+      filterQuery: '',
       foldedSections: { unstaged: false, staged: false },
       foldedDirs: {},
       commitSummary: '',
@@ -2829,7 +2852,7 @@ export class AppStore {
 
   setGitOverlaySnapshot(snapshot: GitRepoSnapshot): string | null {
     if (!this._gitOverlay) return null;
-    const allFiles = getAllVisibleGitFiles(snapshot);
+    const allFiles = getAllVisibleGitFiles(snapshot, this._gitOverlay.filterQuery);
     const prevKey = this._gitOverlay.selectedFileKey;
     const keepKey =
       prevKey && allFiles.some(f => gitFileKey(f.area, f.path) === prevKey) ? prevKey : null;
@@ -2845,6 +2868,33 @@ export class AppStore {
     };
     this.emit();
     return nextKey;
+  }
+
+  setGitFilterQuery(filterQuery: string): {
+    readonly nextKey: string | null;
+    readonly changed: boolean;
+  } {
+    if (!this._gitOverlay) return { nextKey: null, changed: false };
+    const allFiles = getAllVisibleGitFiles(this._gitOverlay.snapshot, filterQuery);
+    const prevKey = this._gitOverlay.selectedFileKey;
+    const keepKey =
+      prevKey && allFiles.some(f => gitFileKey(f.area, f.path) === prevKey) ? prevKey : null;
+    const nextKey =
+      keepKey ?? (allFiles[0] ? gitFileKey(allFiles[0].area, allFiles[0].path) : null);
+    const changed = nextKey !== prevKey;
+    this._gitOverlay = {
+      ...this._gitOverlay,
+      filterQuery,
+      selectedFileKey: nextKey,
+      ...(changed
+        ? {
+            diffLoading: nextKey !== null,
+            diff: null,
+          }
+        : {}),
+    };
+    this.emit();
+    return { nextKey, changed };
   }
 
   selectGitFileKey(fileKey: string | null): void {

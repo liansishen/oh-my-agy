@@ -31,6 +31,7 @@ import {
   loadAgySettings,
   parseAutoCompactOverride,
   parseOrchestratorModelSpec,
+  resolveEffectiveContextCeiling,
   saveAgySettings,
   updateAgySetting,
 } from '../src/config/agy_settings.ts';
@@ -45,6 +46,7 @@ import {
   saveConfig,
   type OmaConfig,
 } from '../src/config/config.ts';
+import { isAcpSkillCommand, resolveAcpCommandIcon } from '../src/commands/registry.ts';
 import {
   addMcpServer,
   checkAgyAuthStatus,
@@ -55,6 +57,7 @@ import {
   formatQuotaResetCountdown,
   formatQuotaResetDisplay,
   formatTranscriptMarkdown,
+  isSafeHttpsUrl,
   listAgents,
   listMcpServers,
   listPlugins,
@@ -66,6 +69,8 @@ import {
   probeAgyVersion,
   removeMcpServer,
   resolveAgyLoginArgs,
+  resolvePluginTargetId,
+  sanitizeCliText,
   scanLocalSkills,
   setMcpServerEnabled,
   setPluginEnabled,
@@ -1502,5 +1507,182 @@ describe('Usage quota parsing & fetching (agy -p /usage)', () => {
       execCommand: async () => ({ exitCode: 2, stdout: '', stderr: 'unknown command "login"' }),
     });
     expect(unsupported.supported).toBe(false);
+  });
+
+  test('agy 1.5.29: parseUsageQuotaOutput parses count-based remaining_amount and "<N> remaining" buckets', () => {
+    const jsonCounted = JSON.stringify({
+      status: 'SUCCESS',
+      response: 'Image Credits\tDaily Quota\t12 remaining\t\n',
+      command: {
+        name: 'usage',
+        data: {
+          groups: [
+            {
+              name: 'Image Credits',
+              buckets: [
+                {
+                  id: 'img-daily',
+                  name: 'Daily Quota',
+                  remaining_amount: 12,
+                  reset_time: '2026-12-15T00:00:00Z',
+                },
+              ],
+            },
+            {
+              name: 'Gemini Models',
+              buckets: [
+                {
+                  id: 'gemini-5h',
+                  name: 'Five Hour Limit Remaining',
+                  window: '5h',
+                  remaining_fraction: 0.72,
+                },
+              ],
+            },
+          ],
+        },
+      },
+    });
+    const parsedJson = parseUsageQuotaOutput(jsonCounted);
+    expect(parsedJson?.groups).toHaveLength(2);
+    expect(parsedJson?.groups[0]?.buckets[0]).toMatchObject({
+      id: 'img-daily',
+      name: 'Daily Quota',
+      remainingAmount: 12,
+      resetTime: '2026-12-15T00:00:00Z',
+    });
+    expect(parsedJson?.groups[0]?.buckets[0]?.remainingFraction).toBeUndefined();
+    expect(parsedJson?.groups[1]?.buckets[0]?.remainingPercent).toBe(72);
+
+    const plainCounted = [
+      'Quota:',
+      'Image Credits          Daily Quota     8 remaining     2026-12-15T00:00:00Z',
+      'Audio Credits          Weekly Quota    quota info unavailable',
+    ].join('\n');
+    const parsedPlain = parseUsageQuotaOutput(plainCounted);
+    expect(parsedPlain?.groups).toHaveLength(2);
+    expect(parsedPlain?.groups[0]?.buckets[0]?.remainingAmount).toBe(8);
+    expect(parsedPlain?.groups[0]?.buckets[0]?.resetTime).toBe('2026-12-15T00:00:00Z');
+    expect(parsedPlain?.groups[1]?.buckets[0]?.remainingAmount).toBeUndefined();
+  });
+
+  test('agy 1.5.30: informational-only quota groups, resolveEffectiveContextCeiling, and multi-marketplace plugin disambiguation', () => {
+    const infoGroupJson = JSON.stringify({
+      status: 'SUCCESS',
+      command: {
+        name: 'usage',
+        data: {
+          groups: [
+            {
+              name: 'Workspace Shared Pool',
+              description: 'Shared quota pool managed by your organization.',
+              buckets: [],
+            },
+          ],
+        },
+      },
+    });
+    const parsedGroup = parseUsageQuotaOutput(infoGroupJson);
+    expect(parsedGroup?.groups).toEqual([
+      {
+        name: 'Workspace Shared Pool',
+        description: 'Shared quota pool managed by your organization.',
+        buckets: [],
+      },
+    ]);
+
+    const topDescOnlyJson = JSON.stringify({
+      status: 'SUCCESS',
+      command: {
+        name: 'usage',
+        data: {
+          description: 'Unlimited enterprise plan pool.',
+          groups: [],
+        },
+      },
+    });
+    const parsedTopDesc = parseUsageQuotaOutput(topDescOnlyJson);
+    expect(parsedTopDesc?.groups).toEqual([
+      {
+        name: 'Plan Quota',
+        description: 'Unlimited enterprise plan pool.',
+        buckets: [],
+      },
+    ]);
+
+    expect(resolveEffectiveContextCeiling(512_000)).toEqual({
+      ceiling: 512_000,
+      isOverride: false,
+      rawCapacity: 512_000,
+    });
+    expect(resolveEffectiveContextCeiling(512_000, '400K')).toEqual({
+      ceiling: 400_000,
+      isOverride: true,
+      rawCapacity: 512_000,
+    });
+    expect(resolveEffectiveContextCeiling(500_000, '80%')).toEqual({
+      ceiling: 400_000,
+      isOverride: true,
+      rawCapacity: 500_000,
+    });
+    expect(resolveEffectiveContextCeiling(512_000, '900K')).toEqual({
+      ceiling: 512_000,
+      isOverride: true,
+      rawCapacity: 512_000,
+    });
+
+    const plugins = [
+      { name: 'review', source: 'official' },
+      { name: 'review', source: 'internal' },
+      { name: 'unique-tool', source: 'official' },
+    ];
+    expect(resolvePluginTargetId(plugins[0]!, plugins)).toBe('review@official');
+    expect(resolvePluginTargetId(plugins[1]!, plugins)).toBe('review@internal');
+    expect(resolvePluginTargetId(plugins[2]!, plugins)).toBe('unique-tool');
+  });
+
+  test('adapts to agy 1.5.31 usage command classification, text sanitization, URL guard, and eligibility error capture', async () => {
+    expect(isAcpSkillCommand('usage')).toBe(false);
+    expect(resolveAcpCommandIcon('usage')).toBe('stats');
+
+    const polluted =
+      '\x1b[33mModel\x1b[0m\t\x1b]8;;https://evil.example\x07Bucket\x1b]8;;\x07\u202E\u200B\x07\nLine2';
+    expect(sanitizeCliText(polluted)).toBe('Model\tBucket\nLine2');
+
+    expect(isSafeHttpsUrl('https://antigravity.google/upgrade')).toBe(true);
+    expect(isSafeHttpsUrl('http://antigravity.google/upgrade')).toBe(false);
+    expect(isSafeHttpsUrl('javascript:alert(1)')).toBe(false);
+    expect(isSafeHttpsUrl('file:///etc/passwd')).toBe(false);
+    expect(isSafeHttpsUrl('https://user:pass@antigravity.google/upgrade')).toBe(false);
+    expect(isSafeHttpsUrl('https://antigravity.google/\u200Bupgrade')).toBe(false);
+
+    const eligibilityMsg =
+      'Account verification required before quota access. Verify at https://accounts.google.com/verify';
+    const jsonEligibilityExec: ExecCommandFn = async () => ({
+      exitCode: 0,
+      stdout: JSON.stringify({
+        status: 'ERROR',
+        command: {
+          name: 'usage',
+          data: {
+            eligibilityMessage: `\x1b[31m${eligibilityMsg}\x1b[0m\u200B`,
+          },
+        },
+      }),
+      stderr: '',
+    });
+    const jsonEligibilityRes = await fetchUsageQuota('agy', { execCommand: jsonEligibilityExec });
+    expect(jsonEligibilityRes.ok).toBe(false);
+    expect(jsonEligibilityRes.error).toBe(eligibilityMsg);
+
+    const plainAppealText = 'Quota unavailable for this account. Appeal: https://support.google.com/appeal';
+    const plainEligibilityExec: ExecCommandFn = async () => ({
+      exitCode: 0,
+      stdout: `\x1b[33m${plainAppealText}\x1b[0m`,
+      stderr: '',
+    });
+    const plainEligibilityRes = await fetchUsageQuota('agy', { execCommand: plainEligibilityExec });
+    expect(plainEligibilityRes.ok).toBe(false);
+    expect(plainEligibilityRes.error).toBe(plainAppealText);
   });
 });

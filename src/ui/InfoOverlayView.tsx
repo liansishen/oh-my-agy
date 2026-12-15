@@ -8,11 +8,16 @@ import {
   type TableRow,
   type Tone,
 } from '@stencil-hq/tern';
-import { formatAutoCompactSummary } from '../config/agy_settings';
+import {
+  formatAutoCompactSummary,
+  resolveEffectiveContextCeiling,
+} from '../config/agy_settings';
 import { createTranslator, type SupportedLocale } from '../i18n';
 import {
   formatQuotaPercent,
+  formatQuotaRemainingAmount,
   formatQuotaResetDisplay,
+  isSafeHttpsUrl,
   type UsageQuotaBucket,
 } from '../ecosystem/cli';
 import {
@@ -266,6 +271,37 @@ function resolveQuotaRemainingTone(fraction: number): Tone {
   if (fraction <= 0.1) return 'error';
   if (fraction <= 0.3) return 'warning';
   return 'success';
+}
+
+const HTTPS_URL_CANDIDATE_RE = /https:\/\/[^\s<>"'`]+/gi;
+
+function buildSpansWithSafeHttpsLinks(text: string, baseStyle: SpanData['s']): SpanData[] {
+  const spans: SpanData[] = [];
+  let cursor = 0;
+  HTTPS_URL_CANDIDATE_RE.lastIndex = 0;
+
+  let match: RegExpExecArray | null;
+  while ((match = HTTPS_URL_CANDIDATE_RE.exec(text)) !== null) {
+    const rawCandidate = match[0];
+    const url = rawCandidate.replace(/[.,;:!?)\]]+$/, '');
+    if (!url || !isSafeHttpsUrl(url)) {
+      continue;
+    }
+    const start = match.index;
+    if (start > cursor) {
+      spans.push({ t: text.slice(cursor, start), s: baseStyle });
+    }
+    spans.push({ t: url, s: 'link', href: url });
+    cursor = start + url.length;
+  }
+
+  if (spans.length === 0) {
+    return [{ t: text, s: baseStyle }];
+  }
+  if (cursor < text.length) {
+    spans.push({ t: text.slice(cursor), s: baseStyle });
+  }
+  return spans;
 }
 
 function renderCloseFooter(onClose: () => void, extra?: JSX.Element): JSX.Element {
@@ -836,9 +872,17 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
     const tr = createTranslator(locale);
     const breakdown = info.contextBreakdown;
     const hasUsage = Boolean(state.usage && state.usage.size > 0);
-    const meterValue =
+    const effectiveContext =
       hasUsage && state.usage
-        ? Math.min(1, Math.max(0, state.usage.used / state.usage.size))
+        ? resolveEffectiveContextCeiling(state.usage.size, state.autoCompactOverrideRaw)
+        : null;
+    const effectiveContextPercent =
+      hasUsage && state.usage && effectiveContext && effectiveContext.ceiling > 0
+        ? Math.min(100, (state.usage.used / effectiveContext.ceiling) * 100)
+        : 0;
+    const meterValue =
+      hasUsage && state.usage && effectiveContext && effectiveContext.ceiling > 0
+        ? Math.min(1, Math.max(0, state.usage.used / effectiveContext.ceiling))
         : undefined;
     const autoCompact = formatAutoCompactSummary(state.autoCompactOverrideRaw, state.usage?.size);
 
@@ -880,10 +924,14 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
             thresholds={{ warn: 0.7, bad: 0.9 }}
             label={
               hasUsage && state.usage
-                ? `${formatCompactTokens(state.usage.used)} (${Math.round(state.usage.percent)}%)`
+                ? `${formatCompactTokens(state.usage.used)} (${Math.round(effectiveContextPercent)}%)`
                 : tr('overlay.context.noUsage')
             }
-            total={hasUsage && state.usage ? formatCompactTokens(state.usage.size) : undefined}
+            total={
+              hasUsage && effectiveContext
+                ? formatCompactTokens(effectiveContext.ceiling)
+                : undefined
+            }
             title={usageText ?? undefined}
           />
 
@@ -984,10 +1032,18 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
     const tr = createTranslator(locale);
     const totalTools = turns.reduce((sum, t) => sum + t.toolCalls.length, 0);
     const totalThoughts = turns.reduce((sum, t) => sum + t.thoughts.length, 0);
+    const effectiveUsageContext =
+      state.usage && state.usage.size > 0
+        ? resolveEffectiveContextCeiling(state.usage.size, state.autoCompactOverrideRaw)
+        : null;
+    const effectiveUsagePercent =
+      state.usage && effectiveUsageContext && effectiveUsageContext.ceiling > 0
+        ? Math.min(100, (state.usage.used / effectiveUsageContext.ceiling) * 100)
+        : (state.usage?.percent ?? 0);
     const contextTone: Tone | undefined = state.usage
-      ? state.usage.percent >= 90
+      ? effectiveUsagePercent >= 90
         ? 'error'
-        : state.usage.percent >= 70
+        : effectiveUsagePercent >= 70
           ? 'warning'
           : undefined
       : undefined;
@@ -1005,10 +1061,10 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
       {
         label: tr('overlay.usage.contextUsed'),
         value: state.usage ? formatCompactTokens(state.usage.used) : '—',
-        sub: state.usage
+        sub: state.usage && effectiveUsageContext
           ? isZh
-            ? `共 ${formatCompactTokens(state.usage.size)} (${state.usage.percent.toFixed(1)}%)`
-            : `of ${formatCompactTokens(state.usage.size)} (${state.usage.percent.toFixed(1)}%)`
+            ? `共 ${formatCompactTokens(effectiveUsageContext.ceiling)} (${effectiveUsagePercent.toFixed(1)}%)`
+            : `of ${formatCompactTokens(effectiveUsageContext.ceiling)} (${effectiveUsagePercent.toFixed(1)}%)`
           : isZh
             ? '等待 usage_update 上报'
             : 'Waiting for usage_update',
@@ -1051,25 +1107,38 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
           ? state.controls.currentThoughtLevelName || state.controls.currentThoughtLevel || '—'
           : [{ t: tr('common.notSupported'), s: 'muted' }],
       },
-      ...(state.tier?.upgradeUri
+      ...(isSafeHttpsUrl(state.tier?.upgradeUri)
         ? [
             {
               k: [{ t: isZh ? '套餐详情' : 'Plan details', s: 'muted' as const }],
-              v: [{ t: state.tier.upgradeUri, s: 'link' as const, href: state.tier.upgradeUri }],
+              v: [
+                {
+                  t: state.tier!.upgradeUri!.trim(),
+                  s: 'link' as const,
+                  href: state.tier!.upgradeUri!.trim(),
+                },
+              ],
             },
           ]
         : []),
     ];
 
     const groupCards: JSX.Element[] = (info.quota?.groups ?? []).map((group, gIdx) => {
+      const isInformationalOnly = group.buckets.length === 0 && Boolean(group.description);
       const knownFractions = group.buckets
         .map(b => b.remainingFraction)
         .filter((f): f is number => typeof f === 'number');
+      const knownAmounts = group.buckets
+        .map(b => b.remainingAmount)
+        .filter((n): n is number => typeof n === 'number');
       const allFull =
         knownFractions.length === group.buckets.length &&
         group.buckets.length > 0 &&
         group.buckets.every(b => (b.remainingPercent ?? -1) >= 100);
-      const groupBadge = allFull ? (
+      const minAmount = knownAmounts.length > 0 ? Math.min(...knownAmounts) : undefined;
+      const groupBadge = isInformationalOnly ? (
+        <badge key="st" text={isZh ? '说明' : 'Info'} tone="info" />
+      ) : allFull ? (
         <badge key="st" text={tr('overlay.usage.full')} tone="success" />
       ) : knownFractions.length > 0 ? (
         <badge
@@ -1077,11 +1146,17 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
           text={`${formatQuotaPercent(Math.min(...knownFractions))} min`}
           tone={resolveQuotaRemainingTone(Math.min(...knownFractions))}
         />
+      ) : minAmount !== undefined ? (
+        <badge
+          key="st"
+          text={formatQuotaRemainingAmount(minAmount, locale)}
+          tone={minAmount <= 0 ? 'warning' : 'success'}
+        />
       ) : (
         <badge key="st" text={isZh ? '暂不可用' : 'Unavailable'} tone="muted" />
       );
       const groupIcon: IconName = /gemini/i.test(group.name) ? 'sparkles' : 'model';
-      const modelsText = formatQuotaGroupModels(group.description);
+      const modelsText = isInformationalOnly ? null : formatQuotaGroupModels(group.description);
 
       return (
         <card
@@ -1092,7 +1167,14 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
           end={groupBadge}
         >
           <col key="body" role="oma.usage.group.body" gap="sm">
-            {modelsText ? (
+            {isInformationalOnly && group.description ? (
+              <text
+                key="info-desc"
+                role="oma.usage.info"
+                wrap="word"
+                spans={[{ t: group.description, s: 'muted' }]}
+              />
+            ) : modelsText ? (
               <text
                 key="models"
                 role="oma.usage.models"
@@ -1102,9 +1184,14 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
             ) : null}
             {group.buckets.map((bucket, bIdx) => {
               const hasFraction = typeof bucket.remainingFraction === 'number';
+              const hasAmount = typeof bucket.remainingAmount === 'number';
               const tone = hasFraction
                 ? resolveQuotaRemainingTone(bucket.remainingFraction!)
-                : 'muted';
+                : hasAmount
+                  ? bucket.remainingAmount! <= 0
+                    ? 'warning'
+                    : 'success'
+                  : 'muted';
               const pctLabel = hasFraction ? formatQuotaPercent(bucket.remainingFraction!) : '';
               const reset = formatQuotaResetDisplay(bucket, now);
               const resetNode =
@@ -1188,6 +1275,22 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
                         (isZh ? `剩余 ${pctLabel}` : `${pctLabel} remaining`)
                       }
                     />
+                  ) : hasAmount ? (
+                    <text
+                      key="amount"
+                      role="oma.usage.amount"
+                      wrap="none"
+                      spans={[
+                        {
+                          t: tr('overlay.usage.remainingAmount', {
+                            amount: Number.isInteger(bucket.remainingAmount!)
+                              ? String(bucket.remainingAmount!)
+                              : bucket.remainingAmount!.toFixed(2),
+                          }),
+                          s: `${tone} strong mono`,
+                        },
+                      ]}
+                    />
                   ) : (
                     <text
                       key="unavailable"
@@ -1264,15 +1367,12 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
                   <text
                     key="quota-warn"
                     wrap="word"
-                    spans={[
-                      {
-                        t:
-                          getInfoLocale(state) === 'zh-CN'
-                            ? `刷新失败：${info.quotaError}`
-                            : `Refresh failed: ${info.quotaError}`,
-                        s: 'warning',
-                      },
-                    ]}
+                    spans={buildSpansWithSafeHttpsLinks(
+                      getInfoLocale(state) === 'zh-CN'
+                        ? `刷新失败：${info.quotaError}`
+                        : `Refresh failed: ${info.quotaError}`,
+                      'warning',
+                    )}
                   />
                 ) : null}
               </col>
@@ -1301,18 +1401,16 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
                   <text
                     key="lbl"
                     wrap="word"
-                    spans={[
-                      {
-                        t: info.quotaError
-                          ? getInfoLocale(state) === 'zh-CN'
-                            ? `无法通过 agy usage 获取配额：${info.quotaError}`
-                            : `Unable to fetch quota via agy usage: ${info.quotaError}`
-                          : getInfoLocale(state) === 'zh-CN'
-                            ? '配额暂不可用，请按 Ctrl+R 重试。'
-                            : 'Quota unavailable. Press Ctrl+R to retry.',
-                        s: 'warning',
-                      },
-                    ]}
+                    spans={buildSpansWithSafeHttpsLinks(
+                      info.quotaError
+                        ? getInfoLocale(state) === 'zh-CN'
+                          ? `无法通过 agy usage 获取配额：${info.quotaError}`
+                          : `Unable to fetch quota via agy usage: ${info.quotaError}`
+                        : getInfoLocale(state) === 'zh-CN'
+                          ? '配额暂不可用，请按 Ctrl+R 重试。'
+                          : 'Quota unavailable. Press Ctrl+R to retry.',
+                      'warning',
+                    )}
                   />
                 </row>
               </card>

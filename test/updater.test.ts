@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test';
+import { execFileSync } from 'node:child_process';
 import {
   existsSync,
   mkdtempSync,
@@ -7,11 +8,15 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
+import * as https from 'node:https';
+import * as net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createProxyAwareFetch } from '../src/app/proxy_fetch';
 import {
   compareSemver,
   detectHostArch,
+  formatUpdateHelpText,
   IMAGE_FILE_MACHINE_AMD64,
   IMAGE_FILE_MACHINE_ARM64,
   IMAGE_FILE_MACHINE_I386,
@@ -101,6 +106,22 @@ describe('oma update — SemVer, asset mapping, SHA256 & argument parsing', () =
 
     expect(() => parseUpdateArgs(['--repo', 'not-a-repo'], {})).toThrow(UpdateCliParseError);
     expect(() => parseUpdateArgs(['--unknown'], {})).toThrow(UpdateCliParseError);
+
+    const withProxy = parseUpdateArgs(['--proxy', 'socks5h://127.0.0.1:1080'], {});
+    expect(withProxy.proxy).toBe('socks5h://127.0.0.1:1080');
+
+    const withInlineProxy = parseUpdateArgs(['--proxy=http://127.0.0.1:8080'], {
+      OMA_PROXY: 'socks5://127.0.0.1:1081',
+    });
+    expect(withInlineProxy.proxy).toBe('http://127.0.0.1:8080');
+
+    const withEnvProxy = parseUpdateArgs([], { OMA_PROXY: 'socks5://127.0.0.1:1081' });
+    expect(withEnvProxy.proxy).toBe('socks5://127.0.0.1:1081');
+
+    expect(() => parseUpdateArgs(['--proxy'], {})).toThrow(UpdateCliParseError);
+    expect(() => parseUpdateArgs(['--proxy', ''], {})).toThrow(UpdateCliParseError);
+    expect(() => parseUpdateArgs(['--proxy', 'ftp://127.0.0.1:21'], {})).toThrow(UpdateCliParseError);
+    expect(formatUpdateHelpText()).toContain('--proxy <url>');
   });
 
   test('isRuntimeInterpreterPath protects bun/node binaries from accidental overwrite', () => {
@@ -625,6 +646,173 @@ describe('oma update — end-to-end download, SHA256 verification & binary repla
       );
       expect(updated).toBe(realBin);
       expect(readFileSync(realBin, 'utf8')).toBe('via-link');
+    }
+  });
+
+  test('completes full HTTPS release update through a SOCKS5h tunnel', async () => {
+    const tmp = makeTempDir();
+    const targetExe = join(tmp, 'oma');
+    writeFileSync(targetExe, 'old-v0.1.0-binary');
+
+    const newPayload = new TextEncoder().encode('new-v0.4.0-socks5-verified-binary');
+    const expectedHash = sha256Hex(newPayload);
+
+    const key = execFileSync('openssl', ['genrsa', '2048'], {
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).toString('utf8');
+    const cert = execFileSync(
+      'openssl',
+      [
+        'req',
+        '-new',
+        '-x509',
+        '-key',
+        '/dev/stdin',
+        '-days',
+        '1',
+        '-subj',
+        '/CN=api.github.com',
+        '-addext',
+        'subjectAltName=DNS:api.github.com,DNS:downloads.test',
+      ],
+      {
+        input: key,
+        stdio: ['pipe', 'pipe', 'ignore'],
+      },
+    ).toString('utf8');
+
+    const httpsSrv = https.createServer({ key, cert }, (req, res) => {
+      if (req.url === '/repos/liansishen/oh-my-agy/releases/latest') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            tag_name: 'v0.4.0',
+            html_url: 'https://github.com/liansishen/oh-my-agy/releases/tag/v0.4.0',
+            assets: [
+              {
+                name: 'oma-linux-x64',
+                browser_download_url: 'https://downloads.test/v0.4.0/oma-linux-x64',
+              },
+              {
+                name: 'SHA256SUMS.txt',
+                browser_download_url: 'https://downloads.test/v0.4.0/SHA256SUMS.txt',
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      if (req.url === '/v0.4.0/SHA256SUMS.txt') {
+        res.writeHead(200, { 'content-type': 'text/plain' });
+        res.end(`${expectedHash}  oma-linux-x64\n`);
+        return;
+      }
+      if (req.url === '/v0.4.0/oma-linux-x64') {
+        res.writeHead(200, { 'content-type': 'application/octet-stream' });
+        res.end(newPayload);
+        return;
+      }
+      res.writeHead(404);
+      res.end('not found');
+    });
+
+    await new Promise<void>(resolve => httpsSrv.listen(0, '127.0.0.1', resolve));
+    const httpsPort = (httpsSrv.address() as net.AddressInfo).port;
+
+    const tunneledHosts: string[] = [];
+    const activeSockets = new Set<net.Socket>();
+    const socksSrv = net.createServer(client => {
+      activeSockets.add(client);
+      client.once('close', () => activeSockets.delete(client));
+
+      let buf = Buffer.alloc(0);
+      let stage: 'greeting' | 'connect' | 'piping' = 'greeting';
+
+      const onData = (chunk: Buffer | string): void => {
+        const b = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
+        buf = Buffer.concat([buf, b]);
+
+        if (stage === 'greeting') {
+          if (buf.length < 2) return;
+          const nMethods = buf[1]!;
+          if (buf.length < 2 + nMethods) return;
+          buf = buf.subarray(2 + nMethods);
+          stage = 'connect';
+          client.write(Buffer.from([0x05, 0x00]));
+        }
+
+        if (stage === 'connect') {
+          if (buf.length < 5) return;
+          const atyp = buf[3]!;
+          let hostLen = 0;
+          let offset = 4;
+          if (atyp === 0x03) {
+            hostLen = buf[4]!;
+            offset = 5;
+          } else if (atyp === 0x01) {
+            hostLen = 4;
+          } else {
+            client.destroy();
+            return;
+          }
+          if (buf.length < offset + hostLen + 2) return;
+          const targetHost = buf.subarray(offset, offset + hostLen).toString('utf8');
+          const rest = buf.subarray(offset + hostLen + 2);
+          buf = Buffer.alloc(0);
+          stage = 'piping';
+          client.off('data', onData);
+          tunneledHosts.push(targetHost);
+
+          const upstream = net.createConnection({ host: '127.0.0.1', port: httpsPort });
+          activeSockets.add(upstream);
+          upstream.once('close', () => activeSockets.delete(upstream));
+          upstream.once('connect', () => {
+            client.write(Buffer.from([0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0]));
+            if (rest.length > 0) upstream.write(rest);
+            client.pipe(upstream);
+            upstream.pipe(client);
+          });
+          upstream.once('error', () => client.destroy());
+        }
+      };
+
+      client.on('data', onData);
+    });
+
+    await new Promise<void>(resolve => socksSrv.listen(0, '127.0.0.1', resolve));
+    const socksPort = (socksSrv.address() as net.AddressInfo).port;
+
+    const stdout = createStreamCapture();
+    const stderr = createStreamCapture();
+
+    try {
+      const code = await runUpdateCommand([], {
+        currentVersion: '0.1.0',
+        platform: 'linux',
+        arch: 'x64',
+        execPath: targetExe,
+        env: {},
+        fetch: createProxyAwareFetch({
+          env: { ALL_PROXY: `socks5h://127.0.0.1:${socksPort}` },
+          tlsOptions: { ca: cert },
+        }),
+        stdout: stdout.stream,
+        stderr: stderr.stream,
+      });
+
+      expect(code).toBe(0);
+      expect(stderr.text()).toBe('');
+      expect(stdout.text()).toContain('Verified SHA256');
+      expect(stdout.text()).toContain('Updated oma: v0.1.0 -> v0.4.0');
+      expect(readFileSync(targetExe, 'utf8')).toBe('new-v0.4.0-socks5-verified-binary');
+      expect(tunneledHosts).toEqual(['api.github.com', 'downloads.test', 'downloads.test']);
+    } finally {
+      for (const sock of activeSockets) {
+        sock.destroy();
+      }
+      await new Promise<void>(resolve => socksSrv.close(() => resolve()));
+      httpsSrv.closeAllConnections();
+      await new Promise<void>(resolve => httpsSrv.close(() => resolve()));
     }
   });
 });

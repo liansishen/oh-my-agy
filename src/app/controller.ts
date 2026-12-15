@@ -54,6 +54,7 @@ import {
   type McpServerConfig,
   type SessionSummary,
   type SessionUpdateParams,
+  type UsageInfo,
 } from '../acp/protocol';
 import {
   dispatchSlashCommand,
@@ -88,7 +89,7 @@ import {
   type TodoProvider,
   type ToolDisplayMode,
 } from '../config/config';
-import { normalizeLocalePreference } from '../i18n';
+import { createTranslator, normalizeLocalePreference } from '../i18n';
 import {
   checkAgyAuthStatus,
   exportTranscriptMarkdown,
@@ -98,6 +99,7 @@ import {
   listPlugins,
   removeMcpServer,
   resolveAgyLoginArgs,
+  resolvePluginTargetId,
   scanLocalSkills,
   setMcpServerEnabled,
   setPluginEnabled,
@@ -161,6 +163,8 @@ import {
   areSessionMetricsEqual,
   readTranscriptModelCandidates,
   SessionMetricsTracker,
+  type CapturedStepTiming,
+  type EndStreamTurnOptions,
   type SessionMetricsSnapshot,
 } from '../state/session_metrics';
 import {
@@ -208,7 +212,10 @@ import {
   type AttachmentItem,
   type BackgroundJobItem,
   type PlanState,
+  type StepTelemetry,
   type SubagentEntry,
+  type TranscriptTurn,
+  type TurnTelemetry,
 } from '../state/transcript';
 import {
   buildJobLines,
@@ -903,6 +910,10 @@ export class AppController {
   #replayDrainResolve: (() => void) | null = null;
   #replayDrainReject: ((err: Error) => void) | null = null;
   #replayDrainTimer: ReturnType<typeof setTimeout> | undefined = undefined;
+  #pendingLiveTurnTelemetry: {
+    readonly turnIndex: number;
+    readonly summaryIndex?: number;
+  } | null = null;
   #replayDrainMaxTimer: ReturnType<typeof setTimeout> | undefined = undefined;
   #signalHandlers:
     | { sigint: () => void; sigterm: () => void; sighup: () => void }
@@ -2206,6 +2217,7 @@ export class AppController {
       if (terminalBgRecords.length > 0) {
         this.store.transcript.syncTranscriptBackgroundTasks(terminalBgRecords);
       }
+      this.#applyHistoricalTurnTelemetryFromTranscript();
 
       const effectiveAnchor =
         storedAnchorResult.status === 'found'
@@ -2625,13 +2637,30 @@ export class AppController {
             this.#pendingPlanReviewCandidate = artifactCandidate;
           }
         }
-        if (
+        const isNewToolCall = update.sessionUpdate === 'tool_call';
+        const toolCallId =
+          typeof (update as { toolCallId?: unknown }).toolCallId === 'string'
+            ? (update as { toolCallId: string }).toolCallId
+            : undefined;
+        const wasToolPaused = this.#metricsTracker.isToolPaused;
+        const waitingOnTools =
+          this.store.transcript.hasRunningToolsInActiveTurn() ||
           this.store.hasActiveBackgroundTasks() ||
           this.store.isSwarmWorking ||
-          this.#isSwarmCoordinatorWorking() ||
-          toolFinishedInThisUpdate
-        ) {
-          this.#metricsTracker.pauseForTools();
+          this.#isSwarmCoordinatorWorking();
+        if (waitingOnTools || toolFinishedInThisUpdate) {
+          const capturedStep = this.#metricsTracker.pauseForTools({
+            captureStep: isNewToolCall,
+          });
+          if (capturedStep && toolCallId) {
+            this.#recordIntermediateStepTelemetry(capturedStep, toolCallId);
+            void this.#syncSessionMetricsFromTranscript({ reconcileBackground: false });
+          } else if (wasToolPaused && isNewToolCall && toolCallId) {
+            this.#reanchorLatestStepTelemetry(toolCallId);
+          }
+        }
+        if (!waitingOnTools && toolFinishedInThisUpdate) {
+          this.#metricsTracker.markNextStepReady();
         }
         this.#refreshTray(false);
         this.#syncToolWatchTimer();
@@ -3516,6 +3545,11 @@ export class AppController {
       } else {
         await this.#openSwarmBoard('');
       }
+      return;
+    }
+
+    if (name === 'c' && key.alt && !key.ctrl && !key.meta) {
+      await this.#copyUserPrompt();
       return;
     }
 
@@ -5192,6 +5226,9 @@ export class AppController {
       },
       copyLastAssistant: copyByIndex,
       copyLastReply: copyByIndex,
+      copyUserPrompt: async (index?: number) => {
+        await this.#copyUserPrompt(index);
+      },
       newSession: async () => {
         await this.#startNewSession();
       },
@@ -5238,7 +5275,16 @@ export class AppController {
     };
   }
 
+  #clearPendingTurnInteractions(): boolean {
+    const cancelledPerms = this.store.approvals.cancelAll();
+    for (const perm of cancelledPerms) {
+      this.store.transcript.resolvePermissionOnTool(perm.toolCallId, 'cancelled');
+    }
+    return this.store.cancelAllQuestions() > 0;
+  }
+
   #abortStreamingTurn(status: 'cancelled' | 'error', message: string): void {
+    const cancelledQ = this.#clearPendingTurnInteractions();
     const state = this.store.getState();
     this.store.transcript.finishActiveTurn(undefined, status, message, {
       autoCollapseThought: this.store.autoCollapseThought,
@@ -5260,6 +5306,9 @@ export class AppController {
       if (status === 'cancelled' && state.connectionStatus === 'ready') {
         this.osc.setStatusIdle();
       }
+    }
+    if (cancelledQ) {
+      this.syncFocus();
     }
   }
 
@@ -5498,6 +5547,7 @@ export class AppController {
               : [{ type: 'text' as const, text: `${reminderToSend}\n\n` }, ...promptBlocks]
             : promptBlocks;
 
+          this.#metricsTracker.markRequestDispatched();
           const promptPromise = client.prompt({
             sessionId,
             prompt: outboundPrompt,
@@ -5649,6 +5699,7 @@ export class AppController {
             : [{ type: 'text' as const, text: `${reminderToSend}\n\n` }, ...promptBlocks]
           : promptBlocks;
 
+        this.#metricsTracker.markRequestDispatched();
         const result = await client.prompt({
           sessionId,
           prompt: outboundPrompt,
@@ -5814,7 +5865,9 @@ export class AppController {
 
     const wasCancelled = effectiveResult.stopReason === 'cancelled' || this.#turnCancelRequested;
     this.#turnCancelRequested = false;
+    let cancelledQuestions = false;
     if (wasCancelled) {
+      cancelledQuestions = this.#clearPendingTurnInteractions();
       const remainingQueued = this.store.clearQueuedMessages();
       if (remainingQueued.length > 0) {
         this.#restoreQueuedMessagesToEditor(remainingQueued);
@@ -5832,20 +5885,12 @@ export class AppController {
       needSwarmReply ||
       (this.#pendingBackgroundDone && this.#isSwarmCoordinatorWorking());
 
-    const promptOutputTokens =
-      typeof effectiveResult.usage?.outputTokens === 'number' &&
-      Number.isFinite(effectiveResult.usage.outputTokens) &&
-      effectiveResult.usage.outputTokens > 0
-        ? effectiveResult.usage.outputTokens
-        : undefined;
+    const endStreamOptions = this.#extractEndStreamTurnOptions(effectiveResult.usage);
 
     if (!stillBusy) {
-      const endedSnap = this.#metricsTracker.endStreamTurn(
-        promptOutputTokens !== undefined
-          ? { authoritativeOutputTokens: promptOutputTokens }
-          : undefined
-      );
+      const endedSnap = this.#metricsTracker.endStreamTurn(endStreamOptions);
       this.#applySessionMetricsSnapshot(endedSnap);
+      this.#attachCompletedTurnTelemetry(finishedTurn);
       this.#pendingBackgroundDone = false;
       this.#awaitingPostToolWakeup = false;
       this.#backgroundResumeAnchorStepSeq = 0;
@@ -5879,6 +5924,9 @@ export class AppController {
     // Flush final non-streaming frame & settle turns BEFORE emitting OSC 7501 `state=done`
     this.#refreshTray(false);
     this.scheduler.renderNow();
+    if (cancelledQuestions) {
+      this.syncFocus();
+    }
     if (!stillBusy) {
       const toSettle = [...this.#unsettledSteerTurnIndices];
       if (finishedTurn) {
@@ -6473,12 +6521,18 @@ export class AppController {
         terminalToolStatus: 'done',
         terminalTurnStatus: 'done',
       });
+      const settleIdx = finalizedTurn?.index ?? this.#deferredSettleTurnIndex;
+      this.#deferredSettleTurnIndex = null;
       if (this.#metricsTracker.isStreaming) {
         const endedSnap = this.#metricsTracker.endStreamTurn();
         this.#applySessionMetricsSnapshot(endedSnap);
+        const targetTurn =
+          finalizedTurn ??
+          (settleIdx !== null
+            ? this.store.transcript.turns.find(t => t.index === settleIdx)
+            : undefined);
+        this.#attachCompletedTurnTelemetry(targetTurn);
       }
-      const settleIdx = finalizedTurn?.index ?? this.#deferredSettleTurnIndex;
-      this.#deferredSettleTurnIndex = null;
       this.scheduler.renderNow();
       if (settleIdx !== null) {
         this.scheduler.settleTurn(settleIdx);
@@ -7629,20 +7683,24 @@ export class AppController {
     }
   }
 
-  async #togglePlugin(pluginName: string): Promise<void> {
+  async #togglePlugin(pluginId: string): Promise<void> {
     const picker = this.store.getState().picker;
     if (!picker || picker.kind !== 'plugins') return;
-    const target = picker.plugins?.find(p => p.name === pluginName);
+    const allPlugins = picker.plugins ?? [];
+    const target =
+      allPlugins.find(p => resolvePluginTargetId(p, allPlugins) === pluginId) ??
+      allPlugins.find(p => p.name === pluginId);
     if (!target) return;
+    const cliTarget = resolvePluginTargetId(target, allPlugins);
     const nextEnabled = !target.enabled;
-    const res = await setPluginEnabled(this.#resolveAgyBin(), pluginName, nextEnabled, {
+    const res = await setPluginEnabled(this.#resolveAgyBin(), cliTarget, nextEnabled, {
       execCommand: this.#ecosystemRunner,
       cwd: this.store.getState().cwd,
     });
     this.store.pushToast(
       res.ok
-        ? `Plugin "${pluginName}" ${nextEnabled ? 'enabled' : 'disabled'} — reconnect to apply`
-        : res.error ?? `Failed to toggle plugin "${pluginName}"`,
+        ? `Plugin "${cliTarget}" ${nextEnabled ? 'enabled' : 'disabled'} — reconnect to apply`
+        : res.error ?? `Failed to toggle plugin "${cliTarget}"`,
       res.ok ? 'success' : 'error'
     );
     if (res.ok && this.store.getState().picker?.kind === 'plugins') {
@@ -8475,8 +8533,14 @@ export class AppController {
       };
       void this.#saveConfigSafe();
 
-      const label = applied.appliedThoughtLevel
-        ? `${applied.appliedModelId} (${applied.appliedThoughtLevel})`
+      const nextControls = this.store.getState().controls;
+      const effectiveThought =
+        applied.appliedThoughtLevel ??
+        (nextControls.supportsThoughtLevel
+          ? (nextControls.currentThoughtLevel ?? undefined)
+          : undefined);
+      const label = effectiveThought
+        ? `${applied.appliedModelId} (${effectiveThought})`
         : isOrchestratorModelId(applied.appliedModelId)
           ? 'Orchestrator'
           : applied.appliedModelId;
@@ -10957,6 +11021,9 @@ export class AppController {
         !state.activeQuestion
       ) {
         this.osc.setStatusIdle();
+        if (this.#pendingLiveTurnTelemetry) {
+          void this.#syncSessionMetricsFromTranscript({ reconcileBackground: false });
+        }
       }
     }, DONE_TO_IDLE_DELAY_MS);
   }
@@ -11038,12 +11105,18 @@ export class AppController {
           autoCollapseThought: this.store.autoCollapseThought,
           expandAllTools: state.expandAllTools,
         });
+        const settleIdx = finalizedTurn?.index ?? this.#deferredSettleTurnIndex;
+        this.#deferredSettleTurnIndex = null;
         if (this.#metricsTracker.isStreaming) {
           const endedSnap = this.#metricsTracker.endStreamTurn();
           this.#applySessionMetricsSnapshot(endedSnap);
+          const targetTurn =
+            finalizedTurn ??
+            (settleIdx !== null
+              ? this.store.transcript.turns.find(t => t.index === settleIdx)
+              : undefined);
+          this.#attachCompletedTurnTelemetry(targetTurn);
         }
-        const settleIdx = finalizedTurn?.index ?? this.#deferredSettleTurnIndex;
-        this.#deferredSettleTurnIndex = null;
         const toSettle = [...this.#unsettledSteerTurnIndices];
         if (settleIdx !== null) {
           toSettle.push(settleIdx);
@@ -11162,9 +11235,263 @@ export class AppController {
   #bindSessionMetrics(sessionId: string | null, autoSync = true): void {
     this.#metricsTracker.setSession(sessionId);
     this.#lastTpsStoreFlushAt = 0;
+    this.#pendingLiveTurnTelemetry = null;
     this.store.setSessionMetrics(null);
     if (sessionId && autoSync) {
       void this.#syncSessionMetricsFromTranscript();
+    }
+  }
+
+  #extractEndStreamTurnOptions(usage?: UsageInfo): EndStreamTurnOptions | undefined {
+    if (!usage) return undefined;
+    const raw = usage as Record<string, unknown>;
+    const authoritativeOutputTokens =
+      typeof usage.outputTokens === 'number' &&
+      Number.isFinite(usage.outputTokens) &&
+      usage.outputTokens > 0
+        ? usage.outputTokens
+        : undefined;
+    const authoritativeInputTokens =
+      typeof usage.inputTokens === 'number' &&
+      Number.isFinite(usage.inputTokens) &&
+      usage.inputTokens >= 0
+        ? usage.inputTokens
+        : undefined;
+    const rawCache =
+      typeof raw['cachedInputTokens'] === 'number'
+        ? raw['cachedInputTokens']
+        : typeof raw['cacheReadTokens'] === 'number'
+          ? raw['cacheReadTokens']
+          : undefined;
+    const authoritativeCacheReadTokens =
+      rawCache !== undefined && Number.isFinite(rawCache) && rawCache >= 0
+        ? rawCache
+        : undefined;
+
+    let costUsd: number | undefined;
+    if (typeof raw['costUsd'] === 'number' && Number.isFinite(raw['costUsd']) && raw['costUsd'] >= 0) {
+      costUsd = raw['costUsd'];
+    } else if (
+      typeof raw['totalCostUsd'] === 'number' &&
+      Number.isFinite(raw['totalCostUsd']) &&
+      raw['totalCostUsd'] >= 0
+    ) {
+      costUsd = raw['totalCostUsd'];
+    } else if (raw['cost'] && typeof raw['cost'] === 'object' && !Array.isArray(raw['cost'])) {
+      const costObj = raw['cost'] as { amount?: unknown; currency?: unknown };
+      const currency = typeof costObj.currency === 'string' ? costObj.currency.toUpperCase() : '';
+      if (
+        (currency === '' || currency === 'USD') &&
+        typeof costObj.amount === 'number' &&
+        Number.isFinite(costObj.amount) &&
+        costObj.amount >= 0
+      ) {
+        costUsd = costObj.amount;
+      }
+    }
+
+    if (
+      authoritativeOutputTokens === undefined &&
+      authoritativeInputTokens === undefined &&
+      authoritativeCacheReadTokens === undefined &&
+      costUsd === undefined
+    ) {
+      return undefined;
+    }
+
+    return {
+      ...(authoritativeOutputTokens !== undefined ? { authoritativeOutputTokens } : {}),
+      ...(authoritativeInputTokens !== undefined ? { authoritativeInputTokens } : {}),
+      ...(authoritativeCacheReadTokens !== undefined ? { authoritativeCacheReadTokens } : {}),
+      ...(costUsd !== undefined ? { costUsd } : {}),
+    };
+  }
+
+  #attachCompletedTurnTelemetry(turn: TranscriptTurn | undefined): void {
+    if (!turn || turn.status !== 'done') return;
+    const summary = this.#metricsTracker.getLastCompletedTurnSummary();
+    if (!summary) return;
+    const telemetry: TurnTelemetry = {
+      timestampMs: summary.timestampMs,
+      stepInputTokens: summary.stepInputTokens,
+      stepCacheReadTokens: summary.stepCacheReadTokens,
+      stepOutputTokens: summary.stepOutputTokens,
+      turnInputTokens: summary.turnInputTokens,
+      turnCacheReadTokens: summary.turnCacheReadTokens,
+      turnOutputTokens: summary.turnOutputTokens,
+      ...(summary.costUsd !== undefined ? { costUsd: summary.costUsd } : {}),
+      ...(summary.ttftMs !== undefined ? { ttftMs: summary.ttftMs } : {}),
+      ...(summary.lastStepDurationMs !== undefined
+        ? { lastStepDurationMs: summary.lastStepDurationMs }
+        : {}),
+      ...(summary.stepTps !== undefined ? { tps: summary.stepTps } : {}),
+      ...(summary.turnElapsedMs !== undefined ? { turnElapsedMs: summary.turnElapsedMs } : {}),
+      transcriptRecordCount: summary.transcriptRecordCount,
+      sessionOutputBaseline: summary.sessionOutputBaseline,
+    };
+    this.store.transcript.setTurnTelemetry(turn.index, telemetry);
+    this.#pendingLiveTurnTelemetry = {
+      turnIndex: turn.index,
+      ...(summary.transcriptSummaryIndex !== undefined
+        ? { summaryIndex: summary.transcriptSummaryIndex }
+        : {}),
+    };
+  }
+
+  #calibratePendingLiveTurnTelemetry(): boolean {
+    const pending = this.#pendingLiveTurnTelemetry;
+    if (!pending) return false;
+    if (pending.summaryIndex === undefined && this.#metricsTracker.isStreaming) {
+      return false;
+    }
+    const turn = this.store.transcript.turns.find(t => t.index === pending.turnIndex);
+    if (!turn || turn.status !== 'done' || !turn.telemetry) return false;
+
+    const liveSummary = this.#metricsTracker.getLastLiveTurnTokenSummary(pending.summaryIndex);
+    if (!liveSummary || liveSummary.recordCount <= (turn.telemetry.transcriptRecordCount ?? 0)) {
+      return false;
+    }
+
+    let tps = turn.telemetry.tps;
+    if (
+      turn.telemetry.lastStepDurationMs !== undefined &&
+      turn.telemetry.lastStepDurationMs > 100 &&
+      liveSummary.stepOutputTokens > 0
+    ) {
+      const candidate = liveSummary.stepOutputTokens / (turn.telemetry.lastStepDurationMs / 1000);
+      if (Number.isFinite(candidate) && candidate > 0 && candidate <= 50_000) {
+        tps = candidate;
+      }
+    }
+
+    const updated: TurnTelemetry = {
+      timestampMs: liveSummary.lastStepTimestampMs ?? turn.telemetry.timestampMs,
+      stepInputTokens: liveSummary.stepInputTokens,
+      stepCacheReadTokens: liveSummary.stepCacheReadTokens,
+      stepOutputTokens: liveSummary.stepOutputTokens,
+      turnInputTokens: liveSummary.turnInputTokens,
+      turnCacheReadTokens: liveSummary.turnCacheReadTokens,
+      turnOutputTokens: liveSummary.turnOutputTokens,
+      ...(turn.telemetry.costUsd !== undefined ? { costUsd: turn.telemetry.costUsd } : {}),
+      ...(turn.telemetry.ttftMs !== undefined ? { ttftMs: turn.telemetry.ttftMs } : {}),
+      ...(turn.telemetry.lastStepDurationMs !== undefined
+        ? { lastStepDurationMs: turn.telemetry.lastStepDurationMs }
+        : {}),
+      ...(tps !== undefined ? { tps } : {}),
+      ...(turn.telemetry.turnElapsedMs !== undefined
+        ? { turnElapsedMs: turn.telemetry.turnElapsedMs }
+        : {}),
+      transcriptRecordCount: liveSummary.recordCount,
+      ...(turn.telemetry.sessionOutputBaseline !== undefined
+        ? { sessionOutputBaseline: turn.telemetry.sessionOutputBaseline }
+        : {}),
+    };
+    return this.store.transcript.setTurnTelemetry(turn.index, updated);
+  }
+
+  #recordIntermediateStepTelemetry(captured: CapturedStepTiming, anchorToolCallId: string): void {
+    const activeTurn = this.store.transcript.activeTurn;
+    if (!activeTurn) return;
+    const initialStep: StepTelemetry = {
+      stepOrdinal: captured.stepOrdinal,
+      anchorToolCallId,
+      timestampMs: captured.endedAt,
+      stepInputTokens: 0,
+      stepCacheReadTokens: 0,
+      stepOutputTokens: 0,
+      ...(captured.ttftMs !== undefined ? { ttftMs: captured.ttftMs } : {}),
+      stepDurationMs: captured.durationMs,
+      syncedFromTranscript: false,
+    };
+    this.store.transcript.upsertTurnStepTelemetry(activeTurn.index, initialStep);
+    this.#syncLiveStepTelemetries();
+  }
+
+  #reanchorLatestStepTelemetry(anchorToolCallId: string): void {
+    const activeTurn = this.store.transcript.activeTurn;
+    if (!activeTurn) return;
+    this.store.transcript.reanchorLatestTurnStepTelemetry(activeTurn.index, anchorToolCallId);
+  }
+
+  #syncLiveStepTelemetries(): boolean {
+    const targets: Array<{ readonly turn: TranscriptTurn; readonly summaryIndex?: number }> = [];
+    const activeTurn = this.store.transcript.activeTurn;
+    if (activeTurn?.stepTelemetries && activeTurn.stepTelemetries.length > 0) {
+      targets.push({ turn: activeTurn });
+    }
+    const pending = this.#pendingLiveTurnTelemetry;
+    if (
+      pending &&
+      pending.turnIndex !== activeTurn?.index &&
+      (pending.summaryIndex !== undefined || !this.#metricsTracker.isStreaming)
+    ) {
+      const pendingTurn = this.store.transcript.turns.find(t => t.index === pending.turnIndex);
+      if (pendingTurn?.stepTelemetries && pendingTurn.stepTelemetries.length > 0) {
+        targets.push({ turn: pendingTurn, summaryIndex: pending.summaryIndex });
+      }
+    }
+    if (targets.length === 0) return false;
+
+    let changed = false;
+    for (const target of targets) {
+      const records = this.#metricsTracker.getLiveTurnStepTokenRecords(target.summaryIndex);
+      if (records.length === 0) continue;
+      for (const step of target.turn.stepTelemetries ?? []) {
+        if (step.syncedFromTranscript) continue;
+        const rec = records[step.stepOrdinal];
+        if (!rec) continue;
+        let tps = step.tps;
+        if (step.stepDurationMs !== undefined && step.stepDurationMs > 100 && rec.outputTokens > 0) {
+          const candidate = rec.outputTokens / (step.stepDurationMs / 1000);
+          if (Number.isFinite(candidate) && candidate > 0 && candidate <= 50_000) {
+            tps = candidate;
+          }
+        }
+        const updated: StepTelemetry = {
+          stepOrdinal: step.stepOrdinal,
+          anchorToolCallId: step.anchorToolCallId,
+          timestampMs: rec.timestampMs ?? step.timestampMs,
+          stepInputTokens: rec.inputTokens,
+          stepCacheReadTokens: rec.cacheReadTokens,
+          stepOutputTokens: rec.outputTokens,
+          ...(step.ttftMs !== undefined ? { ttftMs: step.ttftMs } : {}),
+          ...(step.stepDurationMs !== undefined ? { stepDurationMs: step.stepDurationMs } : {}),
+          ...(tps !== undefined ? { tps } : {}),
+          syncedFromTranscript: true,
+        };
+        if (this.store.transcript.upsertTurnStepTelemetry(target.turn.index, updated)) {
+          changed = true;
+        }
+      }
+    }
+    return changed;
+  }
+
+  #applyHistoricalTurnTelemetryFromTranscript(): void {
+    if (this.#metricsTracker.isTranscriptHeadTruncated()) return;
+    const summaries = this.#metricsTracker.getTurnTokenSummaries();
+    const replayedUserTurns = this.store.transcript.turns.filter(
+      t => t.replayed && t.user !== undefined
+    );
+    if (summaries.length === 0 || summaries.length !== replayedUserTurns.length) {
+      return;
+    }
+    for (let i = 0; i < summaries.length; i++) {
+      const summary = summaries[i]!;
+      const turn = replayedUserTurns[i]!;
+      const totalTokens =
+        summary.turnInputTokens + summary.turnCacheReadTokens + summary.turnOutputTokens;
+      if (summary.recordCount <= 0 || totalTokens <= 0) continue;
+      this.store.transcript.setTurnTelemetry(turn.index, {
+        timestampMs: summary.lastStepTimestampMs ?? turn.createdAt,
+        stepInputTokens: summary.stepInputTokens,
+        stepCacheReadTokens: summary.stepCacheReadTokens,
+        stepOutputTokens: summary.stepOutputTokens,
+        turnInputTokens: summary.turnInputTokens,
+        turnCacheReadTokens: summary.turnCacheReadTokens,
+        turnOutputTokens: summary.turnOutputTokens,
+        transcriptRecordCount: summary.recordCount,
+      });
     }
   }
 
@@ -11195,6 +11522,12 @@ export class AppController {
       this.#backgroundWaitLastProgressAt = this.#now();
     }
     let dirty = this.#applySessionMetricsSnapshot(snap);
+    if (this.#calibratePendingLiveTurnTelemetry()) {
+      dirty = true;
+    }
+    if (this.#syncLiveStepTelemetries()) {
+      dirty = true;
+    }
     const checkpoint = this.#metricsTracker.getLatestCheckpoint();
     if (checkpoint && this.store.transcript.applyTranscriptCompactionCheckpoint(checkpoint)) {
       dirty = true;
@@ -11371,7 +11704,10 @@ export class AppController {
       }
       this.scheduler.renderNow();
       if (selectedKey) {
-        const all = getAllVisibleGitFiles(snapshot);
+        const all = getAllVisibleGitFiles(
+          snapshot,
+          this.store.getState().gitOverlay?.filterQuery ?? '',
+        );
         const file = all.find(f => gitFileKey(f.area, f.path) === selectedKey);
         if (file) {
           await this.#loadGitOverlayDiff(file);
@@ -11424,7 +11760,7 @@ export class AppController {
 
   async #stepGitOverlayFile(delta: -1 | 1): Promise<void> {
     const git = this.store.getState().gitOverlay;
-    const files = getAllVisibleGitFiles(git?.snapshot ?? null);
+    const files = getAllVisibleGitFiles(git?.snapshot ?? null, git?.filterQuery ?? '');
     if (!git || files.length === 0) return;
     const curIdx = git.selectedFileKey
       ? files.findIndex(f => gitFileKey(f.area, f.path) === git.selectedFileKey)
@@ -11437,6 +11773,21 @@ export class AppController {
     }
   }
 
+  async #updateGitFilterQuery(nextQuery: string): Promise<void> {
+    const git = this.store.getState().gitOverlay;
+    if (!git || git.filterQuery === nextQuery) return;
+    const { nextKey, changed } = this.store.setGitFilterQuery(nextQuery);
+    this.scheduler.renderNow();
+    const latestGit = this.store.getState().gitOverlay;
+    if (nextKey && (changed || (!latestGit?.diff && !latestGit?.diffLoading))) {
+      const files = getAllVisibleGitFiles(latestGit?.snapshot ?? null, nextQuery);
+      const file = files.find(f => gitFileKey(f.area, f.path) === nextKey);
+      if (file) {
+        await this.#loadGitOverlayDiff(file);
+      }
+    }
+  }
+
   async #setGitOverlayViewMode(mode: GitDiffViewMode): Promise<void> {
     const git = this.store.getState().gitOverlay;
     if (!git || git.viewMode === mode) return;
@@ -11444,7 +11795,7 @@ export class AppController {
     this.store.setGitViewMode(mode);
     this.scheduler.renderNow();
     if (needReload && git.selectedFileKey) {
-      const files = getAllVisibleGitFiles(git.snapshot);
+      const files = getAllVisibleGitFiles(git.snapshot, git.filterQuery);
       const cur = files.find(f => gitFileKey(f.area, f.path) === git.selectedFileKey);
       if (cur) {
         await this.#loadGitOverlayDiff(cur);
@@ -11558,6 +11909,27 @@ export class AppController {
     if (!git) return;
     const name = key.name.toLowerCase();
 
+    // When editing filter input
+    if (git.focusedField === 'filter') {
+      if (name === 'escape' || name === 'enter') {
+        this.store.setGitFocusedField(null);
+        this.scheduler.renderNow();
+        this.syncFocus();
+        return;
+      }
+      if (name === 'backspace') {
+        if (git.filterQuery.length > 0) {
+          const prev = prevCodePointOffset(git.filterQuery, git.filterQuery.length);
+          await this.#updateGitFilterQuery(git.filterQuery.slice(0, prev));
+        }
+        return;
+      }
+      if (key.text && !key.ctrl && !key.alt && !key.meta) {
+        await this.#updateGitFilterQuery(git.filterQuery + key.text.replace(/\r?\n/g, ' '));
+      }
+      return;
+    }
+
     // When editing commit Summary / Description field
     if (git.focusedField !== null) {
       if (name === 'escape') {
@@ -11614,8 +11986,26 @@ export class AppController {
     }
 
     // Navigation mode inside Git UI
-    if (name === 'escape' || (name === 'q' && !key.ctrl && !key.alt && !key.meta)) {
+    if (name === 'escape') {
+      if (git.filterQuery.trim().length > 0) {
+        await this.#updateGitFilterQuery('');
+        return;
+      }
       this.#closeGitOverlay();
+      return;
+    }
+    if (name === 'q' && !key.ctrl && !key.alt && !key.meta) {
+      this.#closeGitOverlay();
+      return;
+    }
+    if (key.text === '/' && !key.ctrl && !key.alt && !key.meta) {
+      this.store.setGitFocusedField('filter');
+      this.scheduler.renderNow();
+      this.syncFocus();
+      return;
+    }
+    if (name === 'n' && !key.ctrl && !key.alt && !key.meta) {
+      await this.#stepGitOverlayFile(key.shift || key.text === 'N' ? -1 : 1);
       return;
     }
     if (name === 'up' || name === 'k' || key.text === '[') {
@@ -11627,7 +12017,7 @@ export class AppController {
       return;
     }
     if ((name === 'space' || name === 's') && !key.ctrl && !key.alt && !key.meta) {
-      const files = getAllVisibleGitFiles(git.snapshot);
+      const files = getAllVisibleGitFiles(git.snapshot, git.filterQuery);
       const cur = git.selectedFileKey
         ? files.find(f => gitFileKey(f.area, f.path) === git.selectedFileKey)
         : undefined;
@@ -11711,6 +12101,23 @@ export class AppController {
       { ttl: 2000 }
     );
     this.scheduler.renderNow();
+  }
+
+  async #copyUserPrompt(index?: number): Promise<void> {
+    const tr = createTranslator(this.store.getState().locale);
+    const userTurns = this.store.transcript.turns.filter(t =>
+      Boolean(t.user?.text && t.user.text.trim().length > 0),
+    );
+    if (userTurns.length === 0) {
+      this.store.pushToast(tr('toast.noPromptToCopy'), 'info', { ttl: 1800 });
+      this.scheduler.renderNow();
+      return;
+    }
+    const idx = index && index >= 1 ? Math.trunc(index) : 1;
+    const clampedOffset = Math.min(userTurns.length, idx);
+    const targetTurn = userTurns[userTurns.length - clampedOffset];
+    const promptText = targetTurn?.user?.text ?? '';
+    await this.#copyTextWithToast(promptText, tr('toast.copiedPrompt'));
   }
 
   // -------------------------------------------------------------------------
@@ -12587,6 +12994,18 @@ export class AppController {
             this.store.setGitFocusedField(field);
             this.scheduler.renderNow();
             this.syncFocus();
+          },
+          onFilterEdit: ev => {
+            const git = this.store.getState().gitOverlay;
+            if (!git) return;
+            const prev = git.filterQuery;
+            if (ev.len !== prev.length) return;
+            const next = prev.slice(0, ev.from) + ev.text.replace(/\r?\n/g, ' ') + prev.slice(ev.to);
+            void this.#updateGitFilterQuery(next);
+          },
+          onFilterUndo: () => {},
+          onClearFilter: () => {
+            void this.#updateGitFilterQuery('');
           },
           onSummaryEdit: ev => {
             const git = this.store.getState().gitOverlay;

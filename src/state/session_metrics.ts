@@ -139,6 +139,55 @@ function normalizePositiveIntOption(value: number | undefined, fallback: number)
 export interface EndStreamTurnOptions {
   /** Authoritative single-turn output tokens reported by ACP `session/prompt` result. */
   readonly authoritativeOutputTokens?: number;
+  /** Authoritative single-turn uncached input tokens reported by ACP `session/prompt` result. */
+  readonly authoritativeInputTokens?: number;
+  /** Authoritative single-turn cache-read tokens reported by ACP `session/prompt` result. */
+  readonly authoritativeCacheReadTokens?: number;
+  /** Optional single-turn USD cost reported by ACP `usage.cost`. */
+  readonly costUsd?: number;
+}
+
+export interface TranscriptTurnTokenSummary {
+  readonly turnInputTokens: number;
+  readonly turnCacheReadTokens: number;
+  readonly turnOutputTokens: number;
+  readonly stepInputTokens: number;
+  readonly stepCacheReadTokens: number;
+  readonly stepOutputTokens: number;
+  readonly lastStepTimestampMs?: number;
+  readonly recordCount: number;
+}
+
+export interface LiveStreamTurnSummary {
+  readonly timestampMs: number;
+  readonly turnElapsedMs?: number;
+  readonly ttftMs?: number;
+  readonly lastStepDurationMs?: number;
+  readonly stepTps?: number;
+  readonly stepInputTokens: number;
+  readonly stepCacheReadTokens: number;
+  readonly stepOutputTokens: number;
+  readonly turnInputTokens: number;
+  readonly turnCacheReadTokens: number;
+  readonly turnOutputTokens: number;
+  readonly transcriptRecordCount: number;
+  readonly transcriptSummaryIndex?: number;
+  readonly sessionOutputBaseline: number;
+  readonly costUsd?: number;
+}
+
+export interface TranscriptStepTokenRecord {
+  readonly inputTokens: number;
+  readonly cacheReadTokens: number;
+  readonly outputTokens: number;
+  readonly timestampMs?: number;
+}
+
+export interface CapturedStepTiming {
+  readonly stepOrdinal: number;
+  readonly endedAt: number;
+  readonly ttftMs?: number;
+  readonly durationMs: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -276,6 +325,7 @@ interface ParsedTokenRecord {
   readonly cacheReadTokens: number;
   readonly outputTokens: number;
   readonly isCheckpoint: boolean;
+  readonly createdAtMs?: number;
 }
 
 interface ParsedTranscriptLine {
@@ -616,12 +666,14 @@ function parseTranscriptLine(line: string): ParsedTranscriptLine | null {
     fields.cacheRead !== undefined ||
     fields.output !== undefined;
 
+  const createdAtMs = hasTokens ? parseTranscriptTimestampMs(raw) : undefined;
   const tokens: ParsedTokenRecord | null = hasTokens
     ? {
         uncachedInputTokens: fields.input ?? 0,
         cacheReadTokens: fields.cacheRead ?? 0,
         outputTokens: fields.output ?? 0,
         isCheckpoint: recordType === 'CHECKPOINT',
+        ...(createdAtMs !== undefined ? { createdAtMs } : {}),
       }
     : null;
 
@@ -1118,6 +1170,39 @@ export class SessionMetricsTracker {
   private _currentTps: number | null = null;
   private _isStreamingTps = false;
 
+  // Per-turn transcript summaries & per-step latency telemetry
+  private _truncatedHead = false;
+  private _transcriptTurnSummaries: Array<{
+    turnInputTokens: number;
+    turnCacheReadTokens: number;
+    turnOutputTokens: number;
+    stepInputTokens: number;
+    stepCacheReadTokens: number;
+    stepOutputTokens: number;
+    lastStepTimestampMs?: number;
+    recordCount: number;
+  }> = [];
+  private _turnStartUncachedInputTokens = 0;
+  private _turnStartCacheReadTokens = 0;
+  private _turnDispatchedAt: number | null = null;
+  private _stepStartTime: number | null = null;
+  private _stepFirstOutputTime: number | null = null;
+  private _stepEstimatedTokens = 0;
+  private _toolPaused = false;
+  private _hadToolPauseInTurn = false;
+  private _liveTurnTranscriptIndex: number | null = null;
+  private _liveFallbackStep: {
+    stepInputTokens: number;
+    stepCacheReadTokens: number;
+    stepOutputTokens: number;
+    timestampMs?: number;
+    recordCount: number;
+  } | null = null;
+  private _transcriptTurnSteps: TranscriptStepTokenRecord[][] = [];
+  private _liveFallbackSteps: TranscriptStepTokenRecord[] = [];
+  private _completedStepCount = 0;
+  private _lastCompletedTurnSummary: LiveStreamTurnSummary | null = null;
+
   constructor(options: SessionMetricsTrackerOptions = {}) {
     this._now = options.now ?? (() => Date.now());
     this._maxSyncBytes = normalizePositiveIntOption(options.maxSyncBytes, DEFAULT_MAX_SYNC_BYTES);
@@ -1225,14 +1310,104 @@ export class SessionMetricsTracker {
     this._pendingCalibration = null;
     this._currentTps = null;
     this._isStreamingTps = false;
+
+    this._truncatedHead = false;
+    this._transcriptTurnSummaries = [];
+    this._turnStartUncachedInputTokens = 0;
+    this._turnStartCacheReadTokens = 0;
+    this._turnDispatchedAt = null;
+    this._stepStartTime = null;
+    this._stepFirstOutputTime = null;
+    this._stepEstimatedTokens = 0;
+    this._toolPaused = false;
+    this._hadToolPauseInTurn = false;
+    this._liveTurnTranscriptIndex = null;
+    this._liveFallbackStep = null;
+    this._transcriptTurnSteps = [];
+    this._liveFallbackSteps = [];
+    this._completedStepCount = 0;
+    this._lastCompletedTurnSummary = null;
   }
 
   get isStreaming(): boolean {
     return this._streaming;
   }
 
+  get isToolPaused(): boolean {
+    return this._toolPaused;
+  }
+
   get hasTranscriptData(): boolean {
     return this._hasTranscriptData;
+  }
+
+  isTranscriptHeadTruncated(): boolean {
+    return this._truncatedHead;
+  }
+
+  getTurnTokenSummaries(): readonly TranscriptTurnTokenSummary[] {
+    return this._transcriptTurnSummaries;
+  }
+
+  getLastCompletedTurnSummary(): LiveStreamTurnSummary | null {
+    return this._lastCompletedTurnSummary;
+  }
+
+  /**
+   * Returns the latest transcript-backed step/turn token summary for the most recent
+   * (or currently active) live turn, supporting post-turn calibration once delayed
+   * `PLANNER_RESPONSE` lines flush to `transcript.jsonl`.
+   */
+  getLastLiveTurnTokenSummary(summaryIndex?: number): TranscriptTurnTokenSummary | null {
+    if (
+      summaryIndex !== undefined &&
+      summaryIndex >= 0 &&
+      summaryIndex < this._transcriptTurnSummaries.length
+    ) {
+      return this._transcriptTurnSummaries[summaryIndex] ?? null;
+    }
+    if (
+      this._liveTurnTranscriptIndex !== null &&
+      this._transcriptTurnSummaries.length > this._liveTurnTranscriptIndex
+    ) {
+      return this._transcriptTurnSummaries[this._transcriptTurnSummaries.length - 1] ?? null;
+    }
+    if (this._liveFallbackStep && this._liveFallbackStep.recordCount > 0) {
+      return {
+        turnInputTokens: Math.max(0, this._totalUncachedInputTokens - this._turnStartUncachedInputTokens),
+        turnCacheReadTokens: Math.max(0, this._totalCacheReadTokens - this._turnStartCacheReadTokens),
+        turnOutputTokens: Math.max(0, this._totalOutputTokens - this._turnStartOutputTokens),
+        stepInputTokens: this._liveFallbackStep.stepInputTokens,
+        stepCacheReadTokens: this._liveFallbackStep.stepCacheReadTokens,
+        stepOutputTokens: this._liveFallbackStep.stepOutputTokens,
+        ...(this._liveFallbackStep.timestampMs !== undefined
+          ? { lastStepTimestampMs: this._liveFallbackStep.timestampMs }
+          : {}),
+        recordCount: this._liveFallbackStep.recordCount,
+      };
+    }
+    return null;
+  }
+
+  /**
+   * Returns the ordered per-request `PLANNER_RESPONSE` token records for the active
+   * (or specified) turn, enabling step-by-step intermediate usage attribution.
+   */
+  getLiveTurnStepTokenRecords(summaryIndex?: number): readonly TranscriptStepTokenRecord[] {
+    if (
+      summaryIndex !== undefined &&
+      summaryIndex >= 0 &&
+      summaryIndex < this._transcriptTurnSteps.length
+    ) {
+      return this._transcriptTurnSteps[summaryIndex] ?? [];
+    }
+    if (
+      this._liveTurnTranscriptIndex !== null &&
+      this._transcriptTurnSteps.length > this._liveTurnTranscriptIndex
+    ) {
+      return this._transcriptTurnSteps[this._transcriptTurnSteps.length - 1] ?? [];
+    }
+    return this._liveFallbackSteps;
   }
 
   getLatestCheckpoint(): TranscriptCompactionCheckpoint | null {
@@ -1309,23 +1484,87 @@ export class SessionMetricsTracker {
     this._segmentStartTime = now;
     this._toolWaitPausedAt = null;
     this._accumulatedToolWaitMs = 0;
+    this._turnStartUncachedInputTokens = this._totalUncachedInputTokens;
+    this._turnStartCacheReadTokens = this._totalCacheReadTokens;
     this._turnStartOutputTokens = this._totalOutputTokens;
     this._turnEstimatedTokens = 0;
     this._samples = [];
     this._pendingCalibration = null;
     this._isStreamingTps = false;
+
+    this._turnDispatchedAt = now;
+    this._stepStartTime = now;
+    this._stepFirstOutputTime = null;
+    this._stepEstimatedTokens = 0;
+    this._toolPaused = false;
+    this._hadToolPauseInTurn = false;
+    this._liveTurnTranscriptIndex = this._transcriptTurnSummaries.length;
+    this._liveFallbackStep = null;
+    this._liveFallbackSteps = [];
+    this._completedStepCount = 0;
+    this._lastCompletedTurnSummary = null;
+  }
+
+  /**
+   * Align request/step dispatch start right before `client.prompt()` is sent
+   * so pre-dispatch attachment preparation does not inflate TTFT or turn elapsed time.
+   */
+  markRequestDispatched(): void {
+    if (!this._streaming) return;
+    const now = this._now();
+    this._turnDispatchedAt = now;
+    if (!this._toolPaused && this._stepFirstOutputTime === null) {
+      this._turnStartTime = now;
+      this._segmentStartTime = now;
+      this._stepStartTime = now;
+      this._samples = [];
+    }
   }
 
   /**
    * Pause active generation timing while tool calls are executing so tool wait
    * latency neither drags down turn TPS nor distorts the sliding window.
    */
-  pauseForTools(): void {
-    if (!this._streaming) return;
-    if (this._toolWaitPausedAt === null) {
-      this._toolWaitPausedAt = this._now();
+  pauseForTools(options?: { readonly captureStep?: boolean }): CapturedStepTiming | null {
+    if (!this._streaming) return null;
+    const now = this._now();
+    let captured: CapturedStepTiming | null = null;
+    if (!this._toolPaused && options?.captureStep !== false && this._stepStartTime !== null) {
+      const durationMs = Math.max(0, now - this._stepStartTime);
+      const ttftMs =
+        this._stepFirstOutputTime !== null
+          ? Math.max(0, this._stepFirstOutputTime - this._stepStartTime)
+          : undefined;
+      captured = {
+        stepOrdinal: this._completedStepCount,
+        endedAt: now,
+        durationMs,
+        ...(ttftMs !== undefined ? { ttftMs } : {}),
+      };
+      this._completedStepCount += 1;
     }
+    if (this._toolWaitPausedAt === null) {
+      this._toolWaitPausedAt = now;
+    }
+    this._toolPaused = true;
+    this._hadToolPauseInTurn = true;
     this._samples = [];
+    return captured;
+  }
+
+  /**
+   * Mark that tools have finished and the next LLM step request is now in flight,
+   * resetting per-step TTFT/duration clocks without ending legacy `_toolWaitPausedAt`
+   * tool-wait exclusion for `currentTps`.
+   */
+  markNextStepReady(): void {
+    if (!this._streaming) return;
+    const now = this._now();
+    this._toolPaused = false;
+    this._hadToolPauseInTurn = true;
+    this._stepStartTime = now;
+    this._stepFirstOutputTime = null;
+    this._stepEstimatedTokens = 0;
   }
 
   /**
@@ -1339,6 +1578,12 @@ export class SessionMetricsTracker {
     this._toolWaitPausedAt = null;
     this._segmentStartTime = now;
     this._samples = [];
+    if (this._toolPaused) {
+      this._toolPaused = false;
+      this._stepStartTime = now;
+      this._stepFirstOutputTime = null;
+      this._stepEstimatedTokens = 0;
+    }
   }
 
   /**
@@ -1356,10 +1601,23 @@ export class SessionMetricsTracker {
       this._segmentStartTime = now;
       this._toolWaitPausedAt = null;
       this._accumulatedToolWaitMs = 0;
+      this._turnStartUncachedInputTokens = this._totalUncachedInputTokens;
+      this._turnStartCacheReadTokens = this._totalCacheReadTokens;
       this._turnStartOutputTokens = this._totalOutputTokens;
       this._turnEstimatedTokens = 0;
       this._samples = [];
       this._pendingCalibration = null;
+      this._turnDispatchedAt = now;
+      this._stepStartTime = now;
+      this._stepFirstOutputTime = null;
+      this._stepEstimatedTokens = 0;
+      this._toolPaused = false;
+      this._hadToolPauseInTurn = false;
+      this._liveTurnTranscriptIndex = this._transcriptTurnSummaries.length;
+      this._liveFallbackStep = null;
+      this._liveFallbackSteps = [];
+      this._completedStepCount = 0;
+      this._lastCompletedTurnSummary = null;
     } else if (this._toolWaitPausedAt !== null) {
       this.resumeAfterTools();
     }
@@ -1367,6 +1625,10 @@ export class SessionMetricsTracker {
     const estTokens = estimateTextTokens(deltaText);
     if (estTokens <= 0) return this.getSnapshot();
 
+    if (this._stepFirstOutputTime === null) {
+      this._stepFirstOutputTime = now;
+    }
+    this._stepEstimatedTokens += estTokens;
     this._turnEstimatedTokens += estTokens;
     this._samples.push({ ts: now, tokens: estTokens });
 
@@ -1419,10 +1681,12 @@ export class SessionMetricsTracker {
   endStreamTurn(options?: EndStreamTurnOptions): SessionMetricsSnapshot {
     if (!this._streaming) {
       this._isStreamingTps = false;
+      this._lastCompletedTurnSummary = null;
       return this.getSnapshot();
     }
 
     const now = this._now();
+    const wasPausedAtEnd = this._toolPaused || this._toolWaitPausedAt !== null;
     if (this._toolWaitPausedAt !== null) {
       this._accumulatedToolWaitMs += Math.max(0, now - this._toolWaitPausedAt);
       this._toolWaitPausedAt = null;
@@ -1433,6 +1697,17 @@ export class SessionMetricsTracker {
     const activeGenMs = Math.max(0, totalElapsedMs - this._accumulatedToolWaitMs);
     const durationMs = activeGenMs >= MIN_STREAM_DURATION_MS ? activeGenMs : totalElapsedMs;
 
+    const turnElapsedMs =
+      this._turnDispatchedAt !== null ? Math.max(0, now - this._turnDispatchedAt) : undefined;
+    const hasStepOutputTiming =
+      !wasPausedAtEnd && this._stepStartTime !== null && this._stepFirstOutputTime !== null;
+    const ttftMs = hasStepOutputTiming
+      ? Math.max(0, this._stepFirstOutputTime! - this._stepStartTime!)
+      : undefined;
+    const lastStepDurationMs = hasStepOutputTiming
+      ? Math.max(0, now - this._stepStartTime!)
+      : undefined;
+
     this._streaming = false;
     this._implicitStream = false;
     this._isStreamingTps = false;
@@ -1440,6 +1715,97 @@ export class SessionMetricsTracker {
     const authOut = options?.authoritativeOutputTokens;
     const hasAuthoritativeOut =
       typeof authOut === 'number' && Number.isFinite(authOut) && authOut > 0;
+    const authIn = options?.authoritativeInputTokens;
+    const hasAuthoritativeIn =
+      typeof authIn === 'number' && Number.isFinite(authIn) && authIn >= 0;
+    const authCache = options?.authoritativeCacheReadTokens;
+    const hasAuthoritativeCache =
+      typeof authCache === 'number' && Number.isFinite(authCache) && authCache >= 0;
+    const costUsd =
+      typeof options?.costUsd === 'number' && Number.isFinite(options.costUsd) && options.costUsd >= 0
+        ? options.costUsd
+        : undefined;
+
+    const transcriptSummary =
+      this._liveTurnTranscriptIndex !== null &&
+      this._transcriptTurnSummaries.length > this._liveTurnTranscriptIndex
+        ? this._transcriptTurnSummaries[this._transcriptTurnSummaries.length - 1]
+        : undefined;
+    const transcriptSummaryIndex =
+      this._liveTurnTranscriptIndex !== null &&
+      this._transcriptTurnSummaries.length > this._liveTurnTranscriptIndex
+        ? this._transcriptTurnSummaries.length - 1
+        : undefined;
+
+    let stepInputTokens = 0;
+    let stepCacheReadTokens = 0;
+    let stepOutputTokens = 0;
+    let turnInputTokens = 0;
+    let turnCacheReadTokens = 0;
+    let turnOutputTokens = 0;
+    let timestampMs = now;
+    let transcriptRecordCount = 0;
+
+    if (transcriptSummary && transcriptSummary.recordCount > 0) {
+      stepInputTokens = transcriptSummary.stepInputTokens;
+      stepCacheReadTokens = transcriptSummary.stepCacheReadTokens;
+      stepOutputTokens = transcriptSummary.stepOutputTokens;
+      turnInputTokens = transcriptSummary.turnInputTokens;
+      turnCacheReadTokens = transcriptSummary.turnCacheReadTokens;
+      turnOutputTokens = transcriptSummary.turnOutputTokens;
+      timestampMs = transcriptSummary.lastStepTimestampMs ?? now;
+      transcriptRecordCount = transcriptSummary.recordCount;
+    } else if (this._liveFallbackStep && this._liveFallbackStep.recordCount > 0) {
+      stepInputTokens = this._liveFallbackStep.stepInputTokens;
+      stepCacheReadTokens = this._liveFallbackStep.stepCacheReadTokens;
+      stepOutputTokens = this._liveFallbackStep.stepOutputTokens;
+      turnInputTokens = Math.max(0, this._totalUncachedInputTokens - this._turnStartUncachedInputTokens);
+      turnCacheReadTokens = Math.max(0, this._totalCacheReadTokens - this._turnStartCacheReadTokens);
+      turnOutputTokens = Math.max(0, this._totalOutputTokens - this._turnStartOutputTokens);
+      timestampMs = this._liveFallbackStep.timestampMs ?? now;
+      transcriptRecordCount = this._liveFallbackStep.recordCount;
+    } else {
+      const fallbackOut = hasAuthoritativeOut ? authOut! : this._turnEstimatedTokens;
+      const fallbackIn = hasAuthoritativeIn ? authIn! : 0;
+      const fallbackCache = hasAuthoritativeCache ? authCache! : 0;
+      turnInputTokens = fallbackIn;
+      turnCacheReadTokens = fallbackCache;
+      turnOutputTokens = fallbackOut;
+      stepInputTokens = fallbackIn;
+      stepCacheReadTokens = fallbackCache;
+      stepOutputTokens = !this._hadToolPauseInTurn
+        ? fallbackOut
+        : this._stepEstimatedTokens > 0
+          ? this._stepEstimatedTokens
+          : fallbackOut;
+    }
+
+    const rawStepTps =
+      lastStepDurationMs !== undefined && lastStepDurationMs > 100 && stepOutputTokens > 0
+        ? stepOutputTokens / (lastStepDurationMs / 1000)
+        : undefined;
+    const stepTps =
+      rawStepTps !== undefined && Number.isFinite(rawStepTps) && rawStepTps <= MAX_REASONABLE_TPS
+        ? rawStepTps
+        : undefined;
+
+    this._lastCompletedTurnSummary = {
+      timestampMs,
+      ...(turnElapsedMs !== undefined ? { turnElapsedMs } : {}),
+      ...(ttftMs !== undefined ? { ttftMs } : {}),
+      ...(lastStepDurationMs !== undefined ? { lastStepDurationMs } : {}),
+      ...(stepTps !== undefined ? { stepTps } : {}),
+      stepInputTokens,
+      stepCacheReadTokens,
+      stepOutputTokens,
+      turnInputTokens,
+      turnCacheReadTokens,
+      turnOutputTokens,
+      transcriptRecordCount,
+      ...(transcriptSummaryIndex !== undefined ? { transcriptSummaryIndex } : {}),
+      sessionOutputBaseline: this._turnStartOutputTokens,
+      ...(costUsd !== undefined ? { costUsd } : {}),
+    };
 
     if (durationMs >= MIN_STREAM_DURATION_MS) {
       if (hasAuthoritativeOut) {
@@ -1475,6 +1841,12 @@ export class SessionMetricsTracker {
 
     this._turnStartTime = null;
     this._segmentStartTime = null;
+    this._turnDispatchedAt = null;
+    this._stepStartTime = null;
+    this._stepFirstOutputTime = null;
+    this._stepEstimatedTokens = 0;
+    this._toolPaused = false;
+    this._hadToolPauseInTurn = false;
     this._accumulatedToolWaitMs = 0;
     this._samples = [];
     return this.getSnapshot();
@@ -1554,6 +1926,11 @@ export class SessionMetricsTracker {
       this._activityStepSeq = 0;
       this._latestTurnActivity = null;
       this._pendingCalibration = null;
+      this._truncatedHead = false;
+      this._transcriptTurnSummaries = [];
+      this._transcriptTurnSteps = [];
+      this._liveFallbackStep = null;
+      this._liveFallbackSteps = [];
     }
 
     let readFromOffset = this._byteOffset;
@@ -1574,6 +1951,9 @@ export class SessionMetricsTracker {
       this._skippingOversizedLine = false;
       this._discardPartialFirstLine = readFromOffset > 0;
       this._atStartOfFile = readFromOffset === 0;
+      if (readFromOffset > 0) {
+        this._truncatedHead = true;
+      }
     }
 
     let hadNonCheckpointOutputDelta = false;
@@ -1678,21 +2058,78 @@ export class SessionMetricsTracker {
       const parsed = parseTranscriptLine(line);
       if (!parsed) return;
       this._hasTranscriptData = true;
+      if (parsed.explicitUserInput) {
+        this._explicitUserInputCount += 1;
+        this._lastExplicitUserInputWasCompact = parsed.explicitUserInput.isCompactCommand;
+        this._turnToolCallsSinceUserInput = 0;
+        this._turnAssistantResponsesSinceUserInput = 0;
+        this._transcriptTurnSummaries.push({
+          turnInputTokens: 0,
+          turnCacheReadTokens: 0,
+          turnOutputTokens: 0,
+          stepInputTokens: 0,
+          stepCacheReadTokens: 0,
+          stepOutputTokens: 0,
+          recordCount: 0,
+        });
+        this._transcriptTurnSteps.push([]);
+      }
       if (parsed.tokens) {
         this._totalUncachedInputTokens += parsed.tokens.uncachedInputTokens;
         this._totalCacheReadTokens += parsed.tokens.cacheReadTokens;
         this._totalOutputTokens += parsed.tokens.outputTokens;
         this._responseCount += 1;
         addedResponses += 1;
-        if (!parsed.tokens.isCheckpoint && parsed.tokens.outputTokens > 0) {
-          sawNonCheckpointOutputDelta = true;
+        if (!parsed.tokens.isCheckpoint) {
+          if (parsed.tokens.outputTokens > 0) {
+            sawNonCheckpointOutputDelta = true;
+          }
+          const stepRecord: TranscriptStepTokenRecord = {
+            inputTokens: parsed.tokens.uncachedInputTokens,
+            cacheReadTokens: parsed.tokens.cacheReadTokens,
+            outputTokens: parsed.tokens.outputTokens,
+            ...(parsed.tokens.createdAtMs !== undefined
+              ? { timestampMs: parsed.tokens.createdAtMs }
+              : {}),
+          };
+          if (this._transcriptTurnSteps.length > 0) {
+            this._transcriptTurnSteps[this._transcriptTurnSteps.length - 1]!.push(stepRecord);
+          }
+          this._liveFallbackSteps.push(stepRecord);
+          if (this._transcriptTurnSummaries.length > 0) {
+            const turnSummary =
+              this._transcriptTurnSummaries[this._transcriptTurnSummaries.length - 1]!;
+            turnSummary.turnInputTokens += parsed.tokens.uncachedInputTokens;
+            turnSummary.turnCacheReadTokens += parsed.tokens.cacheReadTokens;
+            turnSummary.turnOutputTokens += parsed.tokens.outputTokens;
+            turnSummary.stepInputTokens = parsed.tokens.uncachedInputTokens;
+            turnSummary.stepCacheReadTokens = parsed.tokens.cacheReadTokens;
+            turnSummary.stepOutputTokens = parsed.tokens.outputTokens;
+            if (parsed.tokens.createdAtMs !== undefined) {
+              turnSummary.lastStepTimestampMs = parsed.tokens.createdAtMs;
+            }
+            turnSummary.recordCount += 1;
+          }
+          if (!this._liveFallbackStep) {
+            this._liveFallbackStep = {
+              stepInputTokens: parsed.tokens.uncachedInputTokens,
+              stepCacheReadTokens: parsed.tokens.cacheReadTokens,
+              stepOutputTokens: parsed.tokens.outputTokens,
+              ...(parsed.tokens.createdAtMs !== undefined
+                ? { timestampMs: parsed.tokens.createdAtMs }
+                : {}),
+              recordCount: 1,
+            };
+          } else {
+            this._liveFallbackStep.stepInputTokens = parsed.tokens.uncachedInputTokens;
+            this._liveFallbackStep.stepCacheReadTokens = parsed.tokens.cacheReadTokens;
+            this._liveFallbackStep.stepOutputTokens = parsed.tokens.outputTokens;
+            if (parsed.tokens.createdAtMs !== undefined) {
+              this._liveFallbackStep.timestampMs = parsed.tokens.createdAtMs;
+            }
+            this._liveFallbackStep.recordCount += 1;
+          }
         }
-      }
-      if (parsed.explicitUserInput) {
-        this._explicitUserInputCount += 1;
-        this._lastExplicitUserInputWasCompact = parsed.explicitUserInput.isCompactCommand;
-        this._turnToolCallsSinceUserInput = 0;
-        this._turnAssistantResponsesSinceUserInput = 0;
       }
       if (parsed.isToolStep) {
         this._turnToolCallsSinceUserInput += 1;

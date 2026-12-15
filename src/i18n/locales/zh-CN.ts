@@ -142,7 +142,7 @@ export const ZH_CN_MESSAGES: TranslationMessages = {
   'settings.row.ui.reopenAnchor.hint': '允许 Tern 在重启或重开标签页时自动恢复本会话',
 
   'settings.row.usageInd.context.label': '底栏指示器：上下文窗口',
-  'settings.row.usageInd.context.hint': '在底部状态栏显示上下文占用（如 ctx 420k/512k，写入 agy settings.json）',
+  'settings.row.usageInd.context.hint': '在底部状态栏显示上下文占用（如 ctx 42%，写入 agy settings.json）',
   'settings.row.usageInd.quota.label': '底栏指示器：模型配额',
   'settings.row.usageInd.quota.hint': '在底部状态栏显示当前模型剩余配额百分比（写入 agy settings.json）',
   'settings.row.usageInd.reset.label': '底栏指示器：配额重置倒计时',
@@ -265,6 +265,7 @@ export const ZH_CN_MESSAGES: TranslationMessages = {
   'overlay.usage.reportedCost': '上报费用',
   'overlay.usage.section': '模型配额窗口',
   'overlay.usage.unavailable': '配额信息暂不可用',
+  'overlay.usage.remainingAmount': '剩余 {amount}',
   'overlay.usage.full': '已满额',
   'overlay.usage.refreshing': '刷新中…',
   'overlay.usage.refreshingVia': '正在通过 agy usage 刷新配额…',
@@ -297,6 +298,11 @@ export const ZH_CN_MESSAGES: TranslationMessages = {
   'transcript.menu.retryTurn': '重试本轮',
   'transcript.menu.forkTurn': '从此轮次分叉新会话',
   'transcript.question.progress': '第 {current} / {total} 题',
+  'transcript.embed.interactive': '交互式小部件',
+
+  // Toasts
+  'toast.copiedPrompt': '已复制提示词',
+  'toast.noPromptToCopy': '暂无可复制的提示词',
 
   // Pickers
   'picker.resume.title': '恢复会话',

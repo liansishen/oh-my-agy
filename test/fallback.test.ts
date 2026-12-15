@@ -12,6 +12,7 @@ import {
   OMA_VERSION,
   createAcpPlainAdapter,
   formatVersionText,
+  isValidLocalResumeSessionId,
   parseCliArgs,
   resolveResumeTarget,
   runFallbackAgy,
@@ -247,6 +248,25 @@ describe('resolveResumeTarget & stripOuterQuotes', () => {
     const resolved = resolveResumeTarget('d9834138-aa41-4c57-8242-dbca52334d8f');
     expect(resolved.source).toBe('id');
     expect(resolved.sessionId).toBe('d9834138-aa41-4c57-8242-dbca52334d8f');
+  });
+
+  test('agy 1.5.30: rejects path separators and . / .. traversal segments in local /resume IDs', () => {
+    expect(isValidLocalResumeSessionId('abc-123_DEF')).toBe(true);
+    for (const bad of ['.', '..', '../secret', 'foo/bar', 'foo\\bar', 'sub/../id', '']) {
+      expect(isValidLocalResumeSessionId(bad)).toBe(false);
+      if (bad) {
+        const res = resolveResumeTarget(bad);
+        expect(res.source).toBe('invalid_anchor');
+        expect(res.sessionId).toBeUndefined();
+      }
+    }
+
+    const dir = makeTempDir();
+    const traversalAnchor = join(dir, 'bad-anchor.json');
+    writeFileSync(traversalAnchor, JSON.stringify({ version: 1, sessionId: '../escape' }), 'utf8');
+    const resolvedAnchor = resolveResumeTarget(traversalAnchor);
+    expect(resolvedAnchor.source).toBe('invalid_anchor');
+    expect(resolvedAnchor.sessionId).toBeUndefined();
   });
 });
 
@@ -1485,6 +1505,62 @@ describe('runPlainRepl (--plain)', () => {
     expect(out).toContain(
       '[permission] echo probe (escalated from accept-edits: default fallback)',
     );
+  });
+
+  test('plain mode /model resets stale selectedThought across model families on /new', async () => {
+    const configCalls: Array<{ sessionId: string; configId: string; value: string }> = [];
+    let sessionSeq = 0;
+
+    const adapter: PlainAcpAdapter = {
+      async start() {},
+      async initialize() {
+        return { agentInfo: { name: 'agy', version: '1.5.31' }, supportsFork: false };
+      },
+      async newSession() {
+        sessionSeq += 1;
+        return { sessionId: `sess-plain-${sessionSeq}` };
+      },
+      async loadSession(sessionId) {
+        return { sessionId };
+      },
+      async listSessions() {
+        return [];
+      },
+      async prompt() {
+        return { stopReason: 'end_turn' };
+      },
+      async cancel() {},
+      async setConfigOption(sessionId, configId, value) {
+        configCalls.push({ sessionId, configId, value });
+      },
+      async closeSession() {},
+      async shutdown() {},
+      onUpdate() {},
+      onPermission() {},
+    };
+
+    const stdin = new PassThrough();
+    stdin.write('/thought xhigh\n');
+    stdin.write('/model claude-opus-5-5\n');
+    stdin.write('/new\n');
+    stdin.write('/quit\n');
+    stdin.end();
+
+    const code = await runPlainRepl({
+      cli: parseCliArgs(['--plain']),
+      cwd: '/work/oma',
+      adapter,
+      stdin,
+      stdout: { write: () => true },
+      stderr: { write: () => true },
+    });
+
+    expect(code).toBe(0);
+    expect(configCalls).toEqual([
+      { sessionId: 'sess-plain-1', configId: 'thought_level', value: 'xhigh' },
+      { sessionId: 'sess-plain-1', configId: 'model', value: 'claude-opus-5-5' },
+      { sessionId: 'sess-plain-2', configId: 'model', value: 'claude-opus-5-5' },
+    ]);
   });
 });
 
