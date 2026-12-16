@@ -70,6 +70,7 @@ import {
   isAgySafeSettingKey,
   loadAgySettings,
   normalizeUsageIndicators,
+  parseAutoCompactOverride,
   parseOrchestratorModelSpec,
   saveAgySettings,
   type AgyUsageIndicator,
@@ -915,6 +916,7 @@ export class AppController {
     readonly summaryIndex?: number;
   } | null = null;
   #replayDrainMaxTimer: ReturnType<typeof setTimeout> | undefined = undefined;
+  #notifiedAutoCompactOverrideIgnored = false;
   #signalHandlers:
     | { sigint: () => void; sigterm: () => void; sighup: () => void }
     | undefined = undefined;
@@ -1689,6 +1691,26 @@ export class AppController {
       }
 
       this.store.markSessionReady();
+      if (
+        !retrySessionId &&
+        !this.#notifiedAutoCompactOverrideIgnored &&
+        !this.store.getState().activeToast
+      ) {
+        const overrideInfo = parseAutoCompactOverride(
+          this.store.getState().autoCompactOverrideRaw
+        );
+        if (overrideInfo) {
+          this.#notifiedAutoCompactOverrideIgnored = true;
+          const isZh = this.store.getState().locale === 'zh-CN';
+          this.store.pushToast(
+            isZh
+              ? `检测到 AGY_CLI_AUTO_COMPACT_OVERRIDE=${overrideInfo.raw}，agy acp 服务端当前忽略该变量，自动压缩仍按默认阈值触发（可用 /compact 手动压缩）`
+              : `AGY_CLI_AUTO_COMPACT_OVERRIDE=${overrideInfo.raw} is ignored by agy acp; auto-compaction uses the default threshold (run /compact manually).`,
+            'warning',
+            { ttl: 6000 }
+          );
+        }
+      }
       this.#restoreOscAfterBlock();
       this.osc.setWorkingDirectory(this.store.getState().cwd);
       await this.#persistSessionAnchorAndOsc();

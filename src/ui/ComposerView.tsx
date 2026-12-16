@@ -17,8 +17,8 @@ import {
 } from '../acp/model';
 import type { SlashCommandDef } from '../commands/registry';
 import {
+  parseAutoCompactOverride,
   parseOrchestratorModelSpec,
-  resolveEffectiveContextCeiling,
   type AgyUsageIndicator,
 } from '../config/agy_settings';
 import type { DraftState } from '../editor/draft';
@@ -770,11 +770,22 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
   const decor = computeEditorDecor(draft.text);
   const ghost = computeEditorGhost(draft, commands, state.completion.open);
 
+  const isZh = locale === 'zh-CN';
   const hasUsageData = Boolean(state.usage && state.usage.size > 0);
   const meterValue =
     hasUsageData && state.usage
       ? Math.min(1, Math.max(0, state.usage.used / state.usage.size))
       : undefined;
+  const autoCompactOverride = parseAutoCompactOverride(
+    state.autoCompactOverrideRaw,
+    state.usage?.size
+  );
+  const contextMeterBaseTitle = usageText ?? (isZh ? '上下文窗口占用' : 'Context window usage');
+  const contextMeterTitle = autoCompactOverride
+    ? isZh
+      ? `${contextMeterBaseTitle}（AGY_CLI_AUTO_COMPACT_OVERRIDE=${autoCompactOverride.raw} 在 agy acp 中未生效）`
+      : `${contextMeterBaseTitle} (AGY_CLI_AUTO_COMPACT_OVERRIDE=${autoCompactOverride.raw} ignored by agy acp)`
+    : contextMeterBaseTitle;
 
   // Dynamic perimeter bees matching the real active (non-retired) member count while in swarm mode
   const orbitBees = ENABLE_SWARM_ORBIT_FX ? resolveOrbitSwarmBees(state) : [];
@@ -1072,7 +1083,7 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
           thresholds={{ warn: 0.7, bad: 0.9 }}
           label={hasUsageData && state.usage ? `${Math.round(state.usage.percent)}%` : undefined}
           total={hasUsageData && state.usage ? formatCompactTokens(state.usage.size) : undefined}
-          title={usageText ?? 'Context window usage'}
+          title={contextMeterTitle}
           actions={{ click: 'status.context' }}
           onClick={() => callbacks.onOpenContext()}
         />
@@ -1743,14 +1754,11 @@ function renderComposerExtras(params: ComposerExtrasParams): JSX.Element {
 
   const indicatorSet = new Set(usageIndicators ?? []);
   const showContextIndicator = indicatorSet.has('context') && Boolean(usage && usage.size > 0);
-  const contextCeiling =
+  const autoCompactOverride =
     showContextIndicator && usage
-      ? resolveEffectiveContextCeiling(usage.size, autoCompactOverrideRaw)
+      ? parseAutoCompactOverride(autoCompactOverrideRaw, usage.size)
       : null;
-  const contextPct =
-    usage && contextCeiling && contextCeiling.ceiling > 0
-      ? Math.min(100, (usage.used / contextCeiling.ceiling) * 100)
-      : (usage?.percent ?? 0);
+  const contextPct = usage?.percent ?? 0;
   const quotaSeg = buildQuotaStatusSegment({
     showQuota: indicatorSet.has('quota'),
     showReset: indicatorSet.has('reset'),
@@ -1822,7 +1830,7 @@ function renderComposerExtras(params: ComposerExtrasParams): JSX.Element {
           onClick={() => onOpenContext()}
         />
       ) : null}
-      {showContextIndicator && usage && contextCeiling ? (
+      {showContextIndicator && usage ? (
         <seg
           key="ctx"
           role="omp.composer.fact"
@@ -1837,8 +1845,8 @@ function renderComposerExtras(params: ComposerExtrasParams): JSX.Element {
           ]}
           title={
             isZh
-              ? `上下文窗口：${usage.used.toLocaleString('en-US')} / ${contextCeiling.ceiling.toLocaleString('en-US')} (${formatExactPercent(contextPct)})${contextCeiling.isOverride ? `，原始容量 ${usage.size.toLocaleString('en-US')}` : ''} — 点击打开 /context`
-              : `Context window: ${usage.used.toLocaleString('en-US')} / ${contextCeiling.ceiling.toLocaleString('en-US')} (${formatExactPercent(contextPct)})${contextCeiling.isOverride ? `, capacity ${usage.size.toLocaleString('en-US')}` : ''} — click for /context`
+              ? `上下文窗口：${usage.used.toLocaleString('en-US')} / ${usage.size.toLocaleString('en-US')} (${formatExactPercent(contextPct)})${autoCompactOverride ? `（AGY_CLI_AUTO_COMPACT_OVERRIDE=${autoCompactOverride.raw} 在 agy acp 中未生效）` : ''} — 点击打开 /context`
+              : `Context window: ${usage.used.toLocaleString('en-US')} / ${usage.size.toLocaleString('en-US')} (${formatExactPercent(contextPct)})${autoCompactOverride ? ` (AGY_CLI_AUTO_COMPACT_OVERRIDE=${autoCompactOverride.raw} ignored by agy acp)` : ''} — click for /context`
           }
           actions={{ click: 'status.context.indicator' }}
           onClick={() => onOpenContext()}

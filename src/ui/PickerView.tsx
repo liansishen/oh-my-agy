@@ -782,11 +782,11 @@ export function computePickerData(
                 ? tr('picker.planner.title')
                 : tr('picker.executor.title'),
           }
-        : autoCompact?.isOverride
+        : autoCompact?.isOverride && autoCompact.info
           ? {
               subtitle: isZh
-                ? `自动压缩：${autoCompact.compactLabel}（已覆盖）`
-                : `Auto-compact: ${autoCompact.compactLabel} (override)`,
+                ? `自动压缩：默认（AGY_CLI_AUTO_COMPACT_OVERRIDE=${autoCompact.info.raw} 在 agy acp 中未生效）`
+                : `Auto-compact: Default (AGY_CLI_AUTO_COMPACT_OVERRIDE=${autoCompact.info.raw} ignored by agy acp)`,
             }
           : {}),
       icon: isOrchestratorRole ? 'plan' : 'cpu',

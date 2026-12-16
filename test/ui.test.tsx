@@ -468,6 +468,7 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
       cli: parseCliArgs([]),
       config: DEFAULT_CONFIG,
       cwd: tmp,
+      env: {},
       session,
       output: host.safeOutput,
       acpSpawn: acp.createSpawnFn(),
@@ -674,6 +675,7 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
       cli: parseCliArgs([]),
       config: DEFAULT_CONFIG,
       cwd: tmp,
+      env: {},
       session,
       output: host.safeOutput,
       acpSpawn: acp.createSpawnFn(),
@@ -892,6 +894,7 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
       cli: parseCliArgs([]),
       config: DEFAULT_CONFIG,
       cwd: tmp,
+      env: {},
       session,
       output: host.safeOutput,
       acpSpawn: acp.createSpawnFn(),
@@ -1073,6 +1076,7 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
       cli: parseCliArgs([]),
       config: DEFAULT_CONFIG,
       cwd: tmp,
+      env: {},
       session,
       output: host.safeOutput,
       acpSpawn: acp.createSpawnFn(),
@@ -1210,6 +1214,7 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
       cli: parseCliArgs([]),
       config: DEFAULT_CONFIG,
       cwd: tmp,
+      env: {},
       session,
       output: host.safeOutput,
       acpSpawn: acp.createSpawnFn(),
@@ -1620,6 +1625,7 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
       cli: parseCliArgs([]),
       config: DEFAULT_CONFIG,
       cwd: tmp,
+      env: {},
       session,
       output: host.safeOutput,
       acpSpawn: acp.createSpawnFn(),
@@ -2954,6 +2960,7 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
       cli: parseCliArgs([]),
       config: DEFAULT_CONFIG,
       cwd: tmp,
+      env: {},
       session,
       output: host.safeOutput,
       acpSpawn: acp.createSpawnFn(),
@@ -12779,7 +12786,18 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     const tps = controller.store.getState().sessionMetrics?.currentTps ?? 0;
     expect(tps).toBeGreaterThan(50);
 
-    // 2. `/context` and `/model` display AGY_CLI_AUTO_COMPACT_OVERRIDE clamped to effective 512k cap (512k (100%), clamped)
+    // 2. Startup toast, `/context`, and `/model` warn that AGY_CLI_AUTO_COMPACT_OVERRIDE is ignored by agy acp
+    expect(
+      controller.store
+        .getState()
+        .toasts.some(
+          t =>
+            t.tone === 'warning' &&
+            t.text.includes('AGY_CLI_AUTO_COMPACT_OVERRIDE=800K') &&
+            t.text.includes('agy acp'),
+        ),
+    ).toBe(true);
+
     const replayCurrentWireNodes = (): Map<string, { k: string; p: Record<string, unknown> }> => {
       const nodes = new Map<string, { k: string; p: Record<string, unknown> }>();
       const addSubtree = (n: WireNode): void => {
@@ -12829,18 +12847,29 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
         k: [{ t: 'Auto-compact', s: 'muted' }],
         v: [
           {
-            t: '512k (100%) · override (AGY_CLI_AUTO_COMPACT_OVERRIDE=800K, clamped)',
-            s: 'accent mono',
+            t: 'Default (managed by agy acp; AGY_CLI_AUTO_COMPACT_OVERRIDE=800K ignored)',
+            s: 'warning mono',
           },
         ],
       },
     ]);
+    const warningCard = ctxNodes.get('layer.info.context-body.compaction-warning');
+    expect(warningCard?.p['tone']).toBe('warning');
+    const warningCardText = JSON.stringify(
+      ctxNodes.get('layer.info.context-body.compaction-warning.inner.lbl')?.p ?? {},
+    );
+    expect(warningCardText).toContain('AGY_CLI_AUTO_COMPACT_OVERRIDE=800K');
+    expect(warningCardText).toContain('512k (100%), clamped');
+    expect(warningCardText).toContain('agy acp');
+    expect(warningCardText).toContain('/compact');
     controller.store.closeInfoOverlay();
 
     await controller.submitInput('/model');
     await waitFor(() => controller.store.getState().picker?.kind === 'model');
     const modelNodes = replayCurrentWireNodes();
-    expect(modelNodes.get('layer.modal')?.p['subtitle']).toBe('Auto-compact: 512k (100%) (override)');
+    expect(modelNodes.get('layer.modal')?.p['subtitle']).toBe(
+      'Auto-compact: Default (AGY_CLI_AUTO_COMPACT_OVERRIDE=800K ignored by agy acp)',
+    );
     controller.store.closePicker();
 
     // 3. Switching to deleted session (-32002) cleans stale local anchor, restores previous session, and warns cleanly
@@ -16226,7 +16255,7 @@ describe('agy 1.5.30 adaptation', () => {
         return true;
       },
       controllerOptions: {
-        env: { ...process.env, AGY_CLI_AUTO_COMPACT_OVERRIDE: '400K' },
+        env: { AGY_CLI_AUTO_COMPACT_OVERRIDE: '400K' },
         ecosystemRunner,
         agySettingsPath,
       },
@@ -16263,19 +16292,34 @@ describe('agy 1.5.30 adaptation', () => {
     });
     await waitFor(() => !ctx.controller.store.getState().settings);
 
-    const factTexts = Array.from(replayWire(host).values())
+    const wireNodesAfterSettings = Array.from(replayWire(host).values());
+    const factTexts = wireNodesAfterSettings
       .filter(n => n.p['role'] === 'omp.composer.fact')
       .map(n => ((n.p['spans'] as Array<{ t?: string }> | undefined) ?? []).map(s => s.t ?? '').join(''));
-    expect(factTexts).toContain('ctx 50%');
+    expect(factTexts).toContain('ctx 39%');
     expect(factTexts.some(t => t === 'quota n/a')).toBe(false);
+    const ctxSegNode = wireNodesAfterSettings.find(
+      n => n.p['role'] === 'omp.composer.fact' && n.id.endsWith('.ctx'),
+    );
+    expect(String(ctxSegNode?.p['title'] ?? '')).toContain(
+      'AGY_CLI_AUTO_COMPACT_OVERRIDE=400K ignored by agy acp',
+    );
 
-    // 2. Open /context and confirm meter aligns to 400K ceiling -> 200k (50%)
+    // 2. Open /context and confirm meter stays aligned to real 512k ACP window with warning card
     await ctx.controller.submitInput('/context');
     await waitFor(() => ctx.controller.store.getState().infoOverlay?.kind === 'context');
-    const contextMeter = Array.from(replayWire(host).values()).find(
+    const ctxWireNodes = replayWire(host);
+    const contextMeter = Array.from(ctxWireNodes.values()).find(
       n => n.k === 'meter' && n.id.startsWith('layer.info'),
     );
-    expect(JSON.stringify(contextMeter?.p ?? {})).toContain('200k (50%)');
+    expect(JSON.stringify(contextMeter?.p ?? {})).toContain('200k (39%)');
+    const ctxWarningCard = ctxWireNodes.get('layer.info.context-body.compaction-warning');
+    expect(ctxWarningCard?.p['tone']).toBe('warning');
+    const ctxWarningText = JSON.stringify(
+      ctxWireNodes.get('layer.info.context-body.compaction-warning.inner.lbl')?.p ?? {},
+    );
+    expect(ctxWarningText).toContain('400k (78%)');
+    expect(ctxWarningText).toContain('agy acp');
     await ctx.controller.handleKey({
       name: 'escape',
       ctrl: false,
@@ -16285,14 +16329,18 @@ describe('agy 1.5.30 adaptation', () => {
     });
     await waitFor(() => !ctx.controller.store.getState().infoOverlay);
 
-    // 3. Open /usage and confirm informational-only group renders cleanly without error
+    // 3. Open /usage and confirm informational-only group and auto-compact warning render cleanly
     await ctx.controller.submitInput('/usage');
     await waitFor(() => ctx.controller.store.getState().infoOverlay?.kind === 'usage');
-    const infoNodes = Array.from(replayWire(host).values()).filter(
+    const usageWireNodes = Array.from(replayWire(host).values());
+    const infoNodes = usageWireNodes.filter(
       n => n.p['role'] === 'oma.usage.info',
     );
     expect(infoNodes.length).toBe(1);
     expect(JSON.stringify(infoNodes[0]?.p)).toContain('Shared pool across workspace users.');
+    expect(JSON.stringify(usageWireNodes)).toContain(
+      'AGY_CLI_AUTO_COMPACT_OVERRIDE=400K ignored',
+    );
     await ctx.controller.handleKey({
       name: 'escape',
       ctrl: false,

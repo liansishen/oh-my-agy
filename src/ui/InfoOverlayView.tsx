@@ -8,10 +8,7 @@ import {
   type TableRow,
   type Tone,
 } from '@stencil-hq/tern';
-import {
-  formatAutoCompactSummary,
-  resolveEffectiveContextCeiling,
-} from '../config/agy_settings';
+import { formatAutoCompactSummary } from '../config/agy_settings';
 import { createTranslator, type SupportedLocale } from '../i18n';
 import {
   formatQuotaPercent,
@@ -872,19 +869,20 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
     const tr = createTranslator(locale);
     const breakdown = info.contextBreakdown;
     const hasUsage = Boolean(state.usage && state.usage.size > 0);
-    const effectiveContext =
-      hasUsage && state.usage
-        ? resolveEffectiveContextCeiling(state.usage.size, state.autoCompactOverrideRaw)
-        : null;
-    const effectiveContextPercent =
-      hasUsage && state.usage && effectiveContext && effectiveContext.ceiling > 0
-        ? Math.min(100, (state.usage.used / effectiveContext.ceiling) * 100)
-        : 0;
+    const contextPercent = hasUsage && state.usage ? state.usage.percent : 0;
     const meterValue =
-      hasUsage && state.usage && effectiveContext && effectiveContext.ceiling > 0
-        ? Math.min(1, Math.max(0, state.usage.used / effectiveContext.ceiling))
+      hasUsage && state.usage
+        ? Math.min(1, Math.max(0, state.usage.used / state.usage.size))
         : undefined;
     const autoCompact = formatAutoCompactSummary(state.autoCompactOverrideRaw, state.usage?.size);
+    const autoCompactStatusText =
+      autoCompact.isOverride && autoCompact.info
+        ? isZh
+          ? `默认（由 agy acp 管理；AGY_CLI_AUTO_COMPACT_OVERRIDE=${autoCompact.info.raw} 未生效）`
+          : `Default (managed by agy acp; AGY_CLI_AUTO_COMPACT_OVERRIDE=${autoCompact.info.raw} ignored)`
+        : isZh
+          ? '默认（由 agy acp 管理）'
+          : 'Default (managed by agy acp)';
 
     const rows: TableRow[] = (breakdown?.categories ?? []).map(cat => ({
       id: cat.category,
@@ -924,12 +922,12 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
             thresholds={{ warn: 0.7, bad: 0.9 }}
             label={
               hasUsage && state.usage
-                ? `${formatCompactTokens(state.usage.used)} (${Math.round(effectiveContextPercent)}%)`
+                ? `${formatCompactTokens(state.usage.used)} (${Math.round(contextPercent)}%)`
                 : tr('overlay.context.noUsage')
             }
             total={
-              hasUsage && effectiveContext
-                ? formatCompactTokens(effectiveContext.ceiling)
+              hasUsage && state.usage
+                ? formatCompactTokens(state.usage.size)
                 : undefined
             }
             title={usageText ?? undefined}
@@ -943,13 +941,58 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
                 k: [{ t: tr('overlay.context.autoCompact'), s: 'muted' }],
                 v: [
                   {
-                    t: autoCompact.label,
-                    s: autoCompact.isOverride ? 'accent mono' : 'muted',
+                    t: autoCompactStatusText,
+                    s: autoCompact.isOverride ? 'warning mono' : 'muted',
                   },
                 ],
               },
             ]}
           />
+
+          {autoCompact.isOverride && autoCompact.info ? (
+            <card key="compaction-warning" role="oma.context.compaction.warning" tone="warning">
+              <row key="inner" gap="sm" align="center">
+                <icon key="ico" name="warn" tone="warning" />
+                <text
+                  key="lbl"
+                  wrap="word"
+                  spans={
+                    isZh
+                      ? [
+                          { t: '检测到 ', s: 'warning' },
+                          { t: `AGY_CLI_AUTO_COMPACT_OVERRIDE=${autoCompact.info.raw}`, s: 'code' },
+                          {
+                            t: `（目标 ${autoCompact.compactLabel}${autoCompact.info.clamped ? '，已截断至窗口上限' : ''}），`,
+                            s: 'warning',
+                          },
+                          { t: 'agy acp', s: 'code' },
+                          {
+                            t: ' 服务端当前忽略该环境变量，自动压缩仍按模型默认阈值触发。如需提前压缩，请手动运行 ',
+                            s: 'warning',
+                          },
+                          { t: '/compact', s: 'code' },
+                          { t: '。', s: 'warning' },
+                        ]
+                      : [
+                          { t: 'Detected ', s: 'warning' },
+                          { t: `AGY_CLI_AUTO_COMPACT_OVERRIDE=${autoCompact.info.raw}`, s: 'code' },
+                          {
+                            t: ` (${autoCompact.compactLabel}${autoCompact.info.clamped ? ', clamped' : ''}), `,
+                            s: 'warning',
+                          },
+                          { t: 'agy acp', s: 'code' },
+                          {
+                            t: ' currently ignores this variable and compacts at the model default threshold. Run ',
+                            s: 'warning',
+                          },
+                          { t: '/compact', s: 'code' },
+                          { t: ' manually to compact earlier.', s: 'warning' },
+                        ]
+                  }
+                />
+              </row>
+            </card>
+          ) : null}
 
           <section key="breakdown" head={tr('overlay.context.breakdown')}>
             <table
@@ -999,25 +1042,24 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
                 ? [
                     { t: '提示：运行 ', s: 'muted' },
                     { t: '/compact', s: 'code' },
-                    { t: ' 可立即压缩总结上下文，或设置环境变量 ', s: 'muted' },
+                    { t: ' 可立即压缩总结上下文。注：', s: 'muted' },
                     { t: 'AGY_CLI_AUTO_COMPACT_OVERRIDE', s: 'code' },
-                    { t: ' 覆盖自动压缩阈值。', s: 'muted' },
+                    { t: ' 仅在原生 ', s: 'muted' },
+                    { t: 'agy', s: 'code' },
+                    { t: ' TUI 生效，', s: 'muted' },
+                    { t: 'agy acp', s: 'code' },
+                    { t: ' 会话按模型默认阈值自动压缩。', s: 'muted' },
                   ]
                 : [
-                    {
-                      t: 'Tip: Run ',
-                      s: 'muted',
-                    },
+                    { t: 'Tip: Run ', s: 'muted' },
                     { t: '/compact', s: 'code' },
-                    {
-                      t: ' to summarize and compress now, or set ',
-                      s: 'muted',
-                    },
+                    { t: ' to summarize and compress now. Note: ', s: 'muted' },
                     { t: 'AGY_CLI_AUTO_COMPACT_OVERRIDE', s: 'code' },
-                    {
-                      t: ' to override the auto-compaction threshold.',
-                      s: 'muted',
-                    },
+                    { t: ' applies only in native ', s: 'muted' },
+                    { t: 'agy', s: 'code' },
+                    { t: ' TUI; ', s: 'muted' },
+                    { t: 'agy acp', s: 'code' },
+                    { t: ' sessions compact at the model default threshold.', s: 'muted' },
                   ]
             }
           />
@@ -1032,21 +1074,18 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
     const tr = createTranslator(locale);
     const totalTools = turns.reduce((sum, t) => sum + t.toolCalls.length, 0);
     const totalThoughts = turns.reduce((sum, t) => sum + t.thoughts.length, 0);
-    const effectiveUsageContext =
-      state.usage && state.usage.size > 0
-        ? resolveEffectiveContextCeiling(state.usage.size, state.autoCompactOverrideRaw)
-        : null;
-    const effectiveUsagePercent =
-      state.usage && effectiveUsageContext && effectiveUsageContext.ceiling > 0
-        ? Math.min(100, (state.usage.used / effectiveUsageContext.ceiling) * 100)
-        : (state.usage?.percent ?? 0);
+    const usagePercent = state.usage?.percent ?? 0;
     const contextTone: Tone | undefined = state.usage
-      ? effectiveUsagePercent >= 90
+      ? usagePercent >= 90
         ? 'error'
-        : effectiveUsagePercent >= 70
+        : usagePercent >= 70
           ? 'warning'
           : undefined
       : undefined;
+    const usageAutoCompact = formatAutoCompactSummary(
+      state.autoCompactOverrideRaw,
+      state.usage?.size,
+    );
     const statItems: StatItem[] = [
       {
         label: tr('overlay.usage.subscription'),
@@ -1061,10 +1100,10 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
       {
         label: tr('overlay.usage.contextUsed'),
         value: state.usage ? formatCompactTokens(state.usage.used) : '—',
-        sub: state.usage && effectiveUsageContext
+        sub: state.usage && state.usage.size > 0
           ? isZh
-            ? `共 ${formatCompactTokens(effectiveUsageContext.ceiling)} (${effectiveUsagePercent.toFixed(1)}%)`
-            : `of ${formatCompactTokens(effectiveUsageContext.ceiling)} (${effectiveUsagePercent.toFixed(1)}%)`
+            ? `共 ${formatCompactTokens(state.usage.size)} (${usagePercent.toFixed(1)}%)`
+            : `of ${formatCompactTokens(state.usage.size)} (${usagePercent.toFixed(1)}%)`
           : isZh
             ? '等待 usage_update 上报'
             : 'Waiting for usage_update',
@@ -1116,6 +1155,21 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
                   t: state.tier!.upgradeUri!.trim(),
                   s: 'link' as const,
                   href: state.tier!.upgradeUri!.trim(),
+                },
+              ],
+            },
+          ]
+        : []),
+      ...(usageAutoCompact.isOverride && usageAutoCompact.info
+        ? [
+            {
+              k: [{ t: tr('overlay.context.autoCompact'), s: 'muted' as const }],
+              v: [
+                {
+                  t: isZh
+                    ? `默认（由 agy acp 管理；AGY_CLI_AUTO_COMPACT_OVERRIDE=${usageAutoCompact.info.raw} 未生效）`
+                    : `Default (managed by agy acp; AGY_CLI_AUTO_COMPACT_OVERRIDE=${usageAutoCompact.info.raw} ignored)`,
+                  s: 'warning mono' as const,
                 },
               ],
             },
