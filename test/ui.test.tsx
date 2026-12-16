@@ -3121,6 +3121,12 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
           addSubtree(op[4]);
         } else if (op[0] === 'del') {
           deleteSubtree(op[1]);
+        } else if (op[0] === 'text') {
+          const entry = nodes.get(op[1]);
+          if (entry) {
+            const prev = typeof entry.p['text'] === 'string' ? entry.p['text'] : '';
+            entry.p['text'] = op[2] === 'append' ? prev + op[3] : op[3];
+          }
         } else if (op[0] === 'set') {
           const entry = nodes.get(op[1]);
           if (entry) {
@@ -3406,6 +3412,12 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
           addSubtree(op[4]);
         } else if (op[0] === 'del') {
           deleteSubtree(op[1]);
+        } else if (op[0] === 'text') {
+          const entry = nodes.get(op[1]);
+          if (entry) {
+            const prev = typeof entry.p['text'] === 'string' ? entry.p['text'] : '';
+            entry.p['text'] = op[2] === 'append' ? prev + op[3] : op[3];
+          }
         } else if (op[0] === 'set') {
           const entry = nodes.get(op[1]);
           if (entry) {
@@ -3930,6 +3942,12 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
           addSubtree(op[4]);
         } else if (op[0] === 'del') {
           deleteSubtree(op[1]);
+        } else if (op[0] === 'text') {
+          const entry = nodes.get(op[1]);
+          if (entry) {
+            const prev = typeof entry.p['text'] === 'string' ? entry.p['text'] : '';
+            entry.p['text'] = op[2] === 'append' ? prev + op[3] : op[3];
+          }
         } else if (op[0] === 'set') {
           const entry = nodes.get(op[1]);
           if (entry) {
@@ -4319,6 +4337,12 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
           addSubtree(op[4]);
         } else if (op[0] === 'del') {
           deleteSubtree(op[1]);
+        } else if (op[0] === 'text') {
+          const entry = nodes.get(op[1]);
+          if (entry) {
+            const prev = typeof entry.p['text'] === 'string' ? entry.p['text'] : '';
+            entry.p['text'] = op[2] === 'append' ? prev + op[3] : op[3];
+          }
         } else if (op[0] === 'set') {
           const entry = nodes.get(op[1]);
           if (entry) {
@@ -4366,11 +4390,12 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
 
     let current = replayCurrentWireNodes();
 
-    // 1a. Mode segment starts as `default` -> muted + shield
-    const modeSegDefault = current.get('dock.composer.bar.extras.mode');
-    expect(modeSegDefault?.p['icon']).toBe('shield');
-    expect(modeSegDefault?.p['priority']).toBe(10);
-    expect(modeSegDefault?.p['spans']).toEqual([{ t: 'Default', s: 'muted' }]);
+    // 1a. Mode renders solely in the top `omp.composer.mode` tab (never duplicated in bottom extras) and starts as `default` -> muted + shield
+    expect(current.has('dock.composer.bar.extras.mode')).toBe(false);
+    expect(current.get('dock.composer.line.mode')?.p['role']).toBe('omp.composer.mode');
+    expect(current.get('dock.composer.line.mode')?.p['tone']).toBe('muted');
+    expect(current.get('dock.composer.line.mode.icon')?.p['name']).toBe('shield');
+    expect(current.get('dock.composer.line.mode.label')?.p['text']).toBe('Default');
 
     // 1b. Git segment shows branch + dirty `*` + ahead/behind + hovercard
     const gitSeg = current.get('dock.composer.bar.extras.git');
@@ -4406,45 +4431,45 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
       extrasChildren.some(id => /cache|ttl|countdown/i.test(id))
     ).toBe(false);
 
-    // 2. Click `mode` segment to cycle through accept-edits (warning) -> auto (success) -> plan (info + plan icon)
+    // 2. Click top `omp.composer.mode` tab to cycle through accept-edits (warning) -> auto (success) -> plan (info + plan icon)
     host.input.emitTspEvent({
       ev: 'action',
       sf: 'oma',
-      id: 'dock.composer.bar.extras.mode',
+      id: 'dock.composer.line.mode',
       act: 'mode.cycle',
     });
     await waitFor(() => controller.store.getState().controls.currentModeId === 'accept-edits');
     current = replayCurrentWireNodes();
-    expect(current.get('dock.composer.bar.extras.mode')?.p['icon']).toBe('shield');
-    expect(current.get('dock.composer.bar.extras.mode')?.p['spans']).toEqual([
-      { t: 'Accept Edits', s: 'warning' },
-    ]);
+    expect(current.has('dock.composer.bar.extras.mode')).toBe(false);
+    expect(current.get('dock.composer.line.mode')?.p['tone']).toBe('warning');
+    expect(current.get('dock.composer.line.mode.icon')?.p['name']).toBe('shield');
+    expect(current.get('dock.composer.line.mode.label')?.p['text']).toBe('Accept Edits');
 
     host.input.emitTspEvent({
       ev: 'action',
       sf: 'oma',
-      id: 'dock.composer.bar.extras.mode',
+      id: 'dock.composer.line.mode',
       act: 'mode.cycle',
     });
     await waitFor(() => controller.store.getState().controls.currentModeId === 'auto');
     current = replayCurrentWireNodes();
-    expect(current.get('dock.composer.bar.extras.mode')?.p['icon']).toBe('shield');
-    expect(current.get('dock.composer.bar.extras.mode')?.p['spans']).toEqual([
-      { t: 'Auto', s: 'success' },
-    ]);
+    expect(current.has('dock.composer.bar.extras.mode')).toBe(false);
+    expect(current.get('dock.composer.line.mode')?.p['tone']).toBe('success');
+    expect(current.get('dock.composer.line.mode.icon')?.p['name']).toBe('shield');
+    expect(current.get('dock.composer.line.mode.label')?.p['text']).toBe('Auto');
 
     host.input.emitTspEvent({
       ev: 'action',
       sf: 'oma',
-      id: 'dock.composer.bar.extras.mode',
+      id: 'dock.composer.line.mode',
       act: 'mode.cycle',
     });
     await waitFor(() => controller.store.getState().controls.currentModeId === 'plan');
     current = replayCurrentWireNodes();
-    expect(current.get('dock.composer.bar.extras.mode')?.p['icon']).toBe('plan');
-    expect(current.get('dock.composer.bar.extras.mode')?.p['spans']).toEqual([
-      { t: 'Plan', s: 'info' },
-    ]);
+    expect(current.has('dock.composer.bar.extras.mode')).toBe(false);
+    expect(current.get('dock.composer.line.mode')?.p['tone']).toBe('info');
+    expect(current.get('dock.composer.line.mode.icon')?.p['name']).toBe('plan');
+    expect(current.get('dock.composer.line.mode.label')?.p['text']).toBe('Plan');
 
     // 3. Click `tokens` segment -> opens `/context` info overlay, then Esc closes it
     host.input.emitTspEvent({
@@ -4822,6 +4847,12 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
           addSubtree(op[4]);
         } else if (op[0] === 'del') {
           deleteSubtree(op[1]);
+        } else if (op[0] === 'text') {
+          const entry = nodes.get(op[1]);
+          if (entry) {
+            const prev = typeof entry.p['text'] === 'string' ? entry.p['text'] : '';
+            entry.p['text'] = op[2] === 'append' ? prev + op[3] : op[3];
+          }
         } else if (op[0] === 'set') {
           const entry = nodes.get(op[1]);
           if (entry) {
@@ -12120,6 +12151,12 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
           addSubtree(op[4]);
         } else if (op[0] === 'del') {
           deleteSubtree(op[1]);
+        } else if (op[0] === 'text') {
+          const entry = nodes.get(op[1]);
+          if (entry) {
+            const prev = typeof entry.p['text'] === 'string' ? entry.p['text'] : '';
+            entry.p['text'] = op[2] === 'append' ? prev + op[3] : op[3];
+          }
         } else if (op[0] === 'set') {
           const entry = nodes.get(op[1]);
           if (entry) {
@@ -12763,6 +12800,12 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
           addSubtree(op[4]);
         } else if (op[0] === 'del') {
           deleteSubtree(op[1]);
+        } else if (op[0] === 'text') {
+          const entry = nodes.get(op[1]);
+          if (entry) {
+            const prev = typeof entry.p['text'] === 'string' ? entry.p['text'] : '';
+            entry.p['text'] = op[2] === 'append' ? prev + op[3] : op[3];
+          }
         } else if (op[0] === 'set') {
           const entry = nodes.get(op[1]);
           if (entry) {

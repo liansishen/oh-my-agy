@@ -758,8 +758,8 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
       : `${jobsAria}  /jobs`;
 
   const modeId = controls.currentModeId ?? 'default';
-  const modeLabel = controls.currentModeName || modeId;
-  const showModeChip = modeId !== 'default';
+  const modeLabel = controls.currentModeName || (modeId === 'default' ? 'Default' : modeId);
+  const modeTone = resolveModeTone(modeId);
   const isOrchestratorActive = isOrchestratorModelId(controls.currentModelId);
   const isOrchestratorWorking = isOrchestratorActive && (state.isStreaming || isBackgroundBusy);
   const orchestratorMark = isOrchestratorWorking ? 'working' : undefined;
@@ -1151,21 +1151,23 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
         ) : null}
 
         <row key="line" role="omp.composer.line" align="start" gap="sm">
-          {showModeChip ? (
-            <row
-              key="mode"
-              role="omp.composer.mode"
-              gap="xs"
-              align="center"
-              tone={modeId === 'plan' ? 'info' : 'accent'}
-              title={locale === 'zh-CN' ? '权限模式（Shift+Tab 切换）' : 'Permission mode (Shift+Tab to cycle)'}
-              actions={{ click: 'mode.cycle' }}
-              onClick={() => callbacks.onCycleMode()}
-            >
-              <icon key="icon" name={modeId === 'plan' ? 'plan' : 'shield'} />
-              <text key="label" text={modeLabel} wrap="none" />
-            </row>
-          ) : null}
+          <row
+            key="mode"
+            role="omp.composer.mode"
+            gap="xs"
+            align="center"
+            tone={modeTone}
+            title={
+              locale === 'zh-CN'
+                ? `权限模式：${modeLabel}（点击或 Shift+Tab 切换）`
+                : `Permission mode: ${modeLabel} (click or Shift+Tab to cycle)`
+            }
+            actions={{ click: 'mode.cycle' }}
+            onClick={() => callbacks.onCycleMode()}
+          >
+            <icon key="icon" name={modeId === 'plan' ? 'plan' : 'shield'} />
+            <text key="label" text={modeLabel} wrap="none" />
+          </row>
 
           <editor
             key="input"
@@ -1319,8 +1321,6 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
 
           {renderComposerExtras({
             locale,
-            modeId,
-            modeLabel,
             gitStatus: state.gitStatus,
             sessionMetrics: state.sessionMetrics,
             usage: state.usage,
@@ -1330,7 +1330,6 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
             currentModelId: state.controls.currentModelId,
             currentModelName: state.controls.currentModelName,
             isCtrlCArmed,
-            onCycleMode: callbacks.onCycleMode,
             onOpenContext: callbacks.onOpenContext,
             onOpenUsage: callbacks.onOpenUsage,
             onOpenGit: callbacks.onOpenGit,
@@ -1595,8 +1594,6 @@ function buildTokenHovercard(
 
 interface ComposerExtrasParams {
   readonly locale?: SupportedLocale;
-  readonly modeId: string;
-  readonly modeLabel: string;
   readonly gitStatus: GitStatusSnapshot | null;
   readonly sessionMetrics: SessionMetricsSnapshot | null;
   readonly usage: AppState['usage'];
@@ -1606,7 +1603,6 @@ interface ComposerExtrasParams {
   readonly currentModelId?: string | null;
   readonly currentModelName?: string | null;
   readonly isCtrlCArmed: boolean;
-  readonly onCycleMode: () => void;
   readonly onOpenContext: () => void;
   readonly onOpenUsage?: () => void;
   readonly onOpenGit?: () => void;
@@ -1729,8 +1725,6 @@ function buildQuotaStatusSegment(params: {
 function renderComposerExtras(params: ComposerExtrasParams): JSX.Element {
   const {
     locale = 'en',
-    modeId,
-    modeLabel,
     gitStatus,
     sessionMetrics,
     usage,
@@ -1740,7 +1734,6 @@ function renderComposerExtras(params: ComposerExtrasParams): JSX.Element {
     currentModelId,
     currentModelName,
     isCtrlCArmed,
-    onCycleMode,
     onOpenContext,
     onOpenUsage,
     onOpenGit,
@@ -1766,7 +1759,6 @@ function renderComposerExtras(params: ComposerExtrasParams): JSX.Element {
     currentModelName,
   });
 
-  const modeTone = resolveModeTone(modeId);
   const tpsText = formatTpsText(sessionMetrics?.currentTps);
   const isStreamingTps = Boolean(sessionMetrics?.isStreamingTps);
   const hasTokenMetrics = Boolean(
@@ -1776,21 +1768,6 @@ function renderComposerExtras(params: ComposerExtrasParams): JSX.Element {
 
   return (
     <status key="extras" role="omp.composer.extras" transparent grow={1}>
-      <seg
-        key="mode"
-        role="omp.composer.fact"
-        priority={10}
-        tone={modeTone}
-        icon={modeId === 'plan' ? 'plan' : 'shield'}
-        spans={[{ t: modeLabel, s: modeTone }]}
-        title={
-          isZh
-            ? `权限模式：${modeLabel}（点击或 Shift+Tab 切换）`
-            : `Permission mode: ${modeLabel} (click or Shift+Tab to cycle)`
-        }
-        actions={{ click: 'mode.cycle' }}
-        onClick={() => onCycleMode()}
-      />
       {gitStatus !== null ? (
         <seg
           key="git"
