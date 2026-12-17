@@ -156,6 +156,14 @@ export function supportsNativeUpdateSteps(rawVersion: string | undefined): boole
   return isSemverAtLeast(rawVersion, 1, 5, 16);
 }
 
+/**
+ * Returns true on `agy >= 1.5.32`, where `agy acp` resolves
+ * `AGY_CLI_AUTO_COMPACT_OVERRIDE` per session against the active model's context window.
+ */
+export function supportsAcpAutoCompactOverride(rawVersion: string | undefined): boolean {
+  return isSemverAtLeast(rawVersion, 1, 5, 32);
+}
+
 export function resolveEffectiveTodoProvider(
   configured: TodoProvider,
   agentVersion: string | undefined,

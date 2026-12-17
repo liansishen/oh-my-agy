@@ -19,8 +19,10 @@ import type { SlashCommandDef } from '../commands/registry';
 import {
   parseAutoCompactOverride,
   parseOrchestratorModelSpec,
+  resolveEffectiveContextCeiling,
   type AgyUsageIndicator,
 } from '../config/agy_settings';
+import { supportsAcpAutoCompactOverride } from '../config/config';
 import type { DraftState } from '../editor/draft';
 import { buildPasteChipPreview } from '../editor/paste';
 import {
@@ -771,21 +773,38 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
   const ghost = computeEditorGhost(draft, commands, state.completion.open);
 
   const isZh = locale === 'zh-CN';
+  const acpAutoCompactSupported = supportsAcpAutoCompactOverride(
+    state.agentVersion ?? state.agentInfo?.version
+  );
   const hasUsageData = Boolean(state.usage && state.usage.size > 0);
+  const effectiveContext =
+    hasUsageData && state.usage && acpAutoCompactSupported
+      ? resolveEffectiveContextCeiling(state.usage.size, state.autoCompactOverrideRaw)
+      : null;
+  const displayCeiling = effectiveContext?.ceiling ?? (state.usage?.size ?? 0);
+  const displayPercent =
+    hasUsageData && state.usage && displayCeiling > 0
+      ? Math.min(100, (state.usage.used / displayCeiling) * 100)
+      : 0;
   const meterValue =
-    hasUsageData && state.usage
-      ? Math.min(1, Math.max(0, state.usage.used / state.usage.size))
+    hasUsageData && state.usage && displayCeiling > 0
+      ? Math.min(1, Math.max(0, state.usage.used / displayCeiling))
       : undefined;
   const autoCompactOverride = parseAutoCompactOverride(
     state.autoCompactOverrideRaw,
     state.usage?.size
   );
   const contextMeterBaseTitle = usageText ?? (isZh ? '上下文窗口占用' : 'Context window usage');
-  const contextMeterTitle = autoCompactOverride
-    ? isZh
-      ? `${contextMeterBaseTitle}（AGY_CLI_AUTO_COMPACT_OVERRIDE=${autoCompactOverride.raw} 在 agy acp 中未生效）`
-      : `${contextMeterBaseTitle} (AGY_CLI_AUTO_COMPACT_OVERRIDE=${autoCompactOverride.raw} ignored by agy acp)`
-    : contextMeterBaseTitle;
+  const contextMeterTitle =
+    acpAutoCompactSupported && effectiveContext?.isOverride && state.usage
+      ? isZh
+        ? `${formatCompactTokens(state.usage.used)} / ${formatCompactTokens(effectiveContext.ceiling)} (${displayPercent.toFixed(1)}%)（自动压缩阈值覆盖，原始容量 ${formatCompactTokens(state.usage.size)}）`
+        : `${formatCompactTokens(state.usage.used)} / ${formatCompactTokens(effectiveContext.ceiling)} (${displayPercent.toFixed(1)}%) (auto-compact override; capacity ${formatCompactTokens(state.usage.size)})`
+      : !acpAutoCompactSupported && autoCompactOverride
+        ? isZh
+          ? `${contextMeterBaseTitle}（AGY_CLI_AUTO_COMPACT_OVERRIDE=${autoCompactOverride.raw} 在 agy acp 中未生效）`
+          : `${contextMeterBaseTitle} (AGY_CLI_AUTO_COMPACT_OVERRIDE=${autoCompactOverride.raw} ignored by agy acp)`
+        : contextMeterBaseTitle;
 
   // Dynamic perimeter bees matching the real active (non-retired) member count while in swarm mode
   const orbitBees = ENABLE_SWARM_ORBIT_FX ? resolveOrbitSwarmBees(state) : [];
@@ -1081,8 +1100,8 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
           value={meterValue}
           style="bar"
           thresholds={{ warn: 0.7, bad: 0.9 }}
-          label={hasUsageData && state.usage ? `${Math.round(state.usage.percent)}%` : undefined}
-          total={hasUsageData && state.usage ? formatCompactTokens(state.usage.size) : undefined}
+          label={hasUsageData && state.usage ? `${Math.round(displayPercent)}%` : undefined}
+          total={hasUsageData && displayCeiling > 0 ? formatCompactTokens(displayCeiling) : undefined}
           title={contextMeterTitle}
           actions={{ click: 'status.context' }}
           onClick={() => callbacks.onOpenContext()}
@@ -1336,6 +1355,7 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
             sessionMetrics: state.sessionMetrics,
             usage: state.usage,
             autoCompactOverrideRaw: state.autoCompactOverrideRaw,
+            acpAutoCompactSupported,
             usageIndicators: state.usageIndicators,
             usageQuota: state.usageQuota,
             currentModelId: state.controls.currentModelId,
@@ -1609,6 +1629,7 @@ interface ComposerExtrasParams {
   readonly sessionMetrics: SessionMetricsSnapshot | null;
   readonly usage: AppState['usage'];
   readonly autoCompactOverrideRaw?: string;
+  readonly acpAutoCompactSupported?: boolean;
   readonly usageIndicators?: readonly AgyUsageIndicator[];
   readonly usageQuota?: UsageQuotaSnapshot | null;
   readonly currentModelId?: string | null;
@@ -1740,6 +1761,7 @@ function renderComposerExtras(params: ComposerExtrasParams): JSX.Element {
     sessionMetrics,
     usage,
     autoCompactOverrideRaw,
+    acpAutoCompactSupported,
     usageIndicators,
     usageQuota,
     currentModelId,
@@ -1754,11 +1776,19 @@ function renderComposerExtras(params: ComposerExtrasParams): JSX.Element {
 
   const indicatorSet = new Set(usageIndicators ?? []);
   const showContextIndicator = indicatorSet.has('context') && Boolean(usage && usage.size > 0);
+  const contextCeiling =
+    showContextIndicator && usage && acpAutoCompactSupported
+      ? resolveEffectiveContextCeiling(usage.size, autoCompactOverrideRaw)
+      : null;
   const autoCompactOverride =
-    showContextIndicator && usage
+    showContextIndicator && usage && !acpAutoCompactSupported
       ? parseAutoCompactOverride(autoCompactOverrideRaw, usage.size)
       : null;
-  const contextPct = usage?.percent ?? 0;
+  const displayCeiling = contextCeiling?.ceiling ?? (usage?.size ?? 0);
+  const contextPct =
+    usage && contextCeiling && contextCeiling.ceiling > 0
+      ? Math.min(100, (usage.used / contextCeiling.ceiling) * 100)
+      : (usage?.percent ?? 0);
   const quotaSeg = buildQuotaStatusSegment({
     showQuota: indicatorSet.has('quota'),
     showReset: indicatorSet.has('reset'),
@@ -1845,8 +1875,8 @@ function renderComposerExtras(params: ComposerExtrasParams): JSX.Element {
           ]}
           title={
             isZh
-              ? `上下文窗口：${usage.used.toLocaleString('en-US')} / ${usage.size.toLocaleString('en-US')} (${formatExactPercent(contextPct)})${autoCompactOverride ? `（AGY_CLI_AUTO_COMPACT_OVERRIDE=${autoCompactOverride.raw} 在 agy acp 中未生效）` : ''} — 点击打开 /context`
-              : `Context window: ${usage.used.toLocaleString('en-US')} / ${usage.size.toLocaleString('en-US')} (${formatExactPercent(contextPct)})${autoCompactOverride ? ` (AGY_CLI_AUTO_COMPACT_OVERRIDE=${autoCompactOverride.raw} ignored by agy acp)` : ''} — click for /context`
+              ? `上下文窗口：${usage.used.toLocaleString('en-US')} / ${displayCeiling.toLocaleString('en-US')} (${formatExactPercent(contextPct)})${contextCeiling?.isOverride ? `，原始容量 ${usage.size.toLocaleString('en-US')}` : autoCompactOverride ? `（AGY_CLI_AUTO_COMPACT_OVERRIDE=${autoCompactOverride.raw} 在 agy acp 中未生效）` : ''} — 点击打开 /context`
+              : `Context window: ${usage.used.toLocaleString('en-US')} / ${displayCeiling.toLocaleString('en-US')} (${formatExactPercent(contextPct)})${contextCeiling?.isOverride ? `, capacity ${usage.size.toLocaleString('en-US')}` : autoCompactOverride ? ` (AGY_CLI_AUTO_COMPACT_OVERRIDE=${autoCompactOverride.raw} ignored by agy acp)` : ''} — click for /context`
           }
           actions={{ click: 'status.context.indicator' }}
           onClick={() => onOpenContext()}

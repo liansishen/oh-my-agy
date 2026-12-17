@@ -16635,3 +16635,218 @@ describe('agy 1.5.30 adaptation', () => {
     await ctx.shutdown();
   });
 });
+
+describe('agy 1.5.32 adaptation', () => {
+  test('honors AGY_CLI_AUTO_COMPACT_OVERRIDE natively on 1.5.32, locks admin-disabled MCP servers, and cancels active turn + queue before /logout', async () => {
+    const tmp = makeTempDir();
+    const previewStore = new PreviewStore({ sessionsDir: join(tmp, 'sessions') });
+    const host = new FakeTernHost();
+    const agySettingsPath = join(tmp, 'agy-settings.json');
+    const mcpToggleCalls: string[][] = [];
+    const rpcOrder: string[] = [];
+    let pendingPromptMsg: { id: string | number | undefined; sessionId: string } | null = null;
+    let promptStep = 0;
+
+    const ecosystemRunner: ExecCommandFn = async (cmd) => {
+      if (cmd[1] === 'usage') {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            status: 'SUCCESS',
+            command: {
+              name: 'usage',
+              data: { groups: [] },
+            },
+          }),
+          stderr: '',
+        };
+      }
+      if (cmd[1] === 'mcp' && cmd[2] === 'list') {
+        return {
+          exitCode: 0,
+          stdout: [
+            '- corp-mcp (disabled by admin) - npx -y @corp/mcp',
+            '- local-mcp (enabled) - npx -y @local/mcp',
+          ].join('\n'),
+          stderr: '',
+        };
+      }
+      if (cmd[1] === 'mcp') {
+        mcpToggleCalls.push([...cmd]);
+        return { exitCode: 0, stdout: 'ok\n', stderr: '' };
+      }
+      return { exitCode: 0, stdout: '', stderr: '' };
+    };
+
+    const ctx = await createTestController({
+      tmp,
+      cwd: tmp,
+      tag: 'agy-1532-adapt',
+      host,
+      previewStore,
+      agentVersion: '1.5.32',
+      onPrompt: (rec, msg, h) => {
+        promptStep += 1;
+        if (promptStep === 1) {
+          h.sendUpdate(rec.sessionId, {
+            sessionUpdate: 'usage_update',
+            used: 200_000,
+            size: 512_000,
+          });
+          h.sendUpdate(rec.sessionId, {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: 'Aligned on 1.5.32' },
+          });
+          h.reply(msg.id, { stopReason: 'end_turn' });
+          return true;
+        }
+        pendingPromptMsg = { id: msg.id, sessionId: rec.sessionId };
+        h.sendUpdate(rec.sessionId, {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'Working...' },
+        });
+        return true;
+      },
+      onRpc: (msg, h) => {
+        if (msg.method === 'session/cancel') {
+          rpcOrder.push('session/cancel');
+          if (pendingPromptMsg) {
+            const p = pendingPromptMsg;
+            pendingPromptMsg = null;
+            h.reply(p.id, { stopReason: 'cancelled' });
+          }
+          return true;
+        }
+        if (msg.method === 'auth/logout') {
+          rpcOrder.push('auth/logout');
+          h.reply(msg.id, {});
+          return true;
+        }
+      },
+      controllerOptions: {
+        env: { AGY_CLI_AUTO_COMPACT_OVERRIDE: '400K' },
+        ecosystemRunner,
+        agySettingsPath,
+      },
+    });
+    await ctx.boot();
+
+    // 1. No ignored-override startup toast on agy >= 1.5.32
+    expect(
+      ctx.controller.store
+        .getState()
+        .toasts.some(t => t.text.includes('AGY_CLI_AUTO_COMPACT_OVERRIDE')),
+    ).toBe(false);
+
+    await ctx.controller.submitInput('Check 1.5.32 ceiling');
+    await waitFor(() => ctx.controller.store.transcript.turns[0]?.status === 'done');
+
+    await ctx.controller.submitInput('/settings interface');
+    await waitFor(() => ctx.controller.store.getState().settings?.page === 'interface');
+    host.input.emitTspEvent({
+      ev: 'change',
+      sf: 'oma',
+      id: 'layer.settings',
+      item: 'agy.usageIndicator.context',
+      value: true,
+    });
+    await waitFor(() => ctx.controller.store.getState().usageIndicators.includes('context'));
+    await ctx.controller.handleKey({
+      name: 'escape',
+      ctrl: false,
+      alt: false,
+      shift: false,
+      meta: false,
+    });
+    await waitFor(() => !ctx.controller.store.getState().settings);
+
+    const nodes = replayWire(host);
+    const topMeter = nodes.get('dock.composer.context');
+    expect(topMeter?.p['label']).toBe('50%');
+    expect(topMeter?.p['total']).toBe('400k');
+
+    const factTexts = Array.from(nodes.values())
+      .filter(n => n.p['role'] === 'omp.composer.fact')
+      .map(n => ((n.p['spans'] as Array<{ t?: string }> | undefined) ?? []).map(s => s.t ?? '').join(''));
+    expect(factTexts).toContain('ctx 50%');
+
+    // /context shows 400k ceiling, accent override row, and NO ignored warning card
+    await ctx.controller.submitInput('/context');
+    await waitFor(() => ctx.controller.store.getState().infoOverlay?.kind === 'context');
+    const ctxNodes = replayWire(host);
+    const contextMeter = ctxNodes.get('layer.info.context-body.meter');
+    expect(contextMeter?.p['label']).toBe('200k (50%)');
+    expect(contextMeter?.p['total']).toBe('400k');
+    expect(ctxNodes.get('layer.info.context-body.compaction-warning')).toBeUndefined();
+    expect(ctxNodes.get('layer.info.context-body.compaction')?.p['items']).toEqual([
+      {
+        k: [{ t: 'Auto-compact', s: 'muted' }],
+        v: [
+          {
+            t: '400k (78%) · override (AGY_CLI_AUTO_COMPACT_OVERRIDE=400K)',
+            s: 'accent mono',
+          },
+        ],
+      },
+    ]);
+    ctx.controller.store.closeInfoOverlay();
+    await waitFor(() => !ctx.controller.store.getState().infoOverlay);
+
+    // /model shows override subtitle
+    await ctx.controller.submitInput('/model');
+    await waitFor(() => ctx.controller.store.getState().picker?.kind === 'model');
+    expect(replayWire(host).get('layer.modal')?.p['subtitle']).toBe(
+      'Auto-compact: 400k (78%) (override)',
+    );
+    ctx.controller.store.closePicker();
+    await waitFor(() => !ctx.controller.store.getState().picker);
+
+    // /usage aligns to 400k ceiling
+    await ctx.controller.submitInput('/usage');
+    await waitFor(() => ctx.controller.store.getState().infoOverlay?.kind === 'usage');
+    const usageJson = JSON.stringify(Array.from(replayWire(host).values()));
+    expect(usageJson).toContain('of 400k (50.0%)');
+    expect(usageJson).toContain('400k (78%) · override (AGY_CLI_AUTO_COMPACT_OVERRIDE=400K)');
+    ctx.controller.store.closeInfoOverlay();
+    await waitFor(() => !ctx.controller.store.getState().infoOverlay);
+
+    // 2. /mcp renders `disabled by admin` badge and blocks toggle
+    await ctx.controller.submitInput('/mcp');
+    await waitFor(
+      () =>
+        ctx.controller.store.getState().picker?.kind === 'mcp' &&
+        !ctx.controller.store.getState().picker?.loading,
+    );
+    const mcpPicker = ctx.controller.store.getState().picker!;
+    const mcpComputed = computePickerData(ctx.controller.store.getState(), mcpPicker, []);
+    const corpItem = mcpComputed.items.find(i => i.id === 'corp-mcp');
+    expect(corpItem?.badges).toContainEqual({ text: 'disabled by admin', tone: 'warning' });
+    const toggleAction = mcpComputed.actions.find(a => a.id === 'toggle');
+    expect(toggleAction?.disabled).toBe('Disabled by admin');
+    const mcpJson = JSON.stringify(Array.from(replayWire(host).values()));
+    expect(mcpJson).toContain('disabled by admin');
+    expect(mcpJson).toContain('cannot be toggled locally');
+    host.input.emit('\r');
+    await Bun.sleep(20);
+    expect(mcpToggleCalls).toHaveLength(0);
+    ctx.controller.store.closePicker();
+    await waitFor(() => !ctx.controller.store.getState().picker);
+
+    // 3. /logout during active streaming turn cancels turn & clears queued input before auth/logout
+    await ctx.controller.submitInput('long running prompt');
+    await waitFor(() => ctx.controller.store.getState().isStreaming);
+    await ctx.controller.submitInput('queued followup');
+    await waitFor(() => ctx.controller.store.getState().queuedMessages.length === 1);
+
+    await ctx.controller.submitInput('/logout');
+    await waitFor(() => ctx.controller.store.getState().infoOverlay?.kind === 'logout_confirm');
+    host.input.emit('\r');
+    await waitFor(() => ctx.controller.store.getState().authRequired !== null);
+
+    expect(rpcOrder).toEqual(['session/cancel', 'auth/logout']);
+    expect(ctx.controller.store.getState().queuedMessages).toHaveLength(0);
+    expect(ctx.controller.store.getState().isStreaming).toBe(false);
+
+    await ctx.shutdown();
+  });
+});

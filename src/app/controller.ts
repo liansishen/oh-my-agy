@@ -85,6 +85,7 @@ import {
   normalizeToolDisplayMode,
   resolveEffectiveTodoProvider,
   saveConfig,
+  supportsAcpAutoCompactOverride,
   supportsNativeUpdateSteps,
   type OmaConfig,
   type TodoProvider,
@@ -1694,7 +1695,8 @@ export class AppController {
       if (
         !retrySessionId &&
         !this.#notifiedAutoCompactOverrideIgnored &&
-        !this.store.getState().activeToast
+        !this.store.getState().activeToast &&
+        !supportsAcpAutoCompactOverride(this.store.getState().agentVersion)
       ) {
         const overrideInfo = parseAutoCompactOverride(
           this.store.getState().autoCompactOverrideRaw
@@ -1704,8 +1706,8 @@ export class AppController {
           const isZh = this.store.getState().locale === 'zh-CN';
           this.store.pushToast(
             isZh
-              ? `检测到 AGY_CLI_AUTO_COMPACT_OVERRIDE=${overrideInfo.raw}，agy acp 服务端当前忽略该变量，自动压缩仍按默认阈值触发（可用 /compact 手动压缩）`
-              : `AGY_CLI_AUTO_COMPACT_OVERRIDE=${overrideInfo.raw} is ignored by agy acp; auto-compaction uses the default threshold (run /compact manually).`,
+              ? `检测到 AGY_CLI_AUTO_COMPACT_OVERRIDE=${overrideInfo.raw}，当前 agy acp (< 1.5.32) 忽略该变量，自动压缩仍按默认阈值触发（可用 /compact 手动压缩）`
+              : `AGY_CLI_AUTO_COMPACT_OVERRIDE=${overrideInfo.raw} is ignored by agy acp (< 1.5.32); auto-compaction uses the default threshold (run /compact manually).`,
             'warning',
             { ttl: 6000 }
           );
@@ -7417,6 +7419,7 @@ export class AppController {
       const mapped: McpServerItem[] = res.servers.map(s => ({
         name: s.name,
         enabled: s.enabled,
+        ...(s.disabledByAdmin ? { disabledByAdmin: true } : {}),
         ...(s.transport ? { transport: s.transport } : {}),
         ...(s.target && /^https?:\/\//i.test(s.target)
           ? { url: s.target }
@@ -7687,6 +7690,13 @@ export class AppController {
     if (!picker || picker.kind !== 'mcp') return;
     const target = picker.mcpServers?.find(s => s.name === serverName);
     if (!target) return;
+    if (target.disabledByAdmin) {
+      this.store.pushToast(`MCP "${serverName}" is disabled by admin policy`, 'warning', {
+        ttl: 3000,
+      });
+      this.scheduler.renderNow();
+      return;
+    }
     const nextEnabled = !target.enabled;
     const res = await setMcpServerEnabled(this.#resolveAgyBin(), serverName, nextEnabled, {
       execCommand: this.#ecosystemRunner,
@@ -9853,6 +9863,23 @@ export class AppController {
 
     this.#logoutInFlightClient = client;
     try {
+      const cancelledPerms = this.store.approvals.cancelAll();
+      for (const perm of cancelledPerms) {
+        this.store.transcript.resolvePermissionOnTool(perm.toolCallId, 'cancelled');
+      }
+      this.store.cancelAllQuestions();
+      this.store.clearQueuedMessages();
+      const logoutState = this.store.getState();
+      if (
+        logoutState.sessionId &&
+        (logoutState.isStreaming ||
+          this.#inFlightPrompts.size > 0 ||
+          logoutState.hasActiveBackgroundTasks ||
+          logoutState.isSwarmWorking)
+      ) {
+        await client.cancel(logoutState.sessionId).catch(() => {});
+      }
+
       await client.logout();
       if (this.#shuttingDown || this.#acpClient !== client) {
         return;
@@ -9860,6 +9887,20 @@ export class AppController {
       this.#bootstrapSeq += 1;
       this.#lastCommittedSession = null;
       this.#stopSwarmWatcher();
+      this.#clearDoneIdleTimer();
+      this.#clearBackgroundDoneTimer();
+      this.#clearToolWatchTimer();
+      this.#clearTodoAutoClearTimer();
+      this.#inFlightPrompts.clear();
+      this.#promptSubmitting = false;
+      this.#awaitingPromptSend = false;
+      this.#drainingQueue = false;
+      this.#workingStartedAt = undefined;
+      this.#deferredPromptResult = null;
+      this.#pendingBackgroundDone = false;
+      this.#awaitingPostToolWakeup = false;
+      this.#backgroundResumeAnchorStepSeq = 0;
+      this.#unsettledSteerTurnIndices = [];
       this.#preservedAnchorTodoState = null;
       this.#hasRestoredUserAnchor = false;
       this.#resetLifecycleToIdle({

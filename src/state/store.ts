@@ -297,6 +297,7 @@ export interface TierInfo {
 export interface McpServerItem {
   readonly name: string;
   readonly enabled: boolean;
+  readonly disabledByAdmin?: boolean;
   readonly transport?: string;
   readonly command?: string;
   readonly url?: string;

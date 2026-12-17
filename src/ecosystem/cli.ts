@@ -162,6 +162,7 @@ function stripAnsi(text: string): string {
 export interface McpServerItem {
   readonly name: string;
   readonly enabled: boolean;
+  readonly disabledByAdmin?: boolean;
   readonly transport?: 'stdio' | 'http' | 'sse' | (string & {});
   readonly target?: string;
   readonly status?: string;
@@ -202,13 +203,28 @@ function normalizeMcpObject(nameFallback: string, obj: Record<string, unknown>):
   const rawName = typeof obj['name'] === 'string' && obj['name'].trim() ? obj['name'].trim() : nameFallback;
   if (!rawName) return null;
 
-  let enabled = true;
-  if (typeof obj['enabled'] === 'boolean') {
-    enabled = obj['enabled'];
-  } else if (typeof obj['disabled'] === 'boolean') {
-    enabled = !obj['disabled'];
-  } else if (typeof obj['status'] === 'string') {
-    enabled = !/disabled|off|inactive/i.test(obj['status']);
+  const rawStatusStr = typeof obj['status'] === 'string' ? obj['status'].trim() : '';
+  const rawDetailStr =
+    typeof obj['detail'] === 'string'
+      ? obj['detail'].trim()
+      : typeof obj['description'] === 'string'
+        ? obj['description'].trim()
+        : '';
+  const disabledByAdmin =
+    obj['disabledByAdmin'] === true ||
+    obj['disabled_by_admin'] === true ||
+    /\bdisabled\s+by\s+admin\b/i.test(rawStatusStr) ||
+    /\bdisabled\s+by\s+admin\b/i.test(rawDetailStr);
+
+  let enabled = !disabledByAdmin;
+  if (!disabledByAdmin) {
+    if (typeof obj['enabled'] === 'boolean') {
+      enabled = obj['enabled'];
+    } else if (typeof obj['disabled'] === 'boolean') {
+      enabled = !obj['disabled'];
+    } else if (rawStatusStr) {
+      enabled = !/disabled|off|inactive/i.test(rawStatusStr);
+    }
   }
 
   const url = typeof obj['url'] === 'string' ? obj['url'].trim() : undefined;
@@ -223,22 +239,15 @@ function normalizeMcpObject(nameFallback: string, obj: Record<string, unknown>):
 
   const rawType = typeof obj['type'] === 'string' ? obj['type'].trim() : undefined;
   const transport = rawType || inferTransportFromTarget(target);
-  const status =
-    typeof obj['status'] === 'string'
-      ? obj['status'].trim()
-      : enabled
-        ? 'enabled'
-        : 'disabled';
-  const detail =
-    typeof obj['detail'] === 'string'
-      ? obj['detail'].trim()
-      : typeof obj['description'] === 'string'
-        ? obj['description'].trim()
-        : target;
+  const status = disabledByAdmin
+    ? 'disabled by admin'
+    : rawStatusStr || (enabled ? 'enabled' : 'disabled');
+  const detail = rawDetailStr || target;
 
   return {
     name: rawName,
     enabled,
+    ...(disabledByAdmin ? { disabledByAdmin: true } : {}),
     transport,
     target,
     status,
@@ -316,6 +325,7 @@ export function parseMcpListOutput(stdout: string): McpServerItem[] {
     let detail = '';
     let status: string | undefined;
     let transport: string | undefined;
+    let disabledByAdmin = false;
 
     // Pattern A: `name (disabled) - cmd` or `name [enabled]: cmd`
     const annotatedMatch =
@@ -330,9 +340,15 @@ export function parseMcpListOutput(stdout: string): McpServerItem[] {
       const tailCols = colParts.slice(1);
       const targetParts: string[] = [];
       for (const col of tailCols) {
-        if (/^(enabled|disabled|active|inactive|connected|disconnected|error)$/i.test(col)) {
-          status = col.toLowerCase();
-          enabledHint = !/^(disabled|inactive)$/i.test(col);
+        if (/^(?:disabled\s+by\s+admin|enabled|disabled|active|inactive|connected|disconnected|error)$/i.test(col)) {
+          if (/^disabled\s+by\s+admin$/i.test(col)) {
+            disabledByAdmin = true;
+            status = 'disabled by admin';
+            enabledHint = false;
+          } else if (!disabledByAdmin) {
+            status = col.toLowerCase();
+            enabledHint = !/^(disabled|inactive)$/i.test(col);
+          }
         } else if (/^(stdio|http|sse)$/i.test(col)) {
           transport = col.toLowerCase();
         } else {
@@ -345,10 +361,17 @@ export function parseMcpListOutput(stdout: string): McpServerItem[] {
       const tag = (annotatedMatch[2] ?? annotatedMatch[3] ?? '').trim();
       detail = (annotatedMatch[4] ?? '').trim();
       if (tag) {
+        if (/\bdisabled\s+by\s+admin\b/i.test(tag)) {
+          disabledByAdmin = true;
+          status = 'disabled by admin';
+          enabledHint = false;
+        }
         for (const token of tag.split(/[,/\s]+/).filter(Boolean)) {
           if (/^(enabled|disabled|active|inactive|connected|disconnected)$/i.test(token)) {
-            status = token.toLowerCase();
-            enabledHint = !/^(disabled|inactive)$/i.test(token);
+            if (!disabledByAdmin) {
+              status = token.toLowerCase();
+              enabledHint = !/^(disabled|inactive)$/i.test(token);
+            }
           } else if (/^(stdio|http|sse)$/i.test(token)) {
             transport = token.toLowerCase();
           }
@@ -367,16 +390,23 @@ export function parseMcpListOutput(stdout: string): McpServerItem[] {
     if (!name || seen.has(name)) continue;
     seen.add(name);
 
+    if (/\bdisabled\s+by\s+admin\b/i.test(detail)) {
+      disabledByAdmin = true;
+      status = 'disabled by admin';
+      enabledHint = false;
+    }
+
     const disabledInDetail = /\bdisabled\b/i.test(detail);
-    const enabled = enabledHint ?? !disabledInDetail;
+    const enabled = disabledByAdmin ? false : (enabledHint ?? !disabledInDetail);
     const resolvedTransport = transport ?? inferTransportFromTarget(detail);
 
     servers.push({
       name,
       enabled,
+      ...(disabledByAdmin ? { disabledByAdmin: true } : {}),
       transport: resolvedTransport,
       target: detail || undefined,
-      status: status ?? (enabled ? 'enabled' : 'disabled'),
+      status: disabledByAdmin ? 'disabled by admin' : (status ?? (enabled ? 'enabled' : 'disabled')),
       detail: detail || undefined,
     });
   }
@@ -1296,6 +1326,8 @@ function formatBoundedFailureText(raw: string): string | undefined {
   const cleaned = sanitizeCliText(raw)
     .replace(/\r\n?/g, '\n')
     .replace(/\n{3,}/g, '\n\n')
+    .trim()
+    .replace(/^Eligibility check failed:\s*PERMISSION_DENIED\s*\(code\s*403\):\s*/i, '')
     .trim();
   if (!cleaned || cleaned === '{}' || cleaned === '[]') {
     return undefined;

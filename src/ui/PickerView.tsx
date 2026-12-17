@@ -32,6 +32,7 @@ import {
   formatAutoCompactSummary,
   parseOrchestratorModelSpec,
 } from '../config/agy_settings';
+import { supportsAcpAutoCompactOverride } from '../config/config';
 import {
   inferModelProvider,
   MODEL_PROVIDER_META,
@@ -774,6 +775,10 @@ export function computePickerData(
         ? formatAutoCompactSummary(state.autoCompactOverrideRaw, state.usage?.size)
         : null;
 
+    const acpAutoCompactSupported = supportsAcpAutoCompactOverride(
+      state.agentVersion ?? state.agentInfo?.version,
+    );
+
     return {
       ...(isOrchestratorRole
         ? {
@@ -784,9 +789,13 @@ export function computePickerData(
           }
         : autoCompact?.isOverride && autoCompact.info
           ? {
-              subtitle: isZh
-                ? `自动压缩：默认（AGY_CLI_AUTO_COMPACT_OVERRIDE=${autoCompact.info.raw} 在 agy acp 中未生效）`
-                : `Auto-compact: Default (AGY_CLI_AUTO_COMPACT_OVERRIDE=${autoCompact.info.raw} ignored by agy acp)`,
+              subtitle: acpAutoCompactSupported
+                ? isZh
+                  ? `自动压缩：${autoCompact.compactLabel}（已覆盖）`
+                  : `Auto-compact: ${autoCompact.compactLabel} (override)`
+                : isZh
+                  ? `自动压缩：默认（AGY_CLI_AUTO_COMPACT_OVERRIDE=${autoCompact.info.raw} 在 agy acp 中未生效）`
+                  : `Auto-compact: Default (AGY_CLI_AUTO_COMPACT_OVERRIDE=${autoCompact.info.raw} ignored by agy acp)`,
             }
           : {}),
       icon: isOrchestratorRole ? 'plan' : 'cpu',
@@ -995,7 +1004,15 @@ export function computePickerData(
         detail: srv.command || srv.url || srv.detail || srv.transport,
         badges: [
           ...(srv.transport ? [{ text: srv.transport, tone: 'muted' as Tone }] : []),
-          { text: srv.enabled ? 'enabled' : 'disabled', tone: srv.enabled ? 'success' : 'muted' },
+          srv.disabledByAdmin
+            ? {
+                text: isZh ? '管理员禁用' : 'disabled by admin',
+                tone: 'warning' as Tone,
+              }
+            : {
+                text: srv.enabled ? 'enabled' : 'disabled',
+                tone: (srv.enabled ? 'success' : 'muted') as Tone,
+              },
         ],
         ...(hits.length > 0 ? { hits } : {}),
       });
@@ -1037,7 +1054,15 @@ export function computePickerData(
               : 'Enable',
           keys: ['enter'],
           primary: true,
-          disabled: selectedMcp ? undefined : isZh ? '未选中服务器' : 'No server selected',
+          disabled: selectedMcp?.disabledByAdmin
+            ? isZh
+              ? '已由管理员策略禁用'
+              : 'Disabled by admin'
+            : selectedMcp
+              ? undefined
+              : isZh
+                ? '未选中服务器'
+                : 'No server selected',
         },
         { id: 'refresh', label: tr('common.refresh'), keys: ['ctrl+r'] },
         { id: 'close', label: tr('common.close'), keys: ['esc'], end: true },
@@ -1718,10 +1743,12 @@ function renderPickerPreview(
             {
               k: [{ t: 'Status', s: 'muted' }],
               v: [
-                {
-                  t: srv.enabled ? 'Enabled' : 'Disabled',
-                  s: srv.enabled ? 'success' : 'muted',
-                },
+                srv.disabledByAdmin
+                  ? { t: 'Disabled by admin', s: 'warning' }
+                  : {
+                      t: srv.enabled ? 'Enabled' : 'Disabled',
+                      s: srv.enabled ? 'success' : 'muted',
+                    },
               ],
             },
             ...(srv.transport
@@ -1747,10 +1774,15 @@ function renderPickerPreview(
           key="note"
           wrap="word"
           spans={[
-            {
-              t: 'Press Enter to toggle this MCP server via agy mcp. Start a new session or reconnect for changes to take effect.',
-              s: 'muted',
-            },
+            srv.disabledByAdmin
+              ? {
+                  t: 'This MCP server is disabled by administrator policy and cannot be toggled locally.',
+                  s: 'warning',
+                }
+              : {
+                  t: 'Press Enter to toggle this MCP server via agy mcp. Start a new session or reconnect for changes to take effect.',
+                  s: 'muted',
+                },
           ]}
         />
       </col>
