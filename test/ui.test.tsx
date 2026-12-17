@@ -4847,10 +4847,10 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     const runPromise = controller.run();
     await controller.readyPromise;
 
-    const replayNodes = (): Map<string, { p: Record<string, unknown> }> => {
-      const nodes = new Map<string, { p: Record<string, unknown> }>();
+    const replayNodes = (): Map<string, { k: string; p: Record<string, unknown> }> => {
+      const nodes = new Map<string, { k: string; p: Record<string, unknown> }>();
       const addSubtree = (node: WireNode): void => {
-        nodes.set(node.id, { p: { ...(node.p ?? {}) } });
+        nodes.set(node.id, { k: node.k, p: { ...(node.p ?? {}) } });
         if (Array.isArray(node.c)) {
           for (const child of node.c) {
             addSubtree(child);
@@ -4889,8 +4889,8 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     };
 
     const findDiffNode = (
-      nodes: Map<string, { p: Record<string, unknown> }>
-    ): { p: Record<string, unknown> } | undefined => {
+      nodes: Map<string, { k: string; p: Record<string, unknown> }>
+    ): { k: string; p: Record<string, unknown> } | undefined => {
       for (const [id, node] of nodes) {
         if (id.startsWith('layer.git.app.main.diff-')) return node;
       }
@@ -4932,11 +4932,79 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     let nodes = replayNodes();
     expect(nodes.get('layer.git')?.p?.['size']).toBe('full');
     expect(nodes.get('layer.git')?.p?.['role']).toBe('oma.overlay.git');
+    expect(nodes.get('layer.git.app')?.k).toBe('row');
     expect(nodes.get('layer.git.app')?.p?.['role']).toBe('omp.app.git');
+    expect(nodes.get('layer.git.app.main.bar.tools.views')?.p?.['variant']).toBe('segmented');
+    expect(nodes.get('layer.git.app.side.head.style')?.p?.['variant']).toBe('segmented');
+    expect(nodes.get('layer.git.app.main.bar.tools.nav.prev')?.p?.['variant']).toBe('quiet');
+    expect(nodes.get('layer.git.app.main.bar.tools.nav.next')?.p?.['variant']).toBe('quiet');
+    expect(nodes.get('layer.git.app.main.bar.tools.whitespace')?.p?.['role']).toBe('omp.app.ibtn');
+    expect(nodes.get('layer.git.app.main.bar.tools.whitespace')?.p?.['variant']).toBe('quiet');
+    expect(nodes.get('layer.git.app.main.bar.tools.whitespace')?.p?.['icon']).toBe('type');
+    expect(nodes.get('layer.git.app.main.bar.tools.wrap')?.p?.['variant']).toBe('quiet');
+    expect(nodes.get('layer.git.app.main.bar.tools.refresh')?.p?.['variant']).toBe('quiet');
+    expect(nodes.get('layer.git.app.main.bar.tools.close')?.p?.['variant']).toBe('quiet');
+    expect(nodes.get('layer.git.app.side.changes.unstaged-head.acts.stage-all')?.p?.['variant']).toBe('quiet');
+
+    // Unfocused filter, commit summary, and commit body render clean <text> previews until focused
+    expect(nodes.get('layer.git.app.side.filter')?.p?.['role']).toBe('omp.app.git.field');
+    expect(nodes.get('layer.git.app.side.filter.display')?.k).toBe('text');
+    expect(nodes.get('layer.git.app.side.filter.input')).toBeUndefined();
+    expect(nodes.get('layer.git.app.side.commit.summary')?.k).toBe('text');
+    expect(nodes.get('layer.git.app.side.commit.summary')?.p?.['role']).toBe('omp.app.git.summary');
+    expect(nodes.get('layer.git.app.side.commit.summary.input')).toBeUndefined();
+    expect(nodes.get('layer.git.app.side.commit.body')?.k).toBe('text');
+    expect(nodes.get('layer.git.app.side.commit.body')?.p?.['role']).toBe('omp.app.git.body');
+
     const diffNode = findDiffNode(nodes);
     expect(diffNode?.p?.['role']).toBe('omp.app.git.diff');
     expect(diffNode?.p?.['mode']).toBe('split');
     expect(String(diffNode?.p?.['text'] ?? '')).toContain('hello world');
+
+    // Focus transitions mount `.on` WITHOUT `.sf-act` (`actions`) and switch to full-width <input>/<editor>
+    host.input.emit('/');
+    await waitFor(() => replayNodes().get('layer.git.app.side.filter')?.p?.['role'] === 'omp.app.git.field.on');
+    expect(replayNodes().get('layer.git.app.side.filter')?.p?.['actions']).toBeUndefined();
+    expect(replayNodes().get('layer.git.app.side.filter.input')?.k).toBe('input');
+    expect(replayNodes().get('layer.git.app.side.filter.input')?.p?.['sendable']).toBe(false);
+    expect(controller.store.getDesiredSurfaceFocus()).toBe(GIT_FILTER_NODE_ID);
+    host.input.emit('\x1b');
+    await waitFor(() => controller.store.getState().gitOverlay?.focusedField === null);
+
+    host.input.emit('c');
+    await waitFor(() => replayNodes().get('layer.git.app.side.commit.summary')?.p?.['role'] === 'omp.app.git.summary.on');
+    expect(replayNodes().get('layer.git.app.side.commit.summary')?.k).toBe('row');
+    expect(replayNodes().get('layer.git.app.side.commit.summary')?.p?.['actions']).toBeUndefined();
+    expect(replayNodes().get('layer.git.app.side.commit.summary.input')?.k).toBe('input');
+    expect(replayNodes().get('layer.git.app.side.commit.summary.input')?.p?.['sendable']).toBe(false);
+    expect(replayNodes().get('layer.git.app.side.commit.summary.left')?.k).toBe('text');
+    expect(controller.store.getDesiredSurfaceFocus()).toBe('layer.git.app.side.commit.summary.input');
+    host.input.emit('\t');
+    await waitFor(() => replayNodes().get('layer.git.app.side.commit.body')?.p?.['role'] === 'omp.app.git.body.on');
+    expect(replayNodes().get('layer.git.app.side.commit.body')?.k).toBe('editor');
+    expect(replayNodes().get('layer.git.app.side.commit.body')?.p?.['actions']).toBeUndefined();
+    expect(replayNodes().get('layer.git.app.side.commit.body')?.p?.['sendable']).toBe(false);
+    expect(replayNodes().get('layer.git.app.side.commit.body')?.p?.['maxLines']).toBe(5);
+    expect(controller.store.getDesiredSurfaceFocus()).toBe('layer.git.app.side.commit.body');
+    host.input.emit('\x1b');
+    await waitFor(() => controller.store.getState().gitOverlay?.focusedField === null);
+
+    // Ignore-whitespace toggle (`b`) updates button state & state.ignoreWhitespace
+    host.input.emit('b');
+    await waitFor(() => controller.store.getState().gitOverlay?.ignoreWhitespace === true);
+    expect(replayNodes().get('layer.git.app.main.bar.tools.whitespace')?.p?.['role']).toBe('omp.app.ibtn.set');
+    expect(replayNodes().get('layer.git.app.main.bar.tools.whitespace')?.p?.['on']).toBe(true);
+
+    // Narrow viewport resize switches to vertical `omp.app.git-narrow` (hiding whitespace/wrap like omp) and wide resize restores `omp.app.git`
+    host.input.emitTspEvent({ ev: 'resize', cols: 88, rows: 40 });
+    await waitFor(() => replayNodes().get('layer.git.app')?.p?.['role'] === 'omp.app.git-narrow');
+    expect(replayNodes().get('layer.git.app')?.k).toBe('col');
+    expect(replayNodes().get('layer.git.app.main.bar.tools.whitespace')).toBeUndefined();
+    expect(replayNodes().get('layer.git.app.main.bar.tools.wrap')).toBeUndefined();
+    host.input.emitTspEvent({ ev: 'resize', cols: 120, rows: 40 });
+    await waitFor(() => replayNodes().get('layer.git.app')?.p?.['role'] === 'omp.app.git');
+    expect(replayNodes().get('layer.git.app')?.k).toBe('row');
+    expect(replayNodes().get('layer.git.app.main.bar.tools.whitespace')).toBeDefined();
 
     // 3. View mode switching (`inline`, `split`) and sidebar style (`tree`)
     host.input.emitTspEvent({
@@ -5000,6 +5068,30 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
       const g = controller.store.getState().gitOverlay;
       return Boolean(g && !g.loading && g.snapshot?.headCommit?.subject === 'feat: update greeting');
     });
+    host.input.emit('q');
+    await waitFor(() => controller.store.getState().gitOverlay === null);
+
+    // 7. zh-CN locale localizes all tabs, section headings, empty labels, and buttons
+    controller.store.setLocalePreference('zh-CN');
+    await controller.submitInput('/git');
+    await waitFor(() => {
+      const g = controller.store.getState().gitOverlay;
+      return Boolean(g && !g.loading && replayNodes().has('layer.git.app.main.bar.tools.views'));
+    });
+    const zhNodes = replayNodes();
+    const viewItems = zhNodes.get('layer.git.app.main.bar.tools.views')?.p?.['items'] as Array<{
+      id: string;
+      label: string;
+    }>;
+    expect(viewItems.map(i => `${i.id}:${i.label}`)).toEqual(['file:文件', 'split:分栏', 'inline:内联']);
+    const styleItems = zhNodes.get('layer.git.app.side.files-head.style')?.p?.['items'] as Array<{
+      id: string;
+      label: string;
+    }>;
+    expect(styleItems.map(i => `${i.id}:${i.label}`)).toEqual(['path:路径', 'tree:目录树']);
+    expect(String(zhNodes.get('layer.git.app.main.bar.tools.whitespace')?.p?.['title'] ?? '')).toContain(
+      '忽略空格变更'
+    );
     host.input.emit('q');
     await waitFor(() => controller.store.getState().gitOverlay === null);
 

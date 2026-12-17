@@ -218,6 +218,15 @@ export function PlanReviewView(props: PlanReviewViewProps): JSX.Element {
       );
     }
   } else {
+    if (planReview.statusMessage) {
+      footerElements.push(
+        <text
+          key="statusMsg"
+          wrap="word"
+          spans={[{ s: 'success', t: planReview.statusMessage }]}
+        />,
+      );
+    }
     footerElements.push(
       <row key="dock" role="omp.plan.dock" gap="sm" align="center">
         {(canApprove || hasFeedback) && (
@@ -288,11 +297,6 @@ export function PlanReviewView(props: PlanReviewViewProps): JSX.Element {
         renderHint([], isZh ? '选中文本可批注' : 'select text to comment', 'docCommentHint'),
       );
     }
-    if (planReview.statusMessage) {
-      hintNodes.push(
-        <text key="statusMsg" spans={[{ s: 'success', t: planReview.statusMessage }]} />,
-      );
-    }
     if (hintNodes.length > 0) {
       footerElements.push(
         <row key="hints" role="omp.overlay.hints" gap="md" wrap>
@@ -312,24 +316,22 @@ export function PlanReviewView(props: PlanReviewViewProps): JSX.Element {
       head={title}
       meta={headMeta}
     >
+      {planReview.artifacts.length > 1 && (
+        <tabs
+          key="artifacts"
+          variant="segmented"
+          active={planReview.artifactPath}
+          items={planReview.artifacts.map(art => ({
+            id: art.path,
+            label: art.name,
+          }))}
+          onSelect={ev => callbacks.onSwitchArtifact(ev.item)}
+        />
+      )}
       <col key="root" gap="md">
-        {planReview.artifacts.length > 1 && (
-          <tabs
-            key="artifacts"
-            variant="segmented"
-            active={planReview.artifactPath}
-            items={planReview.artifacts.map(art => ({
-              id: art.path,
-              label: art.name,
-            }))}
-            onSelect={ev => callbacks.onSwitchArtifact(ev.item)}
-          />
-        )}
         {sidebarShown ? (
-          <row key="split" gap="lg" align="start">
-            <col key="sidebar" max={{ w: '32ch' }} shrink={0}>
-              {tocList}
-            </col>
+          <row key="split" gap="lg">
+            {tocList}
             {docColumn}
           </row>
         ) : (

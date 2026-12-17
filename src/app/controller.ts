@@ -418,6 +418,8 @@ export interface AppControllerOptions {
   readonly replayDrainQuietMs?: number;
   /** Optional initial terminal row count override (for deterministic Swarm Overview height tests). */
   readonly terminalRows?: number;
+  /** Optional initial terminal column count override (for deterministic responsive layout tests). */
+  readonly terminalCols?: number;
   /** Optional pre-probed `agy` version so the welcome card displays it on the first frame. */
   readonly initialAgentVersion?: string;
   /** Optional delay override (ms) before auto-hiding completed HUD todos (< 0 disables auto-hide). Default: 60000. */
@@ -1025,6 +1027,13 @@ export class AppController {
         this.session.caps.kinds.length === 0 || this.session.caps.kinds.includes('prefs'),
       welcomeLogoBlobId: initialWelcomeLogoBlobId,
       ...(options.terminalRows !== undefined ? { terminalRows: options.terminalRows } : {}),
+      ...(options.terminalCols !== undefined
+        ? { terminalCols: options.terminalCols }
+        : typeof this.session.caps.cols === 'number' &&
+            Number.isFinite(this.session.caps.cols) &&
+            this.session.caps.cols > 0
+          ? { terminalCols: this.session.caps.cols }
+          : {}),
       ...(options.initialAgentVersion ? { initialAgentVersion: options.initialAgentVersion } : {}),
       ...(autoCompactOverrideRaw ? { autoCompactOverrideRaw } : {}),
       now: this.#now,
@@ -3133,6 +3142,11 @@ export class AppController {
         this.store.setTerminalRows(eventRows);
       } else if (typeof process.stdout?.rows === 'number' && process.stdout.rows > 0) {
         this.store.setTerminalRows(process.stdout.rows);
+      }
+      if (typeof event.cols === 'number' && Number.isFinite(event.cols) && event.cols > 0) {
+        this.store.setTerminalCols(event.cols);
+      } else if (typeof process.stdout?.columns === 'number' && process.stdout.columns > 0) {
+        this.store.setTerminalCols(process.stdout.columns);
       }
       this.scheduler.renderNow();
       this.osc.reassertCursorHidden();
@@ -11807,6 +11821,7 @@ export class AppController {
     const gitEnv = git.snapshot?.gitEnv;
     const diff = await loadGitFileDiff(repoRoot, file, {
       wholeFile: git.viewMode === 'file',
+      ignoreWhitespace: git.ignoreWhitespace,
       headSha: git.snapshot?.headCommit?.sha,
       parentSha: git.snapshot?.headCommit?.parents[0],
       ...(gitEnv ? { gitEnv } : {}),
@@ -11874,6 +11889,33 @@ export class AppController {
     }
   }
 
+  async #toggleGitOverlayWhitespace(): Promise<void> {
+    const git = this.store.getState().gitOverlay;
+    if (!git) return;
+    this.store.toggleGitIgnoreWhitespace();
+    const state = this.store.getState();
+    const next = state.gitOverlay;
+    const isZh = state.locale === 'zh-CN';
+    this.store.setGitOverlayStatus({
+      text: isZh
+        ? next?.ignoreWhitespace
+          ? '已忽略空格变更'
+          : '已显示全部变更'
+        : next?.ignoreWhitespace
+          ? 'Ignoring whitespace changes'
+          : 'Showing all changes',
+      tone: 'muted',
+    });
+    this.scheduler.renderNow();
+    if (next?.selectedFileKey) {
+      const files = getAllVisibleGitFiles(next.snapshot, next.filterQuery);
+      const cur = files.find(f => gitFileKey(f.area, f.path) === next.selectedFileKey);
+      if (cur) {
+        await this.#loadGitOverlayDiff(cur);
+      }
+    }
+  }
+
   async #runGitOverlayStage(file: GitChangedFile, op: 'stage' | 'unstage'): Promise<void> {
     const state = this.store.getState();
     const git = state.gitOverlay;
@@ -11892,8 +11934,15 @@ export class AppController {
         op === 'stage'
           ? await stageGitFiles(repoRoot, targetPaths, opts)
           : await unstageGitFiles(repoRoot, targetPaths, opts);
+      const isZh = state.locale === 'zh-CN';
+      const statusText =
+        res.ok && isZh
+          ? op === 'stage'
+            ? `已暂存 ${file.path}`
+            : `已取消暂存 ${file.path}`
+          : res.message;
       this.store.setGitOverlayStatus({
-        text: res.message,
+        text: statusText,
         tone: res.ok ? 'success' : 'error',
       });
       await this.#refreshGitOverlay();
@@ -11921,8 +11970,15 @@ export class AppController {
         op === 'stage'
           ? await stageGitFiles(repoRoot, 'all', opts)
           : await unstageGitFiles(repoRoot, 'all', opts);
+      const isZh = state.locale === 'zh-CN';
+      const statusText =
+        res.ok && isZh
+          ? op === 'stage'
+            ? '已暂存全部更改'
+            : '已取消暂存全部更改'
+          : res.message;
       this.store.setGitOverlayStatus({
-        text: res.message,
+        text: statusText,
         tone: res.ok ? 'success' : 'error',
       });
       await this.#refreshGitOverlay();
@@ -11960,8 +12016,14 @@ export class AppController {
         },
       );
       if (res.ok) {
+        const isZh = state.locale === 'zh-CN';
+        const statusText = isZh
+          ? git.commitAmend
+            ? '已修正上一次提交'
+            : `已提交：${git.commitSummary.trim()}`
+          : res.message;
         this.store.clearGitCommitForm();
-        this.store.setGitOverlayStatus({ text: res.message, tone: 'success' });
+        this.store.setGitOverlayStatus({ text: statusText, tone: 'success' });
         await this.#refreshGitOverlay();
         void this.#refreshGitStatus({ force: true });
         this.syncFocus();
@@ -12108,27 +12170,31 @@ export class AppController {
       this.scheduler.renderNow();
       return;
     }
+    if (name === 'b' && !key.ctrl && !key.alt && !key.meta) {
+      await this.#toggleGitOverlayWhitespace();
+      return;
+    }
     if (name === 't' && !key.ctrl && !key.alt && !key.meta) {
       this.store.setGitSidebarStyle(git.sidebarStyle === 'path' ? 'tree' : 'path');
       this.scheduler.renderNow();
       return;
     }
     if (name === 'v' && !key.ctrl && !key.alt && !key.meta) {
-      const order: readonly GitDiffViewMode[] = ['split', 'inline', 'file'];
+      const order: readonly GitDiffViewMode[] = ['file', 'split', 'inline'];
       const next = order[(order.indexOf(git.viewMode) + 1) % order.length]!;
       await this.#setGitOverlayViewMode(next);
       return;
     }
     if (key.text === '1' && !key.ctrl && !key.alt && !key.meta) {
-      await this.#setGitOverlayViewMode('split');
+      await this.#setGitOverlayViewMode('file');
       return;
     }
     if (key.text === '2' && !key.ctrl && !key.alt && !key.meta) {
-      await this.#setGitOverlayViewMode('inline');
+      await this.#setGitOverlayViewMode('split');
       return;
     }
     if (key.text === '3' && !key.ctrl && !key.alt && !key.meta) {
-      await this.#setGitOverlayViewMode('file');
+      await this.#setGitOverlayViewMode('inline');
       return;
     }
     if (name === 'c' && !key.ctrl && !key.alt && !key.meta && git.snapshot && !git.snapshot.clean) {
@@ -13036,6 +13102,9 @@ export class AppController {
           onToggleWrap: () => {
             this.store.toggleGitWrap();
             this.scheduler.renderNow();
+          },
+          onToggleIgnoreWhitespace: () => {
+            void this.#toggleGitOverlayWhitespace();
           },
           onSetSidebarStyle: style => {
             this.store.setGitSidebarStyle(style);

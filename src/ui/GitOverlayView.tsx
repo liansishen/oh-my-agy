@@ -22,6 +22,7 @@ export const GIT_LIST_STAGED_PREFIX = 'layer.git.app.side.changes.staged.';
 export const GIT_LIST_COMMIT_PREFIX = 'layer.git.app.side.commit-wrap.commit-files.';
 
 const SUMMARY_LIMIT = 72;
+export const GIT_NARROW_MAX_COLS = 100;
 
 export interface GitOverlayCallbacks {
   readonly onClose: () => void;
@@ -30,6 +31,7 @@ export interface GitOverlayCallbacks {
   readonly onStepFile: (delta: -1 | 1) => void;
   readonly onSetViewMode: (mode: GitDiffViewMode) => void;
   readonly onToggleWrap: () => void;
+  readonly onToggleIgnoreWhitespace: () => void;
   readonly onSetSidebarStyle: (style: GitSidebarStyle) => void;
   readonly onToggleSectionFold: (area: 'unstaged' | 'staged') => void;
   readonly onToggleDirFold: (dirKey: string) => void;
@@ -52,6 +54,7 @@ export interface GitOverlayCallbacks {
 export interface GitOverlayViewProps {
   readonly locale?: SupportedLocale;
   readonly git: GitOverlayState;
+  readonly terminalCols?: number;
   readonly callbacks: GitOverlayCallbacks;
 }
 
@@ -73,6 +76,16 @@ const KIND_TONE: Readonly<Record<GitChangeKind, Tone>> = {
   copied: 'info',
   untracked: 'muted',
   conflicted: 'error',
+};
+
+const KIND_LABEL_ZH: Readonly<Record<GitChangeKind, string>> = {
+  modified: '已修改',
+  added: '已新增',
+  deleted: '已删除',
+  renamed: '已重命名',
+  copied: '已复制',
+  untracked: '未跟踪',
+  conflicted: '冲突',
 };
 
 function sanitizeGitNodeKey(raw: string, fallback: string): string {
@@ -102,6 +115,7 @@ function renderFileList(
   selectedFileKey: string | null,
   style: GitSidebarStyle,
   emptyText: string,
+  isZh: boolean,
   callbacks: GitOverlayCallbacks,
 ): JSX.Element {
   const usedKeys = new Set<string>();
@@ -212,18 +226,32 @@ function renderFileList(
           <item
             key={nodeKey}
             label={label}
-            detail={file.origPath ? [{ t: `from ${file.origPath}`, s: 'dim' }] : undefined}
+            detail={
+              file.origPath
+                ? [{ t: isZh ? `来自 ${file.origPath}` : `from ${file.origPath}`, s: 'dim' }]
+                : undefined
+            }
             value={stats.length > 0 ? stats : undefined}
             hint={[KIND_LETTER[file.kind]]}
             tone={KIND_TONE[file.kind]}
             role={`omp.app.git.file-d${style === 'tree' ? entry.depth : 0}`}
-            title={`${file.kind}: ${file.path}${
-              file.area === 'unstaged'
-                ? ' (double-click or Space to stage)'
-                : file.area === 'staged'
-                  ? ' (double-click or Space to unstage)'
-                  : ''
-            }`}
+            title={
+              isZh
+                ? `${KIND_LABEL_ZH[file.kind]}：${file.path}${
+                    file.area === 'unstaged'
+                      ? '（双击或按空格暂存）'
+                      : file.area === 'staged'
+                        ? '（双击或按空格取消暂存）'
+                        : ''
+                  }`
+                : `${file.kind}: ${file.path}${
+                    file.area === 'unstaged'
+                      ? ' (double-click or Space to stage)'
+                      : file.area === 'staged'
+                        ? ' (double-click or Space to unstage)'
+                        : ''
+                  }`
+            }
           />
         );
       })}
@@ -244,13 +272,13 @@ function renderFileList(
  *     over HEAD commit's changed files
  */
 export function GitOverlayView(props: GitOverlayViewProps): JSX.Element {
-  const { locale = 'en', git, callbacks } = props;
+  const { locale = 'en', git, terminalCols, callbacks } = props;
   const isZh = locale === 'zh-CN';
   const tr = createTranslator(locale);
   const snap = git.snapshot;
   const selectedFile = findSelectedFile(git);
 
-  const renderToolbar = (): JSX.Element => {
+  const renderToolbar = (isNarrow: boolean): JSX.Element => {
     const leftNodes: JSX.Element[] = [];
     if (selectedFile) {
       const slash = selectedFile.path.lastIndexOf('/');
@@ -306,20 +334,32 @@ export function GitOverlayView(props: GitOverlayViewProps): JSX.Element {
                       : 'Unstaged',
                 tone: 'warning' as const,
               }
-            : { text: snap?.headCommit?.shortSha ?? 'commit', tone: 'accent' as const };
+            : { text: snap?.headCommit?.shortSha ?? (isZh ? '提交' : 'commit'), tone: 'accent' as const };
       leftNodes.push(<badge key="scope" text={scope.text} tone={scope.tone} />);
     } else {
       leftNodes.push(
         <text
           key="path"
           role="omp.app.git.path"
-          spans={[{ t: snap?.branch ?? 'Git', s: 'muted' }]}
+          spans={[{ t: snap?.branch ?? (snap ? (isZh ? '游离 HEAD' : 'detached') : 'Git'), s: 'muted' }]}
         />,
       );
     }
 
     const canStageSelected = selectedFile?.area === 'unstaged';
     const canUnstageSelected = selectedFile?.area === 'staged';
+    const prevTitle = isZh ? '上一个文件 ([)' : 'Previous file ([)';
+    const nextTitle = isZh ? '下一个文件 (])' : 'Next file (])';
+    const wsTitle = git.ignoreWhitespace
+      ? isZh
+        ? '已忽略空格变更，点击显示全部 (b)'
+        : 'Ignoring whitespace changes; show all (b)'
+      : isZh
+        ? '忽略空格变更 (b)'
+        : 'Ignore whitespace (b)';
+    const wrapTitle = isZh ? '自动换行 (w)' : 'Wrap long lines (w)';
+    const refreshTitle = isZh ? '刷新仓库状态 (r)' : 'Refresh repository (r)';
+    const closeTitle = isZh ? '关闭 (Esc / q)' : 'Close (Esc / q)';
 
     return (
       <row key="bar" role="omp.app.git.bar" justify="between" align="center">
@@ -331,16 +371,20 @@ export function GitOverlayView(props: GitOverlayViewProps): JSX.Element {
             <button
               key="prev"
               role="omp.app.ibtn"
+              variant="quiet"
               icon="chev-up"
-              title="Previous file ([)"
+              title={prevTitle}
+              aria={prevTitle}
               actions={{ click: 'git.prev' }}
               onClick={() => callbacks.onStepFile(-1)}
             />
             <button
               key="next"
               role="omp.app.ibtn"
+              variant="quiet"
               icon="chev"
-              title="Next file (])"
+              title={nextTitle}
+              aria={nextTitle}
               actions={{ click: 'git.next' }}
               onClick={() => callbacks.onStepFile(1)}
             />
@@ -348,12 +392,12 @@ export function GitOverlayView(props: GitOverlayViewProps): JSX.Element {
           <tabs
             key="views"
             role="omp.app.seg"
-            variant="seg"
+            variant="segmented"
             active={git.viewMode}
             items={[
-              { id: 'split', label: 'Split' },
-              { id: 'inline', label: 'Inline' },
-              { id: 'file', label: 'File' },
+              { id: 'file', label: isZh ? '文件' : 'File' },
+              { id: 'split', label: isZh ? '分栏' : 'Split' },
+              { id: 'inline', label: isZh ? '内联' : 'Inline' },
             ]}
             onSelect={ev => {
               if (ev.item === 'split' || ev.item === 'inline' || ev.item === 'file') {
@@ -361,20 +405,39 @@ export function GitOverlayView(props: GitOverlayViewProps): JSX.Element {
               }
             }}
           />
-          <button
-            key="wrap"
-            role={git.wrap ? 'omp.app.ibtn.set' : 'omp.app.ibtn'}
-            icon="corner-down-right"
-            title="Wrap long lines (w)"
-            on={git.wrap}
-            actions={{ click: 'git.wrap' }}
-            onClick={() => callbacks.onToggleWrap()}
-          />
+          {!isNarrow ? (
+            <>
+              <button
+                key="whitespace"
+                role={git.ignoreWhitespace ? 'omp.app.ibtn.set' : 'omp.app.ibtn'}
+                variant="quiet"
+                icon="type"
+                title={wsTitle}
+                aria={wsTitle}
+                on={git.ignoreWhitespace || undefined}
+                actions={{ click: 'git.whitespace' }}
+                onClick={() => callbacks.onToggleIgnoreWhitespace()}
+              />
+              <button
+                key="wrap"
+                role={git.wrap ? 'omp.app.ibtn.set' : 'omp.app.ibtn'}
+                variant="quiet"
+                icon="corner-down-right"
+                title={wrapTitle}
+                aria={wrapTitle}
+                on={git.wrap || undefined}
+                actions={{ click: 'git.wrap' }}
+                onClick={() => callbacks.onToggleWrap()}
+              />
+            </>
+          ) : null}
           <button
             key="refresh"
             role="omp.app.ibtn"
+            variant="quiet"
             icon="repeat"
-            title="Refresh repository (r)"
+            title={refreshTitle}
+            aria={refreshTitle}
             actions={{ click: 'git.refresh' }}
             onClick={() => callbacks.onRefresh()}
           />
@@ -384,11 +447,11 @@ export function GitOverlayView(props: GitOverlayViewProps): JSX.Element {
               role="omp.btn"
               size="sm"
               keys={['s']}
-              title={`Stage ${selectedFile.path}`}
+              title={isZh ? `暂存 ${selectedFile.path}` : `Stage ${selectedFile.path}`}
               actions={{ click: 'git.stage-file' }}
               onClick={() => callbacks.onStageFile(selectedFile)}
             >
-              Stage file
+              {isZh ? '暂存文件' : 'Stage file'}
             </button>
           ) : canUnstageSelected && selectedFile ? (
             <button
@@ -396,18 +459,20 @@ export function GitOverlayView(props: GitOverlayViewProps): JSX.Element {
               role="omp.btn"
               size="sm"
               keys={['s']}
-              title={`Unstage ${selectedFile.path}`}
+              title={isZh ? `取消暂存 ${selectedFile.path}` : `Unstage ${selectedFile.path}`}
               actions={{ click: 'git.unstage-file' }}
               onClick={() => callbacks.onUnstageFile(selectedFile)}
             >
-              Unstage file
+              {isZh ? '取消暂存' : 'Unstage file'}
             </button>
           ) : null}
           <button
             key="close"
             role="omp.app.ibtn"
+            variant="quiet"
             icon="x"
-            title="Close (Esc / q)"
+            title={closeTitle}
+            aria={closeTitle}
             actions={{ click: 'git.close' }}
             onClick={() => callbacks.onClose()}
           />
@@ -421,14 +486,20 @@ export function GitOverlayView(props: GitOverlayViewProps): JSX.Element {
       return (
         <row key="loading" role="omp.app.git.state" gap="sm" align="center">
           <spinner key="sp" style="dots" />
-          <text key="lbl" spans={[{ t: 'Loading repository status…', s: 'muted' }]} />
+          <text
+            key="lbl"
+            spans={[{ t: isZh ? '正在加载仓库状态…' : 'Loading repository status…', s: 'muted' }]}
+          />
         </row>
       );
     }
     if (git.error && !snap) {
       return (
         <col key="err" role="omp.app.git.empty" gap="xs">
-          <text key="t" spans={[{ t: 'Not a Git repository', s: 'strong' }]} />
+          <text
+            key="t"
+            spans={[{ t: isZh ? '当前目录不是 Git 仓库' : 'Not a Git repository', s: 'strong' }]}
+          />
           <text key="m" spans={[{ t: git.error, s: 'error' }]} wrap="word" />
         </col>
       );
@@ -439,7 +510,14 @@ export function GitOverlayView(props: GitOverlayViewProps): JSX.Element {
           <spinner key="sp" style="dots" />
           <text
             key="lbl"
-            spans={[{ t: `Loading ${selectedFile?.path ?? 'diff'}…`, s: 'muted' }]}
+            spans={[
+              {
+                t: isZh
+                  ? `正在加载 ${selectedFile?.path ?? '差异'}…`
+                  : `Loading ${selectedFile?.path ?? 'diff'}…`,
+                s: 'muted',
+              },
+            ]}
           />
         </row>
       );
@@ -457,26 +535,33 @@ export function GitOverlayView(props: GitOverlayViewProps): JSX.Element {
       );
     }
     if (git.diff && git.diff.kind !== 'diff') {
+      const stateTitle =
+        git.diff.kind === 'binary'
+          ? isZh
+            ? '二进制文件'
+            : 'Binary file'
+          : git.diff.kind === 'tooLarge'
+            ? isZh
+              ? '文件过大，无法显示差异'
+              : 'File too large to diff'
+            : git.diff.kind === 'error'
+              ? isZh
+                ? '无法加载差异'
+                : 'Unable to load diff'
+              : isZh
+                ? '无差异'
+                : 'No differences';
+      const stateMessage =
+        git.diff.kind === 'empty' && isZh && git.ignoreWhitespace && git.diff.message === 'No non-whitespace differences.'
+          ? '忽略空格后没有可见差异。'
+          : git.diff.kind === 'empty' && isZh && git.diff.message === 'No textual differences.'
+            ? '无文本差异。'
+            : git.diff.message;
       return (
         <col key="state" role="omp.app.git.empty" gap="xs">
-          <text
-            key="t"
-            spans={[
-              {
-                t:
-                  git.diff.kind === 'binary'
-                    ? 'Binary file'
-                    : git.diff.kind === 'tooLarge'
-                      ? 'File too large to diff'
-                      : git.diff.kind === 'error'
-                        ? 'Unable to load diff'
-                        : 'No differences',
-                s: 'strong',
-              },
-            ]}
-          />
-          {git.diff.message ? (
-            <text key="m" spans={[{ t: git.diff.message, s: 'muted' }]} wrap="word" />
+          <text key="t" spans={[{ t: stateTitle, s: 'strong' }]} />
+          {stateMessage ? (
+            <text key="m" spans={[{ t: stateMessage, s: 'muted' }]} wrap="word" />
           ) : null}
         </col>
       );
@@ -492,8 +577,12 @@ export function GitOverlayView(props: GitOverlayViewProps): JSX.Element {
                   ? '没有匹配的文件'
                   : 'No matching files'
                 : snap?.clean && !snap.headCommit
-                  ? 'No commits yet'
-                  : 'No file selected',
+                  ? isZh
+                    ? '尚无提交记录'
+                    : 'No commits yet'
+                  : isZh
+                    ? '未选择文件'
+                    : 'No file selected',
               s: 'strong',
             },
           ]}
@@ -507,8 +596,12 @@ export function GitOverlayView(props: GitOverlayViewProps): JSX.Element {
                   ? `当前过滤条件 "${git.filterQuery}" 未匹配到文件，按 Esc 清除过滤。`
                   : `No files match "${git.filterQuery}". Press Esc to clear filter.`
                 : snap?.clean
-                  ? 'The working tree is clean. Pick a file on the right to inspect the HEAD commit.'
-                  : 'Pick a changed file on the right to inspect its diff.',
+                  ? isZh
+                    ? '工作区干净。请在右侧选择文件查看 HEAD 提交。'
+                    : 'The working tree is clean. Pick a file on the right to inspect the HEAD commit.'
+                  : isZh
+                    ? '请在右侧选择变更文件查看差异。'
+                    : 'Pick a changed file on the right to inspect its diff.',
               s: 'muted',
             },
           ]}
@@ -521,11 +614,11 @@ export function GitOverlayView(props: GitOverlayViewProps): JSX.Element {
     <tabs
       key="style"
       role="omp.app.seg"
-      variant="seg"
+      variant="segmented"
       active={git.sidebarStyle}
       items={[
-        { id: 'path', label: 'Path' },
-        { id: 'tree', label: 'Tree' },
+        { id: 'path', label: isZh ? '路径' : 'Path' },
+        { id: 'tree', label: isZh ? '目录树' : 'Tree' },
       ]}
       onSelect={ev => {
         if (ev.item === 'path' || ev.item === 'tree') {
@@ -535,50 +628,78 @@ export function GitOverlayView(props: GitOverlayViewProps): JSX.Element {
     />
   );
 
-  const renderFilterBar = (totalCount: number, matchedCount: number): JSX.Element => (
-    <row
-      key="filter"
-      role={git.focusedField === 'filter' ? 'omp.app.git.summary.on' : 'omp.app.git.summary'}
-      gap="xs"
-      align="center"
-      actions={{ click: 'git.focus-filter' }}
-      onClick={() => callbacks.onFocusField('filter')}
-    >
-      <icon key="ic" name="search" tone={git.filterQuery.trim() ? 'accent' : 'muted'} />
-      <input
-        key="input"
-        text={git.filterQuery}
-        cursor={git.filterQuery.length}
-        placeholder={isZh ? '过滤 (/): f:src/ -f:*.test.ts' : 'Filter (/): f:src/ -f:*.test.ts'}
-        grow={1}
-        onEdit={ev => callbacks.onFilterEdit(ev)}
-        onUndo={ev => callbacks.onFilterUndo(ev)}
-        onFocus={() => callbacks.onFocusField('filter')}
-      />
-      {git.filterQuery.trim().length > 0 ? (
-        <text
-          key="match-count"
-          role="omp.app.git.count"
-          spans={[
-            {
-              t: `${matchedCount}/${totalCount}`,
-              s: matchedCount > 0 ? 'accent num' : 'warning num',
-            },
-          ]}
-        />
-      ) : null}
-      {git.filterQuery.length > 0 ? (
-        <button
-          key="clear"
-          role="omp.app.ibtn"
-          icon="x"
-          title={isZh ? '清除过滤 (Esc)' : 'Clear filter (Esc)'}
-          actions={{ click: 'git.clear-filter' }}
-          onClick={() => callbacks.onClearFilter()}
-        />
-      ) : null}
-    </row>
-  );
+  const renderFilterBar = (totalCount: number, matchedCount: number): JSX.Element => {
+    const isFocused = git.focusedField === 'filter';
+    const placeholder = isZh ? '过滤 (/): f:src/ -f:*.test.ts' : 'Filter (/): f:src/ -f:*.test.ts';
+    const filterChildren = (
+      <>
+        <icon key="ic" name="search" tone={git.filterQuery.trim() ? 'accent' : 'muted'} />
+        {isFocused ? (
+          <input
+            key="input"
+            text={git.filterQuery}
+            cursor={git.filterQuery.length}
+            sendable={false}
+            placeholder={placeholder}
+            grow={1}
+            onEdit={ev => callbacks.onFilterEdit(ev)}
+            onUndo={ev => callbacks.onFilterUndo(ev)}
+            onFocus={() => callbacks.onFocusField('filter')}
+          />
+        ) : (
+          <text
+            key="display"
+            grow={1}
+            wrap="none"
+            truncate="end"
+            spans={git.filterQuery.length > 0 ? [{ t: git.filterQuery }] : [{ t: placeholder, s: 'dim' }]}
+          />
+        )}
+        {git.filterQuery.trim().length > 0 ? (
+          <text
+            key="match-count"
+            role="omp.app.git.count"
+            spans={[
+              {
+                t: `${matchedCount}/${totalCount}`,
+                s: matchedCount > 0 ? 'accent num' : 'warning num',
+              },
+            ]}
+          />
+        ) : null}
+        {git.filterQuery.length > 0 ? (
+          <button
+            key="clear"
+            role="omp.app.ibtn"
+            variant="quiet"
+            icon="x"
+            title={isZh ? '清除过滤 (Esc)' : 'Clear filter (Esc)'}
+            aria={isZh ? '清除过滤' : 'Clear filter'}
+            actions={{ click: 'git.clear-filter' }}
+            onClick={() => callbacks.onClearFilter()}
+          />
+        ) : null}
+      </>
+    );
+
+    // Focused field omits `actions`/`onClick` so Tern does not attach `.sf-act` (`align-self: flex-start`) and shrink the input
+    return isFocused ? (
+      <row key="filter" role="omp.app.git.field.on" gap="xs" align="center">
+        {filterChildren}
+      </row>
+    ) : (
+      <row
+        key="filter"
+        role="omp.app.git.field"
+        gap="xs"
+        align="center"
+        actions={{ click: 'git.focus-filter' }}
+        onClick={() => callbacks.onFocusField('filter')}
+      >
+        {filterChildren}
+      </row>
+    );
+  };
 
   const renderSection = (
     area: 'unstaged' | 'staged',
@@ -588,6 +709,14 @@ export function GitOverlayView(props: GitOverlayViewProps): JSX.Element {
     const hasFilter = git.filterQuery.trim().length > 0;
     const folded = Boolean(git.foldedSections[area]);
     const listPrefix = area === 'unstaged' ? GIT_LIST_UNSTAGED_PREFIX : GIT_LIST_STAGED_PREFIX;
+    const sectionLabel =
+      area === 'unstaged'
+        ? isZh
+          ? '未暂存'
+          : 'Unstaged'
+        : isZh
+          ? '已暂存'
+          : 'Staged';
     const out: JSX.Element[] = [
       <row
         key={`${area}-head`}
@@ -599,12 +728,12 @@ export function GitOverlayView(props: GitOverlayViewProps): JSX.Element {
           key="toggle"
           gap="xs"
           align="center"
-          title={folded ? 'Show section' : 'Hide section'}
+          title={folded ? (isZh ? '展开分组' : 'Show section') : isZh ? '折叠分组' : 'Hide section'}
           actions={{ click: `git.fold-${area}` }}
           onClick={() => callbacks.onToggleSectionFold(area)}
         >
           <icon key="ic" name={folded ? 'chev-r' : 'chev'} />
-          <text key="lbl" text={area === 'unstaged' ? 'Unstaged' : 'Staged'} />
+          <text key="lbl" text={sectionLabel} />
           <text
             key="cnt"
             role="omp.app.git.count"
@@ -622,23 +751,25 @@ export function GitOverlayView(props: GitOverlayViewProps): JSX.Element {
               <button
                 key="stage-all"
                 role="omp.app.qbtn"
+                variant="quiet"
                 size="sm"
-                title="Stage all changes"
+                title={isZh ? '暂存全部更改' : 'Stage all changes'}
                 actions={{ click: 'git.stage-all' }}
                 onClick={() => callbacks.onStageAll()}
               >
-                Stage all
+                {isZh ? '全部暂存' : 'Stage all'}
               </button>
             ) : (
               <button
                 key="unstage-all"
                 role="omp.app.qbtn"
+                variant="quiet"
                 size="sm"
-                title="Unstage all changes"
+                title={isZh ? '取消暂存全部更改' : 'Unstage all changes'}
                 actions={{ click: 'git.unstage-all' }}
                 onClick={() => callbacks.onUnstageAll()}
               >
-                Unstage all
+                {isZh ? '全部取消暂存' : 'Unstage all'}
               </button>
             )
           ) : null}
@@ -660,8 +791,13 @@ export function GitOverlayView(props: GitOverlayViewProps): JSX.Element {
               ? '无匹配文件'
               : 'No matching files'
             : area === 'unstaged'
-              ? 'Nothing to stage'
-              : 'Nothing staged yet',
+              ? isZh
+                ? '没有可暂存的更改'
+                : 'Nothing to stage'
+              : isZh
+                ? '暂无已暂存更改'
+                : 'Nothing staged yet',
+          isZh,
           callbacks,
         ),
       );
@@ -677,52 +813,91 @@ export function GitOverlayView(props: GitOverlayViewProps): JSX.Element {
     const canCommit = hasChanges && !git.busy && (summaryTrim.length > 0 || git.commitAmend);
     const charsLeft = SUMMARY_LIMIT - git.commitSummary.length;
     const commitLabel = git.busy
-      ? 'Committing…'
+      ? isZh
+        ? '正在提交…'
+        : 'Committing…'
       : git.commitAmend
-        ? 'Amend commit'
+        ? isZh
+          ? '修正提交'
+          : 'Amend commit'
         : stagedCount > 0
-          ? 'Commit'
-          : 'Stage all & commit';
+          ? isZh
+            ? '提交'
+            : 'Commit'
+          : isZh
+            ? '暂存全部并提交'
+            : 'Stage all & commit';
+
+    const isSummaryFocused = git.focusedField === 'summary';
+    const isBodyFocused = git.focusedField === 'description';
+    const summaryPlaceholder = isZh ? '提交摘要（按 c 编辑）' : 'Summary (press c to edit)';
+    const summaryEditPlaceholder = isZh ? '提交摘要' : 'Summary';
+    const bodyPlaceholder = isZh ? '详细说明（可选）' : 'Description (optional)';
+    const bodyFirstLine = git.commitBody.split('\n', 1)[0] ?? '';
+    const bodyPreview = git.commitBody.includes('\n') ? `${bodyFirstLine} …` : bodyFirstLine;
 
     return (
       <col key="commit" role="omp.app.git.commit" gap="sm">
-        <row
-          key="summary"
-          role={git.focusedField === 'summary' ? 'omp.app.git.summary.on' : 'omp.app.git.summary'}
-          gap="sm"
-          align="center"
-          actions={{ click: 'git.focus-summary' }}
-          onClick={() => callbacks.onFocusField('summary')}
-        >
-          <input
-            key="input"
-            text={git.commitSummary}
-            cursor={git.commitSummary.length}
-            placeholder={isZh ? '提交摘要（按 c 编辑）' : 'Summary (press c to edit)'}
-            grow={1}
-            onEdit={ev => callbacks.onSummaryEdit(ev)}
-            onUndo={ev => callbacks.onSummaryUndo(ev)}
-            onFocus={() => callbacks.onFocusField('summary')}
-          />
-          {git.commitSummary.length > 0 ? (
+        {isSummaryFocused ? (
+          <row key="summary" role="omp.app.git.summary.on" gap="sm" align="center">
+            <input
+              key="input"
+              text={git.commitSummary}
+              cursor={git.commitSummary.length}
+              sendable={false}
+              placeholder={summaryEditPlaceholder}
+              grow={1}
+              onEdit={ev => callbacks.onSummaryEdit(ev)}
+              onUndo={ev => callbacks.onSummaryUndo(ev)}
+              onFocus={() => callbacks.onFocusField('summary')}
+            />
             <text
               key="left"
               role="omp.app.git.count"
               spans={[{ t: String(charsLeft), s: charsLeft < 0 ? 'warning num' : 'num' }]}
             />
-          ) : null}
-        </row>
-        <editor
-          key="body"
-          role={git.focusedField === 'description' ? 'omp.app.git.body.on' : 'omp.app.git.body'}
-          text={git.commitBody}
-          cursor={git.commitBody.length}
-          placeholder={isZh ? '详细说明（可选）' : 'Description (optional)'}
-          maxLines={4}
-          onEdit={ev => callbacks.onBodyEdit(ev)}
-          onUndo={ev => callbacks.onBodyUndo(ev)}
-          onFocus={() => callbacks.onFocusField('description')}
-        />
+          </row>
+        ) : (
+          <text
+            key="summary"
+            role="omp.app.git.summary"
+            truncate="end"
+            actions={{ click: 'git.focus-summary' }}
+            onClick={() => callbacks.onFocusField('summary')}
+            spans={
+              git.commitSummary.length > 0
+                ? [{ t: git.commitSummary }]
+                : [{ t: summaryPlaceholder, s: 'dim' }]
+            }
+          />
+        )}
+        {isBodyFocused ? (
+          <editor
+            key="body"
+            role="omp.app.git.body.on"
+            text={git.commitBody}
+            cursor={git.commitBody.length}
+            sendable={false}
+            placeholder={bodyPlaceholder}
+            maxLines={5}
+            onEdit={ev => callbacks.onBodyEdit(ev)}
+            onUndo={ev => callbacks.onBodyUndo(ev)}
+            onFocus={() => callbacks.onFocusField('description')}
+          />
+        ) : (
+          <text
+            key="body"
+            role="omp.app.git.body"
+            truncate="end"
+            spans={
+              bodyPreview.length > 0
+                ? [{ t: bodyPreview }]
+                : [{ t: bodyPlaceholder, s: 'dim' }]
+            }
+            actions={{ click: 'git.focus-body' }}
+            onClick={() => callbacks.onFocusField('description')}
+          />
+        )}
         <row key="foot" role="omp.app.git.foot" justify="between" align="center">
           <row
             key="amend"
@@ -740,6 +915,7 @@ export function GitOverlayView(props: GitOverlayViewProps): JSX.Element {
             key="commit-btn"
             role="omp.btn"
             size="sm"
+            variant={canCommit ? 'primary' : undefined}
             tone={canCommit ? 'accent' : 'muted'}
             disabled={!canCommit}
             title={
@@ -813,14 +989,14 @@ export function GitOverlayView(props: GitOverlayViewProps): JSX.Element {
       const parsedDate = head.authorDate ? new Date(head.authorDate) : null;
       const kvItems: Array<{ k: string; v: string | SpanData[] }> = [];
       if (snap.branch) {
-        kvItems.push({ k: 'branch', v: [{ t: snap.branch, s: 'mono accent' }] });
+        kvItems.push({ k: isZh ? '分支' : 'branch', v: [{ t: snap.branch, s: 'mono accent' }] });
       }
       if (parsedDate && !Number.isNaN(parsedDate.getTime())) {
-        kvItems.push({ k: 'authored', v: parsedDate.toLocaleString() });
+        kvItems.push({ k: isZh ? '提交时间' : 'authored', v: parsedDate.toLocaleString() });
       }
       if (head.parents.length > 0) {
         kvItems.push({
-          k: head.parents.length === 1 ? 'parent' : 'parents',
+          k: isZh ? '父提交' : head.parents.length === 1 ? 'parent' : 'parents',
           v: [{ t: head.parents.map(p => p.slice(0, 8)).join(' '), s: 'mono accent' }],
         });
       }
@@ -842,7 +1018,9 @@ export function GitOverlayView(props: GitOverlayViewProps): JSX.Element {
               key="subject"
               role="omp.app.git.subject"
               wrap="word"
-              spans={[{ t: head.subject || '(no subject)', s: 'strong' }]}
+              spans={[
+                { t: head.subject || (isZh ? '（无提交标题）' : '(no subject)'), s: 'strong' },
+              ]}
             />
             {head.body.trim().length > 0 ? (
               <text
@@ -859,7 +1037,9 @@ export function GitOverlayView(props: GitOverlayViewProps): JSX.Element {
                 <text
                   key="name"
                   truncate="end"
-                  spans={[{ t: head.authorName || 'Unknown', s: 'strong' }]}
+                  spans={[
+                    { t: head.authorName || (isZh ? '未知作者' : 'Unknown'), s: 'strong' },
+                  ]}
                 />
                 {head.authorEmail ? (
                   <text key="email" truncate="end" spans={[{ t: head.authorEmail, s: 'dim' }]} />
@@ -874,7 +1054,9 @@ export function GitOverlayView(props: GitOverlayViewProps): JSX.Element {
               key="summary"
               spans={[
                 {
-                  t: `${head.files.length} file${head.files.length === 1 ? '' : 's'}`,
+                  t: isZh
+                    ? `${head.files.length} 个文件`
+                    : `${head.files.length} file${head.files.length === 1 ? '' : 's'}`,
                   s: 'strong',
                 },
                 { t: '  ' },
@@ -900,6 +1082,7 @@ export function GitOverlayView(props: GitOverlayViewProps): JSX.Element {
                 : isZh
                   ? 'HEAD 提交中没有变更文件'
                   : 'No files in HEAD commit',
+              isZh,
               callbacks,
             )}
           </col>
@@ -950,6 +1133,30 @@ export function GitOverlayView(props: GitOverlayViewProps): JSX.Element {
     );
   };
 
+  const isNarrow = terminalCols !== undefined && terminalCols < GIT_NARROW_MAX_COLS;
+  const appChildren = (
+    <>
+      <col key="main" role="omp.app.git.main">
+        {renderToolbar(isNarrow)}
+        {git.statusMessage ? (
+          <text
+            key="status"
+            role="omp.app.status"
+            truncate="end"
+            spans={[
+              {
+                t: git.statusMessage.text,
+                s: git.statusMessage.tone,
+              },
+            ]}
+          />
+        ) : null}
+        {renderDiffBody()}
+      </col>
+      {renderSidebar()}
+    </>
+  );
+
   return (
     <overlay
       key="git"
@@ -958,26 +1165,15 @@ export function GitOverlayView(props: GitOverlayViewProps): JSX.Element {
       modal
       role="oma.overlay.git"
     >
-      <row key="app" role="omp.app.git">
-        <col key="main" role="omp.app.git.main">
-          {renderToolbar()}
-          {git.statusMessage ? (
-            <text
-              key="status"
-              role="omp.app.status"
-              truncate="end"
-              spans={[
-                {
-                  t: git.statusMessage.text,
-                  s: git.statusMessage.tone,
-                },
-              ]}
-            />
-          ) : null}
-          {renderDiffBody()}
+      {isNarrow ? (
+        <col key="app" role="omp.app.git-narrow">
+          {appChildren}
         </col>
-        {renderSidebar()}
-      </row>
+      ) : (
+        <row key="app" role="omp.app.git">
+          {appChildren}
+        </row>
+      )}
     </overlay>
   );
 }

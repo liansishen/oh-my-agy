@@ -108,6 +108,7 @@ const NOOP_GIT_CALLBACKS: GitOverlayCallbacks = {
   onStepFile: () => {},
   onSetViewMode: () => {},
   onToggleWrap: () => {},
+  onToggleIgnoreWhitespace: () => {},
   onSetSidebarStyle: () => {},
   onToggleSectionFold: () => {},
   onToggleDirFold: () => {},
@@ -269,6 +270,7 @@ export function buildAppView(props: AppViewProps): ViewInput {
       <GitOverlayView
         locale={state.locale}
         git={state.gitOverlay}
+        terminalCols={state.terminalCols}
         callbacks={callbacks.git ?? NOOP_GIT_CALLBACKS}
       />
     );
