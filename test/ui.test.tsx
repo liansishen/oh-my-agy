@@ -3461,7 +3461,8 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     let current = replayCurrentWireNodes();
     expect(current.get('layer.info')?.p['role']).toBe('omp.overlay.jobs');
     expect(current.get('layer.info')?.p['head']).toBe('Background jobs');
-    expect(current.get('layer.info')?.p['foot']).toBeUndefined();
+    expect(current.get('layer.info')?.p['foot']).toBe('layer.info.foot');
+    expect(current.get('layer.info.foot.close')?.p['role']).toBe('omp.btn');
     expect(current.get('layer.info.body.empty')?.p['role']).toBe('omp.jobs.empty');
     expect(current.get('layer.info.body.empty.title')?.p['text']).toBe('No background jobs');
 
@@ -3586,22 +3587,32 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
 
     current = replayCurrentWireNodes();
     expect(current.get('layer.info')?.p['role']).toBe('omp.overlay.jobs');
-    expect(current.get('layer.info.body.split')?.p['role']).toBe('omp.jobs.split');
-    expect(current.get('layer.info.body.split.master')?.p['role']).toBe('omp.jobs.master');
-    expect(current.get('layer.info.body.actions.summary')?.p['role']).toBe('omp.jobs.summary');
-    expect(current.get('layer.info.body.actions.summary')?.p['text']).toBe('3 running');
+    expect(current.get('layer.info')?.p['meta']).toBe('3 running');
+    expect(current.get('layer.info')?.p['foot']).toBe('layer.info.foot');
+    expect(current.get('layer.info.body.split')).toBeUndefined();
+    expect(current.get('layer.info.body.bar')?.p['role']).toBe('omp.jobs.bar');
+    expect(current.get('layer.info.body.bar.prefix')?.p['role']).toBe('omp.jobs.prefix');
+    const tabsNode = current.get('layer.info.body.bar.tabs');
+    expect(tabsNode?.k).toBe('tabs');
+    expect(tabsNode?.p['role']).toBe('omp.jobs.tabs');
+    expect(
+      (tabsNode?.p['items'] as Array<{ id: string }> | undefined)?.some(t => t.id === 'tc-cmd-live')
+    ).toBe(true);
+    expect(current.get('layer.info.foot.summary')?.p['role']).toBe('omp.jobs.summary');
+    expect(current.get('layer.info.foot.summary')?.p['text']).toBe('3 running');
 
-    // Select `tc-cmd-live` via list select event -> inspects bash command, live <elapsed>, and ANSI output
+    // Select `tc-cmd-live` via tabs select event -> inspects bash command, live <elapsed>, and ANSI output
     host.input.emitTspEvent({
       ev: 'select',
       sf: 'oma',
-      id: 'layer.info.body.split.master.jobs',
-      item: 'layer.info.body.split.master.jobs.tc-cmd-live',
+      id: 'layer.info.body.bar.tabs',
+      item: 'tc-cmd-live',
     });
     await waitFor(() => controller.store.getState().infoOverlay?.selectedJobId === 'tc-cmd-live');
 
     current = replayCurrentWireNodes();
-    const detailPrefix = 'layer.info.body.split.detail-tc-cmd-live';
+    expect(current.get('layer.info.body.bar.tabs')?.p['active']).toBe('tc-cmd-live');
+    const detailPrefix = 'layer.info.body.detail-tc-cmd-live';
     expect(current.get(detailPrefix)?.p['role']).toBe('omp.jobs.detail');
     expect(current.get(`${detailPrefix}.status.age-live`)?.k).toBe('elapsed');
     expect(typeof current.get(`${detailPrefix}.status.age-live`)?.p['age']).toBe('number');
@@ -3612,7 +3623,11 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     expect(current.get(`${detailPrefix}.out.text-tc-cmd-live`)?.p['text']).toBe('Running suite 1/2...');
     expect(current.get(`${detailPrefix}.out.text-tc-cmd-live`)?.p['follow']).toBe(true);
 
-    // Down arrow navigates to next job in the list
+    // Horizontal (right/left) and vertical (down) arrows cycle through job tabs
+    host.input.emit('\x1b[C');
+    await waitFor(() => controller.store.getState().infoOverlay?.selectedJobId !== 'tc-cmd-live');
+    host.input.emit('\x1b[D');
+    await waitFor(() => controller.store.getState().infoOverlay?.selectedJobId === 'tc-cmd-live');
     host.input.emit('\x1b[B');
     await waitFor(() => controller.store.getState().infoOverlay?.selectedJobId !== 'tc-cmd-live');
 
@@ -3620,7 +3635,7 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     host.input.emitTspEvent({
       ev: 'action',
       sf: 'oma',
-      id: 'layer.info.body.actions.close',
+      id: 'layer.info.foot.close',
       act: 'close',
     });
     await waitFor(() => controller.store.getState().infoOverlay === null);
@@ -3686,8 +3701,8 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     host.input.emitTspEvent({
       ev: 'select',
       sf: 'oma',
-      id: 'layer.info.body.split.master.jobs',
-      item: 'layer.info.body.split.master.jobs.tc-cmd-live',
+      id: 'layer.info.body.bar.tabs',
+      item: 'tc-cmd-live',
     });
     await waitFor(() => controller.store.getState().infoOverlay?.selectedJobId === 'tc-cmd-live');
 
@@ -12480,7 +12495,8 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     await waitFor(() => controller.store.getState().infoOverlay?.kind === 'jobs');
     const nodes = replayCurrentWireNodes();
     expect(nodes.get('layer.info')?.p['role']).toBe('omp.overlay.jobs');
-    expect(nodes.get('layer.info.body.actions.summary')?.p['text']).toBe('7 recent');
+    expect(nodes.get('layer.info.body.bar.tabs')?.k).toBe('tabs');
+    expect(nodes.get('layer.info.foot.summary')?.p['text']).toBe('7 recent');
 
     await controller.shutdown({ cleanExit: true });
     await runPromise;

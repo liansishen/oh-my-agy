@@ -5,6 +5,7 @@ import {
   type KvItem,
   type SpanData,
   type StatItem,
+  type Tab,
   type TableRow,
   type Tone,
 } from '@stencil-hq/tern';
@@ -142,8 +143,6 @@ export interface InfoOverlayViewProps {
   readonly agySettingsPath?: string;
   readonly callbacks: InfoOverlayCallbacks;
 }
-
-export const JOBS_LIST_PREFIX = 'layer.info.body.split.master.jobs.';
 
 const JOB_STATUS_TONE: Readonly<Record<BackgroundJobStatus, Tone>> = {
   running: 'pending',
@@ -443,6 +442,9 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
     const allJobs = jobs?.all ?? [];
     const runningCount = jobs?.running.length ?? 0;
     const recentCount = jobs?.recent.length ?? 0;
+    const locale = getInfoLocale(state);
+    const isZh = locale === 'zh-CN';
+    const tr = createTranslator(locale);
 
     if (allJobs.length === 0) {
       return (
@@ -452,31 +454,20 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
           size="lg"
           modal
           role="omp.overlay.jobs"
-          head="Background jobs"
+          head={tr('overlay.jobs.head')}
+          foot={renderCloseFooter(callbacks.onClose)}
         >
           <col key="body">
             <col key="empty" role="omp.jobs.empty" align="center">
               <icon key="icon" name="jobs" />
-              <text key="title" role="omp.jobs.empty.title" text="No background jobs" />
+              <text key="title" role="omp.jobs.empty.title" text={tr('overlay.jobs.emptyTitle')} />
               <text
                 key="note"
                 role="omp.jobs.empty.note"
-                text="Commands and background tasks started in this session show up here while they run."
+                text={tr('overlay.jobs.emptyNote')}
                 wrap="word"
               />
             </col>
-            <row key="actions" role="omp.actions" gap="sm" align="center">
-              <spacer key="sp" grow={1} />
-              <button
-                key="close"
-                role="omp.btn"
-                keys={['escape']}
-                actions={{ click: 'close' }}
-                onClick={() => callbacks.onClose()}
-              >
-                Close
-              </button>
-            </row>
           </col>
         </overlay>
       );
@@ -499,17 +490,13 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
 
     const resolveSelectedJobId = (raw: string): string | undefined => {
       if (!raw) return undefined;
-      const stripped = raw.startsWith(JOBS_LIST_PREFIX)
-        ? raw.slice(JOBS_LIST_PREFIX.length)
-        : raw;
-      return keyToJobId.get(stripped) ?? (allJobs.some(j => j.id === raw) ? raw : undefined);
+      return keyToJobId.get(raw) ?? (allJobs.some(j => j.id === raw) ? raw : undefined);
     };
 
     const selectedEntry =
       keyedJobs.find(e => e.job.id === info.selectedJobId) ?? keyedJobs[0]!;
     const selected = selectedEntry.job;
     const selectedKey = selectedEntry.key;
-    const selectedListNodeId = `${JOBS_LIST_PREFIX}${selectedKey}`;
 
     const settled = selected.status !== 'running' || selected.endedAt !== undefined;
     const selectedAgeMs = Math.max(0, now - selected.startedAt);
@@ -519,9 +506,6 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
         ? Math.max(0, selected.endedAt - selected.startedAt)
         : selectedAgeMs);
 
-    const locale = getInfoLocale(state);
-    const isZh = locale === 'zh-CN';
-    const tr = createTranslator(locale);
     const facts: KvItem[] = [];
     if (selected.exitCode !== undefined) {
       facts.push({
@@ -588,6 +572,30 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
       if (resolved) callbacks.onSelectJob?.(resolved);
     };
 
+    const tabItems: Tab[] = keyedJobs.map(({ job, key }) => {
+      const isItemSettled = job.status !== 'running' || job.endedAt !== undefined;
+      const itemMs = isItemSettled
+        ? (job.tookMs ??
+          (job.endedAt !== undefined
+            ? Math.max(0, job.endedAt - job.startedAt)
+            : 0))
+        : Math.max(0, now - job.startedAt);
+      const oneLineLabel = job.label.replace(/\s+/g, ' ').trim();
+      const statusText = localizeJobStatusLabel(job.status, job.isDaemon, locale);
+      return {
+        id: key,
+        label:
+          job.type === 'bash'
+            ? [{ t: oneLineLabel, s: 'mono' }]
+            : oneLineLabel,
+        badge: formatJobDuration(itemMs),
+        icon: resolveJobIcon(job),
+        tone: JOB_STATUS_TONE[job.status],
+        title: `${statusText} · ${job.type} · ${oneLineLabel}`,
+        aria: `${oneLineLabel}, ${statusText}`,
+      };
+    });
+
     return (
       <overlay
         key="info"
@@ -596,104 +604,87 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
         modal
         role="omp.overlay.jobs"
         head={tr('overlay.jobs.head')}
+        meta={summaryText}
+        foot={
+          <row key="actions" role="omp.actions" gap="sm" align="center">
+            <text
+              key="summary"
+              role="omp.jobs.summary"
+              tone="muted"
+              text={summaryText}
+              wrap="none"
+            />
+            <spacer key="sp" grow={1} />
+            <button
+              key="close"
+              role="omp.btn"
+              keys={['escape']}
+              actions={{ click: 'close' }}
+              onClick={() => callbacks.onClose()}
+            >
+              Close
+            </button>
+          </row>
+        }
       >
         <col key="body">
-          <row key="split" role="omp.jobs.split">
-            <col key="master" role="omp.jobs.master">
-              <list
-                key="jobs"
-                selected={selectedListNodeId}
-                max={{ lines: 12 }}
-                actions={{ click: 'select', dblclick: 'activate' }}
-                onSelect={ev => handleJobPick(ev.item)}
-                onActivate={ev => handleJobPick(ev.item)}
-                onAction={{
-                  select: ev =>
-                    handleJobPick(
-                      typeof ev.item === 'string'
-                        ? ev.item
-                        : typeof ev.value === 'string'
-                          ? ev.value
-                          : undefined
-                    ),
-                  activate: ev =>
-                    handleJobPick(
-                      typeof ev.item === 'string'
-                        ? ev.item
-                        : typeof ev.value === 'string'
-                          ? ev.value
-                          : undefined
-                    ),
-                }}
-              >
-                {keyedJobs.map(({ job, key }) => {
-                  const isItemSettled = job.status !== 'running' || job.endedAt !== undefined;
-                  const itemMs = isItemSettled
-                    ? (job.tookMs ??
-                      (job.endedAt !== undefined
-                        ? Math.max(0, job.endedAt - job.startedAt)
-                        : 0))
-                    : Math.max(0, now - job.startedAt);
-                  const oneLineLabel = job.label.replace(/\s+/g, ' ').trim();
-                  const statusText = localizeJobStatusLabel(job.status, job.isDaemon, locale);
-                  return (
-                    <item
-                      key={key}
-                      label={
-                        job.type === 'bash'
-                          ? [{ t: oneLineLabel, s: 'mono' }]
-                          : oneLineLabel
-                      }
-                      value={[{ t: formatJobDuration(itemMs), s: 'mono' }]}
-                      icon={resolveJobIcon(job)}
-                      tone={JOB_STATUS_TONE[job.status]}
-                      title={`${statusText} · ${job.type} · ${oneLineLabel}`}
-                      aria={`${oneLineLabel}, ${statusText}`}
-                    />
-                  );
-                })}
-              </list>
-            </col>
+          <row key="bar" role="omp.jobs.bar" align="center">
+            <icon key="prefix" role="omp.jobs.prefix" name="jobs" />
+            <tabs
+              key="tabs"
+              role="omp.jobs.tabs"
+              active={selectedKey}
+              items={tabItems}
+              onSelect={ev => handleJobPick(ev.item)}
+              onAction={{
+                select: ev =>
+                  handleJobPick(
+                    typeof ev.item === 'string'
+                      ? ev.item
+                      : typeof ev.value === 'string'
+                        ? ev.value
+                        : undefined
+                  ),
+              }}
+            />
+          </row>
 
-            <col key={`detail-${selectedKey}`} role="omp.jobs.detail">
-              <row key="status" role="omp.jobs.status" gap="sm" align="center">
-                <text
-                  key="state"
-                  role="omp.jobs.state"
-                  tone={JOB_STATUS_TONE[selected.status]}
-                  wrap="none"
-                  spans={[
-                    JOB_STATUS_GLYPH[selected.status],
-                    {
-                      t: ` ${localizeJobStatusLabel(selected.status, selected.isDaemon, locale)}`,
-                    },
-                  ]}
+          <col key={`detail-${selectedKey}`} role="omp.jobs.detail">
+            <row key="status" gap="sm" align="center">
+              <text
+                key="state"
+                tone={JOB_STATUS_TONE[selected.status]}
+                wrap="none"
+                spans={[
+                  JOB_STATUS_GLYPH[selected.status],
+                  {
+                    t: ` ${localizeJobStatusLabel(selected.status, selected.isDaemon, locale)}`,
+                  },
+                ]}
+              />
+              {!settled ? (
+                <elapsed
+                  key="age-live"
+                  age={selectedAgeMs}
+                  format="short"
+                  title="Running for"
                 />
-                {!settled ? (
-                  <elapsed
-                    key="age-live"
-                    role="omp.jobs.age"
-                    age={selectedAgeMs}
-                    format="short"
-                    title="Running for"
-                  />
-                ) : (
-                  <elapsed
-                    key="age-stopped"
-                    role="omp.jobs.age"
-                    stopped={selectedTookMs}
-                    format="short"
-                    title="Ran for"
-                  />
-                )}
-                <text
-                  key="id"
-                  role="omp.jobs.id"
-                  spans={[{ t: `${selected.type} · ${selected.id}`, s: 'mono' }]}
-                  wrap="none"
-                  truncate="end"
+              ) : (
+                <elapsed
+                  key="age-stopped"
+                  stopped={selectedTookMs}
+                  format="short"
+                  title="Ran for"
                 />
-                <spacer key="sp" grow={1} />
+              )}
+              <text
+                key="id"
+                tone="muted"
+                spans={[{ t: `${selected.type} · ${selected.id}`, s: 'mono' }]}
+                wrap="none"
+                truncate="end"
+              />
+              <spacer key="sp" grow={1} />
                 {!settled && !selected.isDaemon && !state.isStreaming && callbacks.onDetachJob ? (
                   <button
                     key="detach"
@@ -777,22 +768,7 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
                   />
                 )}
               </col>
-            </col>
-          </row>
-
-          <row key="actions" role="omp.actions" gap="sm" align="center">
-            <text key="summary" role="omp.jobs.summary" text={summaryText} wrap="none" />
-            <spacer key="sp" grow={1} />
-            <button
-              key="close"
-              role="omp.btn"
-              keys={['escape']}
-              actions={{ click: 'close' }}
-              onClick={() => callbacks.onClose()}
-            >
-              Close
-            </button>
-          </row>
+          </col>
         </col>
       </overlay>
     );

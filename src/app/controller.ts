@@ -3304,19 +3304,27 @@ export class AppController {
       if (state.infoOverlay.kind === 'jobs') {
         const snapshot = this.store.transcript.getBackgroundJobsSnapshot();
         const items = snapshot.all;
-        if (name === 'up' || (name === 'p' && key.ctrl) || (name === 'k' && !key.ctrl && !key.alt && !key.meta)) {
+        const noMods = !key.ctrl && !key.alt && !key.meta;
+        const isPrev =
+          name === 'left' ||
+          name === 'up' ||
+          (name === 'tab' && key.shift && noMods) ||
+          (name === 'p' && key.ctrl) ||
+          ((name === 'h' || name === 'k') && !key.shift && noMods) ||
+          (key.text === '[' && noMods);
+        const isNext =
+          name === 'right' ||
+          name === 'down' ||
+          (name === 'tab' && !key.shift && noMods) ||
+          (name === 'n' && key.ctrl) ||
+          ((name === 'l' || name === 'j') && !key.shift && noMods) ||
+          (key.text === ']' && noMods);
+        if (isPrev || isNext) {
           if (items.length > 0) {
             const curIdx = items.findIndex(j => j.id === state.infoOverlay?.selectedJobId);
-            const nextIdx = ((curIdx < 0 ? 0 : curIdx) - 1 + items.length) % items.length;
-            this.store.setSelectedJobId(items[nextIdx]?.id);
-            this.scheduler.renderNow();
-          }
-          return;
-        }
-        if (name === 'down' || (name === 'n' && key.ctrl) || (name === 'j' && !key.ctrl && !key.alt && !key.meta)) {
-          if (items.length > 0) {
-            const curIdx = items.findIndex(j => j.id === state.infoOverlay?.selectedJobId);
-            const nextIdx = ((curIdx < 0 ? -1 : curIdx) + 1) % items.length;
+            const nextIdx = isPrev
+              ? ((curIdx < 0 ? 0 : curIdx) - 1 + items.length) % items.length
+              : ((curIdx < 0 ? -1 : curIdx) + 1) % items.length;
             this.store.setSelectedJobId(items[nextIdx]?.id);
             this.scheduler.renderNow();
           }

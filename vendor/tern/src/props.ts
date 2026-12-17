@@ -923,6 +923,12 @@ export interface ItemProps {
 export interface Tab {
    readonly id: string;
    readonly label: Spans;
+   readonly icon?: IconName;
+   readonly tone?: Tone;
+   readonly badge?: string;
+   readonly title?: string;
+   readonly aria?: string;
+   readonly close?: string;
 }
 
 /** Props of `tabs`. */
