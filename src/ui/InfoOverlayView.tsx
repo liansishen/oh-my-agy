@@ -9,10 +9,7 @@ import {
   type TableRow,
   type Tone,
 } from '@stencil-hq/tern';
-import {
-  formatAutoCompactSummary,
-  resolveEffectiveContextCeiling,
-} from '../config/agy_settings';
+import { formatAutoCompactSummary } from '../config/agy_settings';
 import { supportsAcpAutoCompactOverride } from '../config/config';
 import { createTranslator, type SupportedLocale } from '../i18n';
 import {
@@ -37,8 +34,13 @@ import type {
   BackgroundJobsSnapshot,
   BackgroundJobStatus,
   BackgroundJobType,
+  CompactionStatusSummary,
   TranscriptTurn,
 } from '../state/transcript';
+import {
+  buildContextMeterModel,
+  deriveCompactionSummaryFromTurns,
+} from './context_meter';
 
 export interface InfoOverlayCallbacks {
   readonly onClose: () => void;
@@ -137,6 +139,7 @@ export interface InfoOverlayViewProps {
   readonly info: InfoOverlayState;
   readonly turns: readonly TranscriptTurn[];
   readonly jobs?: BackgroundJobsSnapshot;
+  readonly compactionSummary?: CompactionStatusSummary;
   readonly now?: number;
   readonly version: string;
   readonly configPath?: string;
@@ -327,6 +330,7 @@ function renderCloseFooter(onClose: () => void, extra?: JSX.Element): JSX.Elemen
  */
 export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
   const { state, info, turns, jobs, version, configPath, agySettingsPath, callbacks } = props;
+  const compactionSummary = props.compactionSummary ?? deriveCompactionSummaryFromTurns(turns);
   const now = props.now ?? Date.now();
   const effectiveConfigPath = info.configPath ?? configPath ?? 'config.toml';
   const effectiveAgyPath =
@@ -852,19 +856,15 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
       state.agentVersion ?? state.agentInfo?.version,
     );
     const hasUsage = Boolean(state.usage && state.usage.size > 0);
-    const effectiveContext =
-      hasUsage && state.usage && acpAutoCompactSupported
-        ? resolveEffectiveContextCeiling(state.usage.size, state.autoCompactOverrideRaw)
-        : null;
-    const displayCeiling = effectiveContext?.ceiling ?? (state.usage?.size ?? 0);
-    const contextPercent =
-      hasUsage && state.usage && displayCeiling > 0
-        ? Math.min(100, (state.usage.used / displayCeiling) * 100)
-        : 0;
-    const meterValue =
-      hasUsage && state.usage && displayCeiling > 0
-        ? Math.min(1, Math.max(0, state.usage.used / displayCeiling))
-        : undefined;
+    const contextMeter = buildContextMeterModel({
+      usage: state.usage,
+      locale,
+      autoCompactOverrideRaw: state.autoCompactOverrideRaw,
+      acpAutoCompactSupported,
+      compactionCount: compactionSummary.completedCount,
+      isCompacting: compactionSummary.isCompacting,
+    });
+    const contextPercent = contextMeter.percent ?? 0;
     const autoCompact = formatAutoCompactSummary(state.autoCompactOverrideRaw, state.usage?.size);
     const showIgnoredWarning =
       !acpAutoCompactSupported && autoCompact.isOverride && Boolean(autoCompact.info);
@@ -910,21 +910,19 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
         <col key="context-body" gap="md">
           <meter
             key="meter"
-            value={meterValue}
+            value={contextMeter.value}
             style="bar"
             size="md"
-            thresholds={{ warn: 0.7, bad: 0.9 }}
+            thresholds={contextMeter.thresholds}
+            parts={contextMeter.parts}
+            marks={contextMeter.marks}
             label={
               hasUsage && state.usage
                 ? `${formatCompactTokens(state.usage.used)} (${Math.round(contextPercent)}%)`
                 : tr('overlay.context.noUsage')
             }
-            total={
-              hasUsage && displayCeiling > 0
-                ? formatCompactTokens(displayCeiling)
-                : undefined
-            }
-            title={usageText ?? undefined}
+            total={contextMeter.total}
+            title={contextMeter.title}
           />
 
           <kv
@@ -946,6 +944,23 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
                   },
                 ],
               },
+              ...(compactionSummary.completedCount > 0
+                ? [
+                    {
+                      k: [{ t: isZh ? '已压缩' : 'Compacted', s: 'muted' as const }],
+                      v: [
+                        {
+                          t: isZh
+                            ? `${compactionSummary.completedCount} 次`
+                            : compactionSummary.completedCount === 1
+                              ? '1 time'
+                              : `${compactionSummary.completedCount} times`,
+                          s: 'mono' as const,
+                        },
+                      ],
+                    },
+                  ]
+                : []),
             ]}
           />
 
@@ -1093,15 +1108,10 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
     const acpAutoCompactSupported = supportsAcpAutoCompactOverride(
       state.agentVersion ?? state.agentInfo?.version,
     );
-    const effectiveUsageCeiling =
-      state.usage && state.usage.size > 0
-        ? acpAutoCompactSupported
-          ? resolveEffectiveContextCeiling(state.usage.size, state.autoCompactOverrideRaw).ceiling
-          : state.usage.size
-        : 0;
+    const rawUsageCeiling = state.usage && state.usage.size > 0 ? state.usage.size : 0;
     const usagePercent =
-      state.usage && effectiveUsageCeiling > 0
-        ? Math.min(100, (state.usage.used / effectiveUsageCeiling) * 100)
+      state.usage && rawUsageCeiling > 0
+        ? Math.min(100, (state.usage.used / rawUsageCeiling) * 100)
         : (state.usage?.percent ?? 0);
     const contextTone: Tone | undefined = state.usage
       ? usagePercent >= 90
@@ -1128,10 +1138,10 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
       {
         label: tr('overlay.usage.contextUsed'),
         value: state.usage ? formatCompactTokens(state.usage.used) : '—',
-        sub: state.usage && effectiveUsageCeiling > 0
+        sub: state.usage && rawUsageCeiling > 0
           ? isZh
-            ? `共 ${formatCompactTokens(effectiveUsageCeiling)} (${usagePercent.toFixed(1)}%)`
-            : `of ${formatCompactTokens(effectiveUsageCeiling)} (${usagePercent.toFixed(1)}%)`
+            ? `共 ${formatCompactTokens(rawUsageCeiling)} (${usagePercent.toFixed(1)}%)`
+            : `of ${formatCompactTokens(rawUsageCeiling)} (${usagePercent.toFixed(1)}%)`
           : isZh
             ? '等待 usage_update 上报'
             : 'Waiting for usage_update',

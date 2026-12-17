@@ -314,6 +314,34 @@ export interface VisibleTranscriptSlice {
   readonly compactedHistoryExpanded: boolean;
 }
 
+export interface CompactionStatusSummary {
+  readonly completedCount: number;
+  readonly isCompacting: boolean;
+}
+
+export function isCompactionNoticeCompleted(notice: NoticeItem): boolean {
+  const st = (notice.status ?? '').trim().toLowerCase();
+  if (st === 'error' || st === 'failed' || st === 'cancelled' || st === 'canceled') {
+    return false;
+  }
+  return (
+    st === 'done' ||
+    st === 'completed' ||
+    st === 'complete' ||
+    st === 'finished' ||
+    st === 'success' ||
+    (st === '' && !/in progress|compacting|starting|pending/i.test(notice.text))
+  );
+}
+
+export function isCompactionNoticeInProgress(notice: NoticeItem): boolean {
+  const st = (notice.status ?? '').trim().toLowerCase();
+  if (st === 'error' || st === 'failed' || st === 'cancelled' || st === 'canceled') {
+    return false;
+  }
+  return !isCompactionNoticeCompleted(notice);
+}
+
 export interface PlanItemState {
   readonly id: string;
   readonly text: string;
@@ -2201,6 +2229,7 @@ export class TranscriptStore {
   private _compactedBeforeTurnIndex: number | null = null;
   private _showCompactedHistory = false;
   private _lastAppliedCheckpointStepIndex: number | null = null;
+  private _syncedCheckpointCount = 0;
   private _preferNativeSteps: boolean;
   private _idSeq = 1;
 
@@ -2530,6 +2559,44 @@ export class TranscriptStore {
     this._compactedBeforeTurnIndex = turnIndex;
     this._showCompactedHistory = false;
     return changed;
+  }
+
+  syncCheckpointCount(count: number): boolean {
+    const normalized = Number.isFinite(count) ? Math.max(0, Math.floor(count)) : 0;
+    if (normalized <= this._syncedCheckpointCount) {
+      return false;
+    }
+    this._syncedCheckpointCount = normalized;
+    return true;
+  }
+
+  getCompactionSummary(): CompactionStatusSummary {
+    let completedNotices = 0;
+    let isCompacting = false;
+    for (const turn of this._turns) {
+      for (const notice of turn.notices) {
+        if (notice.kind !== 'compaction') continue;
+        if (isCompactionNoticeCompleted(notice)) {
+          completedNotices += 1;
+        } else if (turn.status === 'streaming' || turn === this._turns[this._turns.length - 1]) {
+          if (isCompactionNoticeInProgress(notice)) {
+            isCompacting = true;
+          }
+        }
+      }
+    }
+    const latestTurn = this._turns[this._turns.length - 1];
+    if (
+      !isCompacting &&
+      latestTurn?.status === 'streaming' &&
+      /^\/compact(?:\s|$)/i.test((latestTurn.user?.text ?? '').trim())
+    ) {
+      isCompacting = true;
+    }
+    return {
+      completedCount: Math.max(completedNotices, this._syncedCheckpointCount),
+      isCompacting,
+    };
   }
 
   setShowCompactedHistory(show: boolean): boolean {
@@ -4578,6 +4645,7 @@ export class TranscriptStore {
     this._compactedBeforeTurnIndex = null;
     this._showCompactedHistory = false;
     this._lastAppliedCheckpointStepIndex = null;
+    this._syncedCheckpointCount = 0;
   }
 
   // -------------------------------------------------------------------------

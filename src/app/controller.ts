@@ -11617,6 +11617,10 @@ export class AppController {
     if (checkpoint && this.store.transcript.applyTranscriptCompactionCheckpoint(checkpoint)) {
       dirty = true;
     }
+    const checkpointCount = this.#metricsTracker.getCompactionCount();
+    if (checkpointCount > 0 && this.store.transcript.syncCheckpointCount(checkpointCount)) {
+      dirty = true;
+    }
     if (!this.store.getState().isReplaying) {
       const prevBusy = this.store.isBusy;
       const bgRecords = this.#metricsTracker.getTranscriptBackgroundTasks();
@@ -12661,6 +12665,7 @@ export class AppController {
       trafficEntries: this.store.traffic.list(),
       toolPreviewLines: this.#config.ui.tool_preview_lines,
       evictedNodeIds: this.store.transcript.evictedTurnIds,
+      compactionSummary: this.store.transcript.getCompactionSummary(),
       hiddenCompactedTurnCount: transcriptSlice.hiddenCompactedTurnCount,
       totalCompactedTurnCount: transcriptSlice.totalCompactedTurnCount,
       hasCompactedHistory: transcriptSlice.hasCompactedHistory,
@@ -12904,6 +12909,12 @@ export class AppController {
           },
           onSteerQueuedMessage: id => {
             void this.#promoteQueuedMessage(id);
+          },
+          onCancelQueuedCompaction: id => {
+            const removed = this.store.removeQueuedMessage(id);
+            if (removed) {
+              this.scheduler.renderNow();
+            }
           },
           onRemoveAttachment: id => {
             if (this.#pendingAttachmentLoads.has(id)) {

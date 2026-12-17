@@ -1127,6 +1127,7 @@ export interface MeterMark {
    readonly tone?: Tone;
    readonly title?: string;
    readonly icon?: IconName;
+   readonly act?: string;
 }
 
 /** Props of `meter`. */

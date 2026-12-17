@@ -56,6 +56,11 @@ import {
   WELCOME_LOGO_STYLESHEET,
   WELCOME_LOGO_WIDTH,
 } from '../src/ui/assets';
+import {
+  buildContextMeterModel,
+  computeContextThresholds,
+  CONTEXT_CANCEL_COMPACTION_ACT,
+} from '../src/ui/context_meter';
 import { computePickerData } from '../src/ui/PickerView';
 import { computeSettingsData } from '../src/ui/SettingsView';
 import { SWARM_POSTS_LIST_PREFIX } from '../src/ui/SwarmBoardView';
@@ -982,15 +987,17 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     expect(host.findWireNodes(n => n.k === 'section' && n.p?.['role'] === 'omp.compaction').length).toBeGreaterThan(0);
     expect(host.findWireNodes(n => n.k === 'row' && n.p?.['role'] === 'omp.notice.warning').length).toBeGreaterThan(0);
 
-    // Verify persistent context meter in Composer bar & title tooltip with formatted usage (clamped to 512k)
+    // Verify persistent context meter in Composer bar & 1:1 omp tooltip / compaction count suffix (clamped to 512k)
     const contextMeter = host.findWireNodes(n => n.id === 'dock.composer.context' && n.k === 'meter')[0];
     expect(contextMeter?.p?.['role']).toBe('omp.composer.context');
     const contextSetOps = host.allOps.filter(
       (op): op is Extract<Op, readonly ['set', ...unknown[]]> =>
-        op[0] === 'set' && op[1] === 'dock.composer.context' && op[2]['title'] === '14k / 512k (2.7%)'
+        op[0] === 'set' &&
+        op[1] === 'dock.composer.context' &&
+        op[2]['title'] === 'Context 3% used\n14k of 512k tokens\nCompacted once'
     );
     expect(contextSetOps.length).toBeGreaterThan(0);
-    expect(contextSetOps[0]![2]['total']).toBe('512k');
+    expect(contextSetOps[0]![2]['total']).toEqual([{ t: '512k' }, { t: ' ×1', s: 'dim' }]);
     expect(contextSetOps[0]![2]['label']).toBe('3%');
 
     // Verify flat omp-aligned main children (`main.t0-user`, `main.t0-assistant-*`, `main.t0-<tool>`) with NO wrapper turn-0 col
@@ -16870,21 +16877,36 @@ describe('agy 1.5.32 adaptation', () => {
 
     const nodes = replayWire(host);
     const topMeter = nodes.get('dock.composer.context');
-    expect(topMeter?.p['label']).toBe('50%');
-    expect(topMeter?.p['total']).toBe('400k');
+    expect(topMeter?.p['label']).toBe('39%');
+    expect(topMeter?.p['total']).toBe('512k');
+    expect(topMeter?.p['thresholds']).toEqual({ warn: 150_000 / 512_000, bad: 0.9 });
+    expect(topMeter?.p['marks']).toEqual([
+      {
+        at: 400_000 / 512_000,
+        icon: 'compaction',
+        title: 'Auto-compact at 78% (400k)',
+      },
+    ]);
 
     const factTexts = Array.from(nodes.values())
       .filter(n => n.p['role'] === 'omp.composer.fact')
       .map(n => ((n.p['spans'] as Array<{ t?: string }> | undefined) ?? []).map(s => s.t ?? '').join(''));
-    expect(factTexts).toContain('ctx 50%');
+    expect(factTexts).toContain('ctx 39%');
 
-    // /context shows 400k ceiling, accent override row, and NO ignored warning card
+    // /context keeps real 512k capacity on meter with auto-compact mark, accent override row, and NO ignored warning card
     await ctx.controller.submitInput('/context');
     await waitFor(() => ctx.controller.store.getState().infoOverlay?.kind === 'context');
     const ctxNodes = replayWire(host);
     const contextMeter = ctxNodes.get('layer.info.context-body.meter');
-    expect(contextMeter?.p['label']).toBe('200k (50%)');
-    expect(contextMeter?.p['total']).toBe('400k');
+    expect(contextMeter?.p['label']).toBe('200k (39%)');
+    expect(contextMeter?.p['total']).toBe('512k');
+    expect(contextMeter?.p['marks']).toEqual([
+      {
+        at: 400_000 / 512_000,
+        icon: 'compaction',
+        title: 'Auto-compact at 78% (400k)',
+      },
+    ]);
     expect(ctxNodes.get('layer.info.context-body.compaction-warning')).toBeUndefined();
     expect(ctxNodes.get('layer.info.context-body.compaction')?.p['items']).toEqual([
       {
@@ -16909,11 +16931,11 @@ describe('agy 1.5.32 adaptation', () => {
     ctx.controller.store.closePicker();
     await waitFor(() => !ctx.controller.store.getState().picker);
 
-    // /usage aligns to 400k ceiling
+    // /usage shows real 512k capacity alongside 400k auto-compact override row
     await ctx.controller.submitInput('/usage');
     await waitFor(() => ctx.controller.store.getState().infoOverlay?.kind === 'usage');
     const usageJson = JSON.stringify(Array.from(replayWire(host).values()));
-    expect(usageJson).toContain('of 400k (50.0%)');
+    expect(usageJson).toContain('of 512k (39.1%)');
     expect(usageJson).toContain('400k (78%) · override (AGY_CLI_AUTO_COMPACT_OVERRIDE=400K)');
     ctx.controller.store.closeInfoOverlay();
     await waitFor(() => !ctx.controller.store.getState().infoOverlay);
@@ -16955,6 +16977,229 @@ describe('agy 1.5.32 adaptation', () => {
     expect(ctx.controller.store.getState().queuedMessages).toHaveLength(0);
     expect(ctx.controller.store.getState().isStreaming).toBe(false);
 
+    await ctx.shutdown();
+  });
+});
+
+describe('omp.composer.context 1:1 parity', () => {
+  test('buildContextMeterModel matches omp thresholds, marks, parts, compaction suffix, and tooltips', () => {
+    expect(computeContextThresholds(1_000_000)).toEqual({ warn: 0.15, bad: 0.5 });
+    expect(computeContextThresholds(512_000)).toEqual({ warn: 150_000 / 512_000, bad: 0.9 });
+    expect(computeContextThresholds(200_000)).toEqual({ warn: 0.5, bad: 0.9 });
+
+    const model512 = buildContextMeterModel({
+      usage: { used: 200_000, size: 512_000, percent: 39 },
+      locale: 'en',
+      autoCompactOverrideRaw: '400K',
+      acpAutoCompactSupported: true,
+      compactionCount: 2,
+      speculationPercent: 65,
+      speculationState: 'running',
+      pendingCompaction: { queuedId: 'q1', targetTokens: 350_000, reason: 'queued-command' },
+    });
+
+    expect(model512.label).toBe('39%');
+    expect(model512.value).toBeCloseTo(200_000 / 512_000, 6);
+    expect(model512.total).toEqual([{ t: '512k' }, { t: ' ×2', s: 'dim' }]);
+    expect(model512.marks).toEqual([
+      {
+        at: 0.65,
+        icon: 'speculation',
+        title: 'Compaction summary starts at 65%',
+        tone: 'accent',
+      },
+      {
+        at: 400_000 / 512_000,
+        icon: 'compaction',
+        title: 'Auto-compact at 78% (400k)',
+      },
+      {
+        at: 350_000 / 512_000,
+        icon: 'shrink',
+        tone: 'accent',
+        title: 'Compaction pending on send (/compact) · click to cancel',
+        act: CONTEXT_CANCEL_COMPACTION_ACT,
+      },
+    ]);
+    expect(model512.title).toBe(
+      [
+        'Context 39% used',
+        '200k of 512k tokens',
+        'Compacted 2 times',
+        'Auto-compact at 78% (400k · 400K)',
+        'Compaction pending on send (/compact) · click shrink mark to cancel',
+      ].join('\n'),
+    );
+
+    const modelZhWarning = buildContextMeterModel({
+      usage: { used: 420_000, size: 512_000, percent: 82 },
+      locale: 'zh-CN',
+      autoCompactOverrideRaw: '400K',
+      acpAutoCompactSupported: false,
+      compactionCount: 1,
+      speculationPercent: 60,
+      speculationState: 'idle',
+    });
+    expect(modelZhWarning.total).toEqual([{ t: '512k' }, { t: ' ×1', s: 'dim' }]);
+    expect(modelZhWarning.parts).toEqual([
+      { value: 0.6 },
+      { value: 420_000 / 512_000 - 0.6, token: 'accent' },
+    ]);
+    expect(modelZhWarning.marks?.[1]).toEqual({
+      at: 400_000 / 512_000,
+      icon: 'compaction',
+      tone: 'warning',
+      title: 'AGY_CLI_AUTO_COMPACT_OVERRIDE=400K（78% · 400k）在 agy acp (< 1.5.32) 中未生效',
+    });
+    expect(modelZhWarning.title).toContain('上下文已使用 82%\n420k / 512k tokens\n已压缩 1 次');
+
+    const modelActiveHatch = buildContextMeterModel({
+      usage: { used: 320_000, size: 512_000, percent: 62.5 },
+      locale: 'en',
+      acpAutoCompactSupported: true,
+      isCompacting: true,
+    });
+    expect(modelActiveHatch.parts).toEqual([{ value: 320_000 / 512_000, hatch: true }]);
+    expect(modelActiveHatch.marks).toEqual([
+      {
+        at: 320_000 / 512_000,
+        icon: 'shrink',
+        tone: 'accent',
+        title: 'Compacting context…',
+      },
+    ]);
+  });
+
+  test('controller renders clickable shrink mark for queued /compact, hatched active compaction, and ×N suffix after completion', async () => {
+    const tmp = makeTempDir();
+    const previewStore = new PreviewStore({ sessionsDir: join(tmp, 'sessions') });
+    const host = new FakeTernHost();
+    let pendingTurn1: { id: string | number | undefined; sessionId: string } | null = null;
+
+    const ctx = await createTestController({
+      tmp,
+      cwd: tmp,
+      tag: 'ctx-meter-parity',
+      host,
+      previewStore,
+      agentVersion: '1.5.32',
+      onPrompt: (rec, msg, h) => {
+        if (rec.text === 'first turn') {
+          pendingTurn1 = { id: msg.id, sessionId: rec.sessionId };
+          h.sendUpdate(rec.sessionId, {
+            sessionUpdate: 'usage_update',
+            used: 200_000,
+            size: 512_000,
+          });
+          h.sendUpdate(rec.sessionId, {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: 'Working…' },
+          });
+          return true;
+        }
+        return false;
+      },
+      controllerOptions: {
+        env: { AGY_CLI_AUTO_COMPACT_OVERRIDE: '400K' },
+      },
+    });
+    await ctx.boot();
+
+    await ctx.controller.submitInput('first turn');
+    await waitFor(
+      () =>
+        ctx.controller.store.getState().isStreaming &&
+        ctx.controller.store.getState().usage?.used === 200_000,
+    );
+
+    // Queue `/compact` while turn 1 is streaming
+    await ctx.controller.submitInput('/compact focus on plan', { mode: 'queue' });
+    await waitFor(
+      () =>
+        ctx.controller.store.getState().queuedMessages.length === 1 &&
+        replayWire(host).get('dock.composer.context')?.p['label'] === '39%' &&
+        (replayWire(host).get('dock.composer.context')?.p['marks'] as unknown[] | undefined)
+          ?.length === 2,
+    );
+
+    const queuedMeter = replayWire(host).get('dock.composer.context');
+    expect(queuedMeter?.p['label']).toBe('39%');
+    expect(queuedMeter?.p['total']).toBe('512k');
+    expect(queuedMeter?.p['marks']).toEqual([
+      {
+        at: 400_000 / 512_000,
+        icon: 'compaction',
+        title: 'Auto-compact at 78% (400k)',
+      },
+      {
+        at: 200_000 / 512_000,
+        icon: 'shrink',
+        tone: 'accent',
+        title: 'Compaction pending on send (/compact) · click to cancel',
+        act: CONTEXT_CANCEL_COMPACTION_ACT,
+      },
+    ]);
+
+    // Clicking the shrink mark (`act: context.cancelCompaction`) cancels the queued /compact item
+    host.input.emitTspEvent({
+      ev: 'action',
+      sf: 'oma',
+      id: 'dock.composer.context',
+      act: CONTEXT_CANCEL_COMPACTION_ACT,
+    });
+    await waitFor(() => ctx.controller.store.getState().queuedMessages.length === 0);
+
+    const afterCancelMeter = replayWire(host).get('dock.composer.context');
+    expect(afterCancelMeter?.p['marks']).toEqual([
+      {
+        at: 400_000 / 512_000,
+        icon: 'compaction',
+        title: 'Auto-compact at 78% (400k)',
+      },
+    ]);
+
+    // Active compaction renders shrink mark + hatched parts
+    ctx.acp.sendUpdate(pendingTurn1!.sessionId, {
+      sessionUpdate: 'compaction_update',
+      status: 'running',
+      content: { type: 'text', text: 'Compacting conversation history...' },
+    });
+    await waitFor(
+      () =>
+        (replayWire(host).get('dock.composer.context')?.p['parts'] as unknown[] | undefined)
+          ?.length === 1,
+    );
+    const compactingMeter = replayWire(host).get('dock.composer.context');
+    expect(compactingMeter?.p['parts']).toEqual([{ value: 200_000 / 512_000, hatch: true }]);
+    expect(compactingMeter?.p['marks']).toEqual([
+      {
+        at: 400_000 / 512_000,
+        icon: 'compaction',
+        title: 'Auto-compact at 78% (400k)',
+      },
+      {
+        at: 200_000 / 512_000,
+        icon: 'shrink',
+        tone: 'accent',
+        title: 'Compacting context…',
+      },
+    ]);
+
+    // Completing compaction adds dimmed ` ×1` suffix on `total` and `Compacted once` in tooltip
+    ctx.acp.sendUpdate(pendingTurn1!.sessionId, {
+      sessionUpdate: 'compaction_update',
+      status: 'done',
+      content: { type: 'text', text: 'Context compacted' },
+    });
+    await waitFor(() =>
+      Array.isArray(replayWire(host).get('dock.composer.context')?.p['total']),
+    );
+    const compactedMeter = replayWire(host).get('dock.composer.context');
+    expect(compactedMeter?.p['total']).toEqual([{ t: '512k' }, { t: ' ×1', s: 'dim' }]);
+    expect(compactedMeter?.p['parts']).toBeUndefined();
+    expect(String(compactedMeter?.p['title'] ?? '')).toContain('Compacted once');
+
+    ctx.acp.reply(pendingTurn1!.id, { stopReason: 'end_turn' });
     await ctx.shutdown();
   });
 });
