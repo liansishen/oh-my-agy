@@ -2029,4 +2029,73 @@ describe("src/acp/client.ts Mock ACP 端到端协议测试", () => {
 
     await client.close({ timeoutMs: 50 });
   });
+
+  test("agy 1.5.32: listAllSessions 在 >= 1.5.32 下发服务端 cwd 过滤并在 -32602 时自动回退", async () => {
+    let agentVersion = "1.5.31";
+    let rejectServerCwd = false;
+    const listRequests: Array<Record<string, unknown>> = [];
+    const harness = createMockAcpHarness();
+
+    harness.onClientMessage((msg) => {
+      if (!("id" in msg) || !("method" in msg)) return;
+      if (msg.method === "initialize") {
+        harness.sendFromServer({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            protocolVersion: 1,
+            agentInfo: { name: "Antigravity ACP Server", version: agentVersion },
+            agentCapabilities: { loadSession: true },
+          },
+        });
+        return;
+      }
+      if (msg.method === "session/list") {
+        const params = (msg.params ?? {}) as Record<string, unknown>;
+        listRequests.push(params);
+        if (rejectServerCwd && typeof params["cwd"] === "string") {
+          harness.sendFromServer({
+            jsonrpc: "2.0",
+            id: msg.id,
+            error: { code: JSON_RPC_ERROR.INVALID_PARAMS, message: "cwd must be valid" },
+          });
+          return;
+        }
+        const sessions =
+          typeof params["cwd"] === "string"
+            ? [{ sessionId: "s-repo-a", cwd: "/workspace/repo-a", title: "Repo A" }]
+            : [
+                { sessionId: "s-repo-a", cwd: "/workspace/repo-a", title: "Repo A" },
+                { sessionId: "s-repo-b", cwd: "/workspace/repo-b", title: "Repo B" },
+              ];
+        harness.sendFromServer({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: { sessions, nextCursor: null },
+        });
+      }
+    });
+
+    const client = new AcpClient({ spawn: harness.spawn });
+    client.start();
+
+    await client.initialize();
+    const res1531 = await client.listAllSessions({ cwd: "/workspace/repo-a" });
+    expect(res1531.map((s) => s.sessionId)).toEqual(["s-repo-a"]);
+    expect(listRequests[0]?.["cwd"]).toBeUndefined();
+
+    agentVersion = "1.5.32";
+    await client.initialize();
+    const res1532 = await client.listAllSessions({ cwd: "/workspace/repo-a" });
+    expect(res1532.map((s) => s.sessionId)).toEqual(["s-repo-a"]);
+    expect(listRequests[1]?.["cwd"]).toBe("/workspace/repo-a");
+
+    rejectServerCwd = true;
+    const resFallback = await client.listAllSessions({ cwd: "/workspace/repo-a" });
+    expect(resFallback.map((s) => s.sessionId)).toEqual(["s-repo-a"]);
+    expect(listRequests[2]?.["cwd"]).toBe("/workspace/repo-a");
+    expect(listRequests[3]?.["cwd"]).toBeUndefined();
+
+    await client.close({ timeoutMs: 50 });
+  });
 });

@@ -1,4 +1,14 @@
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import {
+  chmod,
+  lstat,
+  mkdir,
+  readFile,
+  realpath,
+  rename,
+  rm,
+  stat,
+  writeFile,
+} from 'node:fs/promises';
 import { homedir as osHomedir } from 'node:os';
 import { basename, dirname, posix, win32 } from 'node:path';
 
@@ -530,15 +540,42 @@ export async function saveAgySettings(
     updatedKeys.push(key);
   }
 
-  // 3. Atomic write via temp file + rename
-  await mkdir(dirname(filePath), { recursive: true });
+  // 3. Resolve symlinks safely and preserve existing file permissions via atomic write + rename
+  let writeTarget = filePath;
+  let existingMode: number | undefined;
+  try {
+    const lst = await lstat(filePath);
+    if (lst.isSymbolicLink()) {
+      const resolved = await realpath(filePath);
+      const targetStat = await stat(resolved);
+      if (!targetStat.isFile()) {
+        throw new Error(`Refusing to overwrite non-regular settings target: ${resolved}`);
+      }
+      writeTarget = resolved;
+      existingMode = targetStat.mode & 0o777;
+    } else if (!lst.isFile()) {
+      throw new Error(`Refusing to overwrite non-regular settings file: ${filePath}`);
+    } else {
+      existingMode = lst.mode & 0o777;
+    }
+  } catch (err) {
+    const code = (err as { code?: unknown } | null)?.code;
+    if (code !== 'ENOENT') {
+      throw err instanceof Error ? err : new Error(String(err));
+    }
+  }
+
+  await mkdir(dirname(writeTarget), { recursive: true });
   const serialized = `${JSON.stringify(existing, null, 2)}\n`;
   const nonce = `${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`;
-  const tmpPath = `${filePath}.${nonce}.tmp`;
+  const tmpPath = `${writeTarget}.${nonce}.tmp`;
 
   try {
     await writeFile(tmpPath, serialized, 'utf8');
-    await rename(tmpPath, filePath);
+    if (existingMode !== undefined && process.platform !== 'win32') {
+      await chmod(tmpPath, existingMode);
+    }
+    await rename(tmpPath, writeTarget);
   } catch (err) {
     await rm(tmpPath, { force: true }).catch(() => {});
     throw err;

@@ -5,8 +5,14 @@ import type { DraftState } from '../editor/draft';
 import type { AppState } from '../state/store';
 import { buildPlanReviewChoices } from '../state/plan_review';
 import type { TrafficEntry } from '../state/traffic';
-import type { BackgroundJobsSnapshot, PlanState, TranscriptTurn } from '../state/transcript';
+import type {
+  BackgroundJobsSnapshot,
+  CompactionStatusSummary,
+  PlanState,
+  TranscriptTurn,
+} from '../state/transcript';
 import { ComposerView, type ComposerCallbacks } from './ComposerView';
+import { deriveCompactionSummaryFromTurns } from './context_meter';
 import { GitOverlayView, type GitOverlayCallbacks } from './GitOverlayView';
 import { InfoOverlayView, type InfoOverlayCallbacks } from './InfoOverlayView';
 import { HelpOverlayView, PickerView, type PickerCallbacks } from './PickerView';
@@ -56,6 +62,7 @@ export interface AppViewProps {
   readonly agySettingsPath?: string;
   readonly workingStartedAt?: number;
   readonly hasPendingApproval?: boolean;
+  readonly compactionSummary?: CompactionStatusSummary;
   readonly supportsDoc?: boolean;
   readonly now?: number;
   readonly callbacks: AppViewCallbacks;
@@ -108,6 +115,7 @@ const NOOP_GIT_CALLBACKS: GitOverlayCallbacks = {
   onStepFile: () => {},
   onSetViewMode: () => {},
   onToggleWrap: () => {},
+  onToggleIgnoreWhitespace: () => {},
   onSetSidebarStyle: () => {},
   onToggleSectionFold: () => {},
   onToggleDirFold: () => {},
@@ -168,10 +176,14 @@ export function buildAppView(props: AppViewProps): ViewInput {
     agySettingsPath,
     workingStartedAt,
     hasPendingApproval,
+    compactionSummary,
     supportsDoc,
     now,
     callbacks,
   } = props;
+
+  const resolvedCompactionSummary =
+    compactionSummary ?? deriveCompactionSummaryFromTurns(turns);
 
   const main: JSX.Element = (
     <TranscriptView
@@ -199,6 +211,7 @@ export function buildAppView(props: AppViewProps): ViewInput {
       jobs={jobs}
       tray={state.traySnapshot}
       activeTurn={turns[turns.length - 1]}
+      compactionSummary={resolvedCompactionSummary}
       hasTurns={turns.length > 0}
       commands={commands}
       workingStartedAt={workingStartedAt}
@@ -269,6 +282,7 @@ export function buildAppView(props: AppViewProps): ViewInput {
       <GitOverlayView
         locale={state.locale}
         git={state.gitOverlay}
+        terminalCols={state.terminalCols}
         callbacks={callbacks.git ?? NOOP_GIT_CALLBACKS}
       />
     );
@@ -279,6 +293,7 @@ export function buildAppView(props: AppViewProps): ViewInput {
         info={state.infoOverlay}
         turns={turns}
         jobs={jobs}
+        compactionSummary={resolvedCompactionSummary}
         now={now}
         version={version}
         configPath={configPath}

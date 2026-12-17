@@ -1,5 +1,16 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import {
+  chmod,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -44,6 +55,7 @@ import {
   parseConfigToml,
   recordRecentModel,
   saveConfig,
+  supportsAcpAutoCompactOverride,
   type OmaConfig,
 } from '../src/config/config.ts';
 import { isAcpSkillCommand, resolveAcpCommandIcon } from '../src/commands/registry.ts';
@@ -1684,5 +1696,111 @@ describe('Usage quota parsing & fetching (agy -p /usage)', () => {
     const plainEligibilityRes = await fetchUsageQuota('agy', { execCommand: plainEligibilityExec });
     expect(plainEligibilityRes.ok).toBe(false);
     expect(plainEligibilityRes.error).toBe(plainAppealText);
+  });
+
+  test('adapts to agy 1.5.32: supportsAcpAutoCompactOverride, admin-disabled MCP parsing, symlink-safe saveAgySettings, and eligibility prefix cleanup', async () => {
+    expect(supportsAcpAutoCompactOverride(undefined)).toBe(false);
+    expect(supportsAcpAutoCompactOverride('1.5.31')).toBe(false);
+    expect(supportsAcpAutoCompactOverride('1.5.32')).toBe(true);
+    expect(supportsAcpAutoCompactOverride('1.5.33')).toBe(true);
+
+    const parsedMcp = parseMcpListOutput(
+      [
+        '- corp-mcp (disabled by admin) - npx -y @corp/mcp',
+        'corp-tbl   stdio   disabled by admin   npx -y @corp/tbl',
+        '- local-mcp (enabled) - npx -y @local/mcp',
+      ].join('\n'),
+    );
+    expect(parsedMcp).toEqual([
+      {
+        name: 'corp-mcp',
+        enabled: false,
+        disabledByAdmin: true,
+        transport: 'stdio',
+        target: 'npx -y @corp/mcp',
+        status: 'disabled by admin',
+        detail: 'npx -y @corp/mcp',
+      },
+      {
+        name: 'corp-tbl',
+        enabled: false,
+        disabledByAdmin: true,
+        transport: 'stdio',
+        target: 'npx -y @corp/tbl',
+        status: 'disabled by admin',
+        detail: 'npx -y @corp/tbl',
+      },
+      {
+        name: 'local-mcp',
+        enabled: true,
+        transport: 'stdio',
+        target: 'npx -y @local/mcp',
+        status: 'enabled',
+        detail: 'npx -y @local/mcp',
+      },
+    ]);
+
+    const jsonMcp = parseMcpListOutput(
+      JSON.stringify({
+        servers: [
+          {
+            name: 'corp-json',
+            enabled: false,
+            status: 'disabled by admin',
+            command: 'node server.js',
+          },
+        ],
+      }),
+    );
+    expect(jsonMcp[0]).toMatchObject({
+      name: 'corp-json',
+      enabled: false,
+      disabledByAdmin: true,
+      status: 'disabled by admin',
+    });
+
+    const dir = await makeTempDir('oma-agy-1532-');
+    const realPath = join(dir, 'real-settings.json');
+    const linkPath = join(dir, 'settings.json');
+    await writeFile(realPath, JSON.stringify({ keepUnknown: 1 }, null, 2), 'utf8');
+    if (process.platform !== 'win32') {
+      await chmod(realPath, 0o600);
+    }
+    await symlink(realPath, linkPath);
+
+    await saveAgySettings({ showThinking: true }, { path: linkPath });
+    expect((await lstat(linkPath)).isSymbolicLink()).toBe(true);
+    expect(JSON.parse(await readFile(realPath, 'utf8'))).toEqual({
+      keepUnknown: 1,
+      showThinking: true,
+    });
+    if (process.platform !== 'win32') {
+      expect((await stat(realPath)).mode & 0o777).toBe(0o600);
+    }
+
+    const dirTarget = join(dir, 'not-a-file');
+    const dirLink = join(dir, 'dir-link.json');
+    await mkdir(dirTarget);
+    await symlink(dirTarget, dirLink);
+    await expect(saveAgySettings({ showThinking: true }, { path: dirLink })).rejects.toThrow();
+
+    const prefixedEligibility =
+      'Eligibility check failed: PERMISSION_DENIED (code 403): Your workspace plan lacks quota access. Run /logout to sign in with another account.';
+    const strippedExec: ExecCommandFn = async () => ({
+      exitCode: 1,
+      stdout: JSON.stringify({
+        status: 'ERROR',
+        command: {
+          name: 'usage',
+          data: { eligibilityMessage: prefixedEligibility },
+        },
+      }),
+      stderr: '',
+    });
+    const strippedRes = await fetchUsageQuota('agy', { execCommand: strippedExec });
+    expect(strippedRes.ok).toBe(false);
+    expect(strippedRes.error).toBe(
+      'Your workspace plan lacks quota access. Run /logout to sign in with another account.',
+    );
   });
 });

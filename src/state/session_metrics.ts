@@ -1133,6 +1133,7 @@ export class SessionMetricsTracker {
   private _turnToolCallsSinceUserInput = 0;
   private _turnAssistantResponsesSinceUserInput = 0;
   private _checkpointSeq = 0;
+  private readonly _checkpointStepIndices = new Set<number>();
   private _latestCheckpoint: TranscriptCompactionCheckpoint | null = null;
 
   // Incremental background task & step activity tracking from transcript.jsonl
@@ -1286,6 +1287,7 @@ export class SessionMetricsTracker {
     this._turnToolCallsSinceUserInput = 0;
     this._turnAssistantResponsesSinceUserInput = 0;
     this._checkpointSeq = 0;
+    this._checkpointStepIndices.clear();
     this._latestCheckpoint = null;
 
     this._bgTaskSeq = 0;
@@ -1412,6 +1414,11 @@ export class SessionMetricsTracker {
 
   getLatestCheckpoint(): TranscriptCompactionCheckpoint | null {
     return this._latestCheckpoint;
+  }
+
+  /** Total distinct compaction checkpoints observed in the active session transcript. */
+  getCompactionCount(): number {
+    return this._checkpointStepIndices.size;
   }
 
   getLatestTurnActivity(): TranscriptTurnActivity | null {
@@ -2142,6 +2149,7 @@ export class SessionMetricsTracker {
         if (parsed.checkpoint.stepIndex !== undefined) {
           this._checkpointSeq = Math.max(this._checkpointSeq, stepIndex);
         }
+        this._checkpointStepIndices.add(stepIndex);
         this._latestCheckpoint = {
           stepIndex,
           userInputsBefore: this._explicitUserInputCount,

@@ -56,6 +56,11 @@ import {
   WELCOME_LOGO_STYLESHEET,
   WELCOME_LOGO_WIDTH,
 } from '../src/ui/assets';
+import {
+  buildContextMeterModel,
+  computeContextThresholds,
+  CONTEXT_CANCEL_COMPACTION_ACT,
+} from '../src/ui/context_meter';
 import { computePickerData } from '../src/ui/PickerView';
 import { computeSettingsData } from '../src/ui/SettingsView';
 import { SWARM_POSTS_LIST_PREFIX } from '../src/ui/SwarmBoardView';
@@ -468,6 +473,7 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
       cli: parseCliArgs([]),
       config: DEFAULT_CONFIG,
       cwd: tmp,
+      env: {},
       session,
       output: host.safeOutput,
       acpSpawn: acp.createSpawnFn(),
@@ -674,6 +680,7 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
       cli: parseCliArgs([]),
       config: DEFAULT_CONFIG,
       cwd: tmp,
+      env: {},
       session,
       output: host.safeOutput,
       acpSpawn: acp.createSpawnFn(),
@@ -892,6 +899,7 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
       cli: parseCliArgs([]),
       config: DEFAULT_CONFIG,
       cwd: tmp,
+      env: {},
       session,
       output: host.safeOutput,
       acpSpawn: acp.createSpawnFn(),
@@ -979,15 +987,17 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     expect(host.findWireNodes(n => n.k === 'section' && n.p?.['role'] === 'omp.compaction').length).toBeGreaterThan(0);
     expect(host.findWireNodes(n => n.k === 'row' && n.p?.['role'] === 'omp.notice.warning').length).toBeGreaterThan(0);
 
-    // Verify persistent context meter in Composer bar & title tooltip with formatted usage (clamped to 512k)
+    // Verify persistent context meter in Composer bar & 1:1 omp tooltip / compaction count suffix (clamped to 512k)
     const contextMeter = host.findWireNodes(n => n.id === 'dock.composer.context' && n.k === 'meter')[0];
     expect(contextMeter?.p?.['role']).toBe('omp.composer.context');
     const contextSetOps = host.allOps.filter(
       (op): op is Extract<Op, readonly ['set', ...unknown[]]> =>
-        op[0] === 'set' && op[1] === 'dock.composer.context' && op[2]['title'] === '14k / 512k (2.7%)'
+        op[0] === 'set' &&
+        op[1] === 'dock.composer.context' &&
+        op[2]['title'] === 'Context 3% used\n14k of 512k tokens\nCompacted once'
     );
     expect(contextSetOps.length).toBeGreaterThan(0);
-    expect(contextSetOps[0]![2]['total']).toBe('512k');
+    expect(contextSetOps[0]![2]['total']).toEqual([{ t: '512k' }, { t: ' ×1', s: 'dim' }]);
     expect(contextSetOps[0]![2]['label']).toBe('3%');
 
     // Verify flat omp-aligned main children (`main.t0-user`, `main.t0-assistant-*`, `main.t0-<tool>`) with NO wrapper turn-0 col
@@ -1073,6 +1083,7 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
       cli: parseCliArgs([]),
       config: DEFAULT_CONFIG,
       cwd: tmp,
+      env: {},
       session,
       output: host.safeOutput,
       acpSpawn: acp.createSpawnFn(),
@@ -1210,6 +1221,7 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
       cli: parseCliArgs([]),
       config: DEFAULT_CONFIG,
       cwd: tmp,
+      env: {},
       session,
       output: host.safeOutput,
       acpSpawn: acp.createSpawnFn(),
@@ -1620,6 +1632,7 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
       cli: parseCliArgs([]),
       config: DEFAULT_CONFIG,
       cwd: tmp,
+      env: {},
       session,
       output: host.safeOutput,
       acpSpawn: acp.createSpawnFn(),
@@ -2954,6 +2967,7 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
       cli: parseCliArgs([]),
       config: DEFAULT_CONFIG,
       cwd: tmp,
+      env: {},
       session,
       output: host.safeOutput,
       acpSpawn: acp.createSpawnFn(),
@@ -3121,6 +3135,12 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
           addSubtree(op[4]);
         } else if (op[0] === 'del') {
           deleteSubtree(op[1]);
+        } else if (op[0] === 'text') {
+          const entry = nodes.get(op[1]);
+          if (entry) {
+            const prev = typeof entry.p['text'] === 'string' ? entry.p['text'] : '';
+            entry.p['text'] = op[2] === 'append' ? prev + op[3] : op[3];
+          }
         } else if (op[0] === 'set') {
           const entry = nodes.get(op[1]);
           if (entry) {
@@ -3406,6 +3426,12 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
           addSubtree(op[4]);
         } else if (op[0] === 'del') {
           deleteSubtree(op[1]);
+        } else if (op[0] === 'text') {
+          const entry = nodes.get(op[1]);
+          if (entry) {
+            const prev = typeof entry.p['text'] === 'string' ? entry.p['text'] : '';
+            entry.p['text'] = op[2] === 'append' ? prev + op[3] : op[3];
+          }
         } else if (op[0] === 'set') {
           const entry = nodes.get(op[1]);
           if (entry) {
@@ -3442,7 +3468,8 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     let current = replayCurrentWireNodes();
     expect(current.get('layer.info')?.p['role']).toBe('omp.overlay.jobs');
     expect(current.get('layer.info')?.p['head']).toBe('Background jobs');
-    expect(current.get('layer.info')?.p['foot']).toBeUndefined();
+    expect(current.get('layer.info')?.p['foot']).toBe('layer.info.foot');
+    expect(current.get('layer.info.foot.close')?.p['role']).toBe('omp.btn');
     expect(current.get('layer.info.body.empty')?.p['role']).toBe('omp.jobs.empty');
     expect(current.get('layer.info.body.empty.title')?.p['text']).toBe('No background jobs');
 
@@ -3567,22 +3594,32 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
 
     current = replayCurrentWireNodes();
     expect(current.get('layer.info')?.p['role']).toBe('omp.overlay.jobs');
-    expect(current.get('layer.info.body.split')?.p['role']).toBe('omp.jobs.split');
-    expect(current.get('layer.info.body.split.master')?.p['role']).toBe('omp.jobs.master');
-    expect(current.get('layer.info.body.actions.summary')?.p['role']).toBe('omp.jobs.summary');
-    expect(current.get('layer.info.body.actions.summary')?.p['text']).toBe('3 running');
+    expect(current.get('layer.info')?.p['meta']).toBe('3 running');
+    expect(current.get('layer.info')?.p['foot']).toBe('layer.info.foot');
+    expect(current.get('layer.info.body.split')).toBeUndefined();
+    expect(current.get('layer.info.body.bar')?.p['role']).toBe('omp.jobs.bar');
+    expect(current.get('layer.info.body.bar.prefix')?.p['role']).toBe('omp.jobs.prefix');
+    const tabsNode = current.get('layer.info.body.bar.tabs');
+    expect(tabsNode?.k).toBe('tabs');
+    expect(tabsNode?.p['role']).toBe('omp.jobs.tabs');
+    expect(
+      (tabsNode?.p['items'] as Array<{ id: string }> | undefined)?.some(t => t.id === 'tc-cmd-live')
+    ).toBe(true);
+    expect(current.get('layer.info.foot.summary')?.p['role']).toBe('omp.jobs.summary');
+    expect(current.get('layer.info.foot.summary')?.p['text']).toBe('3 running');
 
-    // Select `tc-cmd-live` via list select event -> inspects bash command, live <elapsed>, and ANSI output
+    // Select `tc-cmd-live` via tabs select event -> inspects bash command, live <elapsed>, and ANSI output
     host.input.emitTspEvent({
       ev: 'select',
       sf: 'oma',
-      id: 'layer.info.body.split.master.jobs',
-      item: 'layer.info.body.split.master.jobs.tc-cmd-live',
+      id: 'layer.info.body.bar.tabs',
+      item: 'tc-cmd-live',
     });
     await waitFor(() => controller.store.getState().infoOverlay?.selectedJobId === 'tc-cmd-live');
 
     current = replayCurrentWireNodes();
-    const detailPrefix = 'layer.info.body.split.detail-tc-cmd-live';
+    expect(current.get('layer.info.body.bar.tabs')?.p['active']).toBe('tc-cmd-live');
+    const detailPrefix = 'layer.info.body.detail-tc-cmd-live';
     expect(current.get(detailPrefix)?.p['role']).toBe('omp.jobs.detail');
     expect(current.get(`${detailPrefix}.status.age-live`)?.k).toBe('elapsed');
     expect(typeof current.get(`${detailPrefix}.status.age-live`)?.p['age']).toBe('number');
@@ -3593,7 +3630,11 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     expect(current.get(`${detailPrefix}.out.text-tc-cmd-live`)?.p['text']).toBe('Running suite 1/2...');
     expect(current.get(`${detailPrefix}.out.text-tc-cmd-live`)?.p['follow']).toBe(true);
 
-    // Down arrow navigates to next job in the list
+    // Horizontal (right/left) and vertical (down) arrows cycle through job tabs
+    host.input.emit('\x1b[C');
+    await waitFor(() => controller.store.getState().infoOverlay?.selectedJobId !== 'tc-cmd-live');
+    host.input.emit('\x1b[D');
+    await waitFor(() => controller.store.getState().infoOverlay?.selectedJobId === 'tc-cmd-live');
     host.input.emit('\x1b[B');
     await waitFor(() => controller.store.getState().infoOverlay?.selectedJobId !== 'tc-cmd-live');
 
@@ -3601,7 +3642,7 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     host.input.emitTspEvent({
       ev: 'action',
       sf: 'oma',
-      id: 'layer.info.body.actions.close',
+      id: 'layer.info.foot.close',
       act: 'close',
     });
     await waitFor(() => controller.store.getState().infoOverlay === null);
@@ -3667,8 +3708,8 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     host.input.emitTspEvent({
       ev: 'select',
       sf: 'oma',
-      id: 'layer.info.body.split.master.jobs',
-      item: 'layer.info.body.split.master.jobs.tc-cmd-live',
+      id: 'layer.info.body.bar.tabs',
+      item: 'tc-cmd-live',
     });
     await waitFor(() => controller.store.getState().infoOverlay?.selectedJobId === 'tc-cmd-live');
 
@@ -3930,6 +3971,12 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
           addSubtree(op[4]);
         } else if (op[0] === 'del') {
           deleteSubtree(op[1]);
+        } else if (op[0] === 'text') {
+          const entry = nodes.get(op[1]);
+          if (entry) {
+            const prev = typeof entry.p['text'] === 'string' ? entry.p['text'] : '';
+            entry.p['text'] = op[2] === 'append' ? prev + op[3] : op[3];
+          }
         } else if (op[0] === 'set') {
           const entry = nodes.get(op[1]);
           if (entry) {
@@ -4319,6 +4366,12 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
           addSubtree(op[4]);
         } else if (op[0] === 'del') {
           deleteSubtree(op[1]);
+        } else if (op[0] === 'text') {
+          const entry = nodes.get(op[1]);
+          if (entry) {
+            const prev = typeof entry.p['text'] === 'string' ? entry.p['text'] : '';
+            entry.p['text'] = op[2] === 'append' ? prev + op[3] : op[3];
+          }
         } else if (op[0] === 'set') {
           const entry = nodes.get(op[1]);
           if (entry) {
@@ -4366,11 +4419,12 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
 
     let current = replayCurrentWireNodes();
 
-    // 1a. Mode segment starts as `default` -> muted + shield
-    const modeSegDefault = current.get('dock.composer.bar.extras.mode');
-    expect(modeSegDefault?.p['icon']).toBe('shield');
-    expect(modeSegDefault?.p['priority']).toBe(10);
-    expect(modeSegDefault?.p['spans']).toEqual([{ t: 'Default', s: 'muted' }]);
+    // 1a. Mode renders solely in the top `omp.composer.mode` tab (never duplicated in bottom extras) and starts as `default` -> muted + shield
+    expect(current.has('dock.composer.bar.extras.mode')).toBe(false);
+    expect(current.get('dock.composer.line.mode')?.p['role']).toBe('omp.composer.mode');
+    expect(current.get('dock.composer.line.mode')?.p['tone']).toBe('muted');
+    expect(current.get('dock.composer.line.mode.icon')?.p['name']).toBe('shield');
+    expect(current.get('dock.composer.line.mode.label')?.p['text']).toBe('Default');
 
     // 1b. Git segment shows branch + dirty `*` + ahead/behind + hovercard
     const gitSeg = current.get('dock.composer.bar.extras.git');
@@ -4406,45 +4460,45 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
       extrasChildren.some(id => /cache|ttl|countdown/i.test(id))
     ).toBe(false);
 
-    // 2. Click `mode` segment to cycle through accept-edits (warning) -> auto (success) -> plan (info + plan icon)
+    // 2. Click top `omp.composer.mode` tab to cycle through accept-edits (warning) -> auto (success) -> plan (info + plan icon)
     host.input.emitTspEvent({
       ev: 'action',
       sf: 'oma',
-      id: 'dock.composer.bar.extras.mode',
+      id: 'dock.composer.line.mode',
       act: 'mode.cycle',
     });
     await waitFor(() => controller.store.getState().controls.currentModeId === 'accept-edits');
     current = replayCurrentWireNodes();
-    expect(current.get('dock.composer.bar.extras.mode')?.p['icon']).toBe('shield');
-    expect(current.get('dock.composer.bar.extras.mode')?.p['spans']).toEqual([
-      { t: 'Accept Edits', s: 'warning' },
-    ]);
+    expect(current.has('dock.composer.bar.extras.mode')).toBe(false);
+    expect(current.get('dock.composer.line.mode')?.p['tone']).toBe('warning');
+    expect(current.get('dock.composer.line.mode.icon')?.p['name']).toBe('shield');
+    expect(current.get('dock.composer.line.mode.label')?.p['text']).toBe('Accept Edits');
 
     host.input.emitTspEvent({
       ev: 'action',
       sf: 'oma',
-      id: 'dock.composer.bar.extras.mode',
+      id: 'dock.composer.line.mode',
       act: 'mode.cycle',
     });
     await waitFor(() => controller.store.getState().controls.currentModeId === 'auto');
     current = replayCurrentWireNodes();
-    expect(current.get('dock.composer.bar.extras.mode')?.p['icon']).toBe('shield');
-    expect(current.get('dock.composer.bar.extras.mode')?.p['spans']).toEqual([
-      { t: 'Auto', s: 'success' },
-    ]);
+    expect(current.has('dock.composer.bar.extras.mode')).toBe(false);
+    expect(current.get('dock.composer.line.mode')?.p['tone']).toBe('success');
+    expect(current.get('dock.composer.line.mode.icon')?.p['name']).toBe('shield');
+    expect(current.get('dock.composer.line.mode.label')?.p['text']).toBe('Auto');
 
     host.input.emitTspEvent({
       ev: 'action',
       sf: 'oma',
-      id: 'dock.composer.bar.extras.mode',
+      id: 'dock.composer.line.mode',
       act: 'mode.cycle',
     });
     await waitFor(() => controller.store.getState().controls.currentModeId === 'plan');
     current = replayCurrentWireNodes();
-    expect(current.get('dock.composer.bar.extras.mode')?.p['icon']).toBe('plan');
-    expect(current.get('dock.composer.bar.extras.mode')?.p['spans']).toEqual([
-      { t: 'Plan', s: 'info' },
-    ]);
+    expect(current.has('dock.composer.bar.extras.mode')).toBe(false);
+    expect(current.get('dock.composer.line.mode')?.p['tone']).toBe('info');
+    expect(current.get('dock.composer.line.mode.icon')?.p['name']).toBe('plan');
+    expect(current.get('dock.composer.line.mode.label')?.p['text']).toBe('Plan');
 
     // 3. Click `tokens` segment -> opens `/context` info overlay, then Esc closes it
     host.input.emitTspEvent({
@@ -4800,10 +4854,10 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     const runPromise = controller.run();
     await controller.readyPromise;
 
-    const replayNodes = (): Map<string, { p: Record<string, unknown> }> => {
-      const nodes = new Map<string, { p: Record<string, unknown> }>();
+    const replayNodes = (): Map<string, { k: string; p: Record<string, unknown> }> => {
+      const nodes = new Map<string, { k: string; p: Record<string, unknown> }>();
       const addSubtree = (node: WireNode): void => {
-        nodes.set(node.id, { p: { ...(node.p ?? {}) } });
+        nodes.set(node.id, { k: node.k, p: { ...(node.p ?? {}) } });
         if (Array.isArray(node.c)) {
           for (const child of node.c) {
             addSubtree(child);
@@ -4822,6 +4876,12 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
           addSubtree(op[4]);
         } else if (op[0] === 'del') {
           deleteSubtree(op[1]);
+        } else if (op[0] === 'text') {
+          const entry = nodes.get(op[1]);
+          if (entry) {
+            const prev = typeof entry.p['text'] === 'string' ? entry.p['text'] : '';
+            entry.p['text'] = op[2] === 'append' ? prev + op[3] : op[3];
+          }
         } else if (op[0] === 'set') {
           const entry = nodes.get(op[1]);
           if (entry) {
@@ -4836,8 +4896,8 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     };
 
     const findDiffNode = (
-      nodes: Map<string, { p: Record<string, unknown> }>
-    ): { p: Record<string, unknown> } | undefined => {
+      nodes: Map<string, { k: string; p: Record<string, unknown> }>
+    ): { k: string; p: Record<string, unknown> } | undefined => {
       for (const [id, node] of nodes) {
         if (id.startsWith('layer.git.app.main.diff-')) return node;
       }
@@ -4879,11 +4939,79 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     let nodes = replayNodes();
     expect(nodes.get('layer.git')?.p?.['size']).toBe('full');
     expect(nodes.get('layer.git')?.p?.['role']).toBe('oma.overlay.git');
+    expect(nodes.get('layer.git.app')?.k).toBe('row');
     expect(nodes.get('layer.git.app')?.p?.['role']).toBe('omp.app.git');
+    expect(nodes.get('layer.git.app.main.bar.tools.views')?.p?.['variant']).toBe('segmented');
+    expect(nodes.get('layer.git.app.side.head.style')?.p?.['variant']).toBe('segmented');
+    expect(nodes.get('layer.git.app.main.bar.tools.nav.prev')?.p?.['variant']).toBe('quiet');
+    expect(nodes.get('layer.git.app.main.bar.tools.nav.next')?.p?.['variant']).toBe('quiet');
+    expect(nodes.get('layer.git.app.main.bar.tools.whitespace')?.p?.['role']).toBe('omp.app.ibtn');
+    expect(nodes.get('layer.git.app.main.bar.tools.whitespace')?.p?.['variant']).toBe('quiet');
+    expect(nodes.get('layer.git.app.main.bar.tools.whitespace')?.p?.['icon']).toBe('type');
+    expect(nodes.get('layer.git.app.main.bar.tools.wrap')?.p?.['variant']).toBe('quiet');
+    expect(nodes.get('layer.git.app.main.bar.tools.refresh')?.p?.['variant']).toBe('quiet');
+    expect(nodes.get('layer.git.app.main.bar.tools.close')?.p?.['variant']).toBe('quiet');
+    expect(nodes.get('layer.git.app.side.changes.unstaged-head.acts.stage-all')?.p?.['variant']).toBe('quiet');
+
+    // Unfocused filter, commit summary, and commit body render clean <text> previews until focused
+    expect(nodes.get('layer.git.app.side.filter')?.p?.['role']).toBe('omp.app.git.field');
+    expect(nodes.get('layer.git.app.side.filter.display')?.k).toBe('text');
+    expect(nodes.get('layer.git.app.side.filter.input')).toBeUndefined();
+    expect(nodes.get('layer.git.app.side.commit.summary')?.k).toBe('text');
+    expect(nodes.get('layer.git.app.side.commit.summary')?.p?.['role']).toBe('omp.app.git.summary');
+    expect(nodes.get('layer.git.app.side.commit.summary.input')).toBeUndefined();
+    expect(nodes.get('layer.git.app.side.commit.body')?.k).toBe('text');
+    expect(nodes.get('layer.git.app.side.commit.body')?.p?.['role']).toBe('omp.app.git.body');
+
     const diffNode = findDiffNode(nodes);
     expect(diffNode?.p?.['role']).toBe('omp.app.git.diff');
     expect(diffNode?.p?.['mode']).toBe('split');
     expect(String(diffNode?.p?.['text'] ?? '')).toContain('hello world');
+
+    // Focus transitions mount `.on` WITHOUT `.sf-act` (`actions`) and switch to full-width <input>/<editor>
+    host.input.emit('/');
+    await waitFor(() => replayNodes().get('layer.git.app.side.filter')?.p?.['role'] === 'omp.app.git.field.on');
+    expect(replayNodes().get('layer.git.app.side.filter')?.p?.['actions']).toBeUndefined();
+    expect(replayNodes().get('layer.git.app.side.filter.input')?.k).toBe('input');
+    expect(replayNodes().get('layer.git.app.side.filter.input')?.p?.['sendable']).toBe(false);
+    expect(controller.store.getDesiredSurfaceFocus()).toBe(GIT_FILTER_NODE_ID);
+    host.input.emit('\x1b');
+    await waitFor(() => controller.store.getState().gitOverlay?.focusedField === null);
+
+    host.input.emit('c');
+    await waitFor(() => replayNodes().get('layer.git.app.side.commit.summary')?.p?.['role'] === 'omp.app.git.summary.on');
+    expect(replayNodes().get('layer.git.app.side.commit.summary')?.k).toBe('row');
+    expect(replayNodes().get('layer.git.app.side.commit.summary')?.p?.['actions']).toBeUndefined();
+    expect(replayNodes().get('layer.git.app.side.commit.summary.input')?.k).toBe('input');
+    expect(replayNodes().get('layer.git.app.side.commit.summary.input')?.p?.['sendable']).toBe(false);
+    expect(replayNodes().get('layer.git.app.side.commit.summary.left')?.k).toBe('text');
+    expect(controller.store.getDesiredSurfaceFocus()).toBe('layer.git.app.side.commit.summary.input');
+    host.input.emit('\t');
+    await waitFor(() => replayNodes().get('layer.git.app.side.commit.body')?.p?.['role'] === 'omp.app.git.body.on');
+    expect(replayNodes().get('layer.git.app.side.commit.body')?.k).toBe('editor');
+    expect(replayNodes().get('layer.git.app.side.commit.body')?.p?.['actions']).toBeUndefined();
+    expect(replayNodes().get('layer.git.app.side.commit.body')?.p?.['sendable']).toBe(false);
+    expect(replayNodes().get('layer.git.app.side.commit.body')?.p?.['maxLines']).toBe(5);
+    expect(controller.store.getDesiredSurfaceFocus()).toBe('layer.git.app.side.commit.body');
+    host.input.emit('\x1b');
+    await waitFor(() => controller.store.getState().gitOverlay?.focusedField === null);
+
+    // Ignore-whitespace toggle (`b`) updates button state & state.ignoreWhitespace
+    host.input.emit('b');
+    await waitFor(() => controller.store.getState().gitOverlay?.ignoreWhitespace === true);
+    expect(replayNodes().get('layer.git.app.main.bar.tools.whitespace')?.p?.['role']).toBe('omp.app.ibtn.set');
+    expect(replayNodes().get('layer.git.app.main.bar.tools.whitespace')?.p?.['on']).toBe(true);
+
+    // Narrow viewport resize switches to vertical `omp.app.git-narrow` (hiding whitespace/wrap like omp) and wide resize restores `omp.app.git`
+    host.input.emitTspEvent({ ev: 'resize', cols: 88, rows: 40 });
+    await waitFor(() => replayNodes().get('layer.git.app')?.p?.['role'] === 'omp.app.git-narrow');
+    expect(replayNodes().get('layer.git.app')?.k).toBe('col');
+    expect(replayNodes().get('layer.git.app.main.bar.tools.whitespace')).toBeUndefined();
+    expect(replayNodes().get('layer.git.app.main.bar.tools.wrap')).toBeUndefined();
+    host.input.emitTspEvent({ ev: 'resize', cols: 120, rows: 40 });
+    await waitFor(() => replayNodes().get('layer.git.app')?.p?.['role'] === 'omp.app.git');
+    expect(replayNodes().get('layer.git.app')?.k).toBe('row');
+    expect(replayNodes().get('layer.git.app.main.bar.tools.whitespace')).toBeDefined();
 
     // 3. View mode switching (`inline`, `split`) and sidebar style (`tree`)
     host.input.emitTspEvent({
@@ -4947,6 +5075,30 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
       const g = controller.store.getState().gitOverlay;
       return Boolean(g && !g.loading && g.snapshot?.headCommit?.subject === 'feat: update greeting');
     });
+    host.input.emit('q');
+    await waitFor(() => controller.store.getState().gitOverlay === null);
+
+    // 7. zh-CN locale localizes all tabs, section headings, empty labels, and buttons
+    controller.store.setLocalePreference('zh-CN');
+    await controller.submitInput('/git');
+    await waitFor(() => {
+      const g = controller.store.getState().gitOverlay;
+      return Boolean(g && !g.loading && replayNodes().has('layer.git.app.main.bar.tools.views'));
+    });
+    const zhNodes = replayNodes();
+    const viewItems = zhNodes.get('layer.git.app.main.bar.tools.views')?.p?.['items'] as Array<{
+      id: string;
+      label: string;
+    }>;
+    expect(viewItems.map(i => `${i.id}:${i.label}`)).toEqual(['file:文件', 'split:分栏', 'inline:内联']);
+    const styleItems = zhNodes.get('layer.git.app.side.files-head.style')?.p?.['items'] as Array<{
+      id: string;
+      label: string;
+    }>;
+    expect(styleItems.map(i => `${i.id}:${i.label}`)).toEqual(['path:路径', 'tree:目录树']);
+    expect(String(zhNodes.get('layer.git.app.main.bar.tools.whitespace')?.p?.['title'] ?? '')).toContain(
+      '忽略空格变更'
+    );
     host.input.emit('q');
     await waitFor(() => controller.store.getState().gitOverlay === null);
 
@@ -12120,6 +12272,12 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
           addSubtree(op[4]);
         } else if (op[0] === 'del') {
           deleteSubtree(op[1]);
+        } else if (op[0] === 'text') {
+          const entry = nodes.get(op[1]);
+          if (entry) {
+            const prev = typeof entry.p['text'] === 'string' ? entry.p['text'] : '';
+            entry.p['text'] = op[2] === 'append' ? prev + op[3] : op[3];
+          }
         } else if (op[0] === 'set') {
           const entry = nodes.get(op[1]);
           if (entry) {
@@ -12436,7 +12594,8 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     await waitFor(() => controller.store.getState().infoOverlay?.kind === 'jobs');
     const nodes = replayCurrentWireNodes();
     expect(nodes.get('layer.info')?.p['role']).toBe('omp.overlay.jobs');
-    expect(nodes.get('layer.info.body.actions.summary')?.p['text']).toBe('7 recent');
+    expect(nodes.get('layer.info.body.bar.tabs')?.k).toBe('tabs');
+    expect(nodes.get('layer.info.foot.summary')?.p['text']).toBe('7 recent');
 
     await controller.shutdown({ cleanExit: true });
     await runPromise;
@@ -12742,7 +12901,18 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     const tps = controller.store.getState().sessionMetrics?.currentTps ?? 0;
     expect(tps).toBeGreaterThan(50);
 
-    // 2. `/context` and `/model` display AGY_CLI_AUTO_COMPACT_OVERRIDE clamped to effective 512k cap (512k (100%), clamped)
+    // 2. Startup toast, `/context`, and `/model` warn that AGY_CLI_AUTO_COMPACT_OVERRIDE is ignored by agy acp
+    expect(
+      controller.store
+        .getState()
+        .toasts.some(
+          t =>
+            t.tone === 'warning' &&
+            t.text.includes('AGY_CLI_AUTO_COMPACT_OVERRIDE=800K') &&
+            t.text.includes('agy acp'),
+        ),
+    ).toBe(true);
+
     const replayCurrentWireNodes = (): Map<string, { k: string; p: Record<string, unknown> }> => {
       const nodes = new Map<string, { k: string; p: Record<string, unknown> }>();
       const addSubtree = (n: WireNode): void => {
@@ -12763,6 +12933,12 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
           addSubtree(op[4]);
         } else if (op[0] === 'del') {
           deleteSubtree(op[1]);
+        } else if (op[0] === 'text') {
+          const entry = nodes.get(op[1]);
+          if (entry) {
+            const prev = typeof entry.p['text'] === 'string' ? entry.p['text'] : '';
+            entry.p['text'] = op[2] === 'append' ? prev + op[3] : op[3];
+          }
         } else if (op[0] === 'set') {
           const entry = nodes.get(op[1]);
           if (entry) {
@@ -12786,18 +12962,29 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
         k: [{ t: 'Auto-compact', s: 'muted' }],
         v: [
           {
-            t: '512k (100%) · override (AGY_CLI_AUTO_COMPACT_OVERRIDE=800K, clamped)',
-            s: 'accent mono',
+            t: 'Default (managed by agy acp; AGY_CLI_AUTO_COMPACT_OVERRIDE=800K ignored)',
+            s: 'warning mono',
           },
         ],
       },
     ]);
+    const warningCard = ctxNodes.get('layer.info.context-body.compaction-warning');
+    expect(warningCard?.p['tone']).toBe('warning');
+    const warningCardText = JSON.stringify(
+      ctxNodes.get('layer.info.context-body.compaction-warning.inner.lbl')?.p ?? {},
+    );
+    expect(warningCardText).toContain('AGY_CLI_AUTO_COMPACT_OVERRIDE=800K');
+    expect(warningCardText).toContain('512k (100%), clamped');
+    expect(warningCardText).toContain('agy acp');
+    expect(warningCardText).toContain('/compact');
     controller.store.closeInfoOverlay();
 
     await controller.submitInput('/model');
     await waitFor(() => controller.store.getState().picker?.kind === 'model');
     const modelNodes = replayCurrentWireNodes();
-    expect(modelNodes.get('layer.modal')?.p['subtitle']).toBe('Auto-compact: 512k (100%) (override)');
+    expect(modelNodes.get('layer.modal')?.p['subtitle']).toBe(
+      'Auto-compact: Default (AGY_CLI_AUTO_COMPACT_OVERRIDE=800K ignored by agy acp)',
+    );
     controller.store.closePicker();
 
     // 3. Switching to deleted session (-32002) cleans stale local anchor, restores previous session, and warns cleanly
@@ -16183,7 +16370,7 @@ describe('agy 1.5.30 adaptation', () => {
         return true;
       },
       controllerOptions: {
-        env: { ...process.env, AGY_CLI_AUTO_COMPACT_OVERRIDE: '400K' },
+        env: { AGY_CLI_AUTO_COMPACT_OVERRIDE: '400K' },
         ecosystemRunner,
         agySettingsPath,
       },
@@ -16220,19 +16407,34 @@ describe('agy 1.5.30 adaptation', () => {
     });
     await waitFor(() => !ctx.controller.store.getState().settings);
 
-    const factTexts = Array.from(replayWire(host).values())
+    const wireNodesAfterSettings = Array.from(replayWire(host).values());
+    const factTexts = wireNodesAfterSettings
       .filter(n => n.p['role'] === 'omp.composer.fact')
       .map(n => ((n.p['spans'] as Array<{ t?: string }> | undefined) ?? []).map(s => s.t ?? '').join(''));
-    expect(factTexts).toContain('ctx 50%');
+    expect(factTexts).toContain('ctx 39%');
     expect(factTexts.some(t => t === 'quota n/a')).toBe(false);
+    const ctxSegNode = wireNodesAfterSettings.find(
+      n => n.p['role'] === 'omp.composer.fact' && n.id.endsWith('.ctx'),
+    );
+    expect(String(ctxSegNode?.p['title'] ?? '')).toContain(
+      'AGY_CLI_AUTO_COMPACT_OVERRIDE=400K ignored by agy acp',
+    );
 
-    // 2. Open /context and confirm meter aligns to 400K ceiling -> 200k (50%)
+    // 2. Open /context and confirm meter stays aligned to real 512k ACP window with warning card
     await ctx.controller.submitInput('/context');
     await waitFor(() => ctx.controller.store.getState().infoOverlay?.kind === 'context');
-    const contextMeter = Array.from(replayWire(host).values()).find(
+    const ctxWireNodes = replayWire(host);
+    const contextMeter = Array.from(ctxWireNodes.values()).find(
       n => n.k === 'meter' && n.id.startsWith('layer.info'),
     );
-    expect(JSON.stringify(contextMeter?.p ?? {})).toContain('200k (50%)');
+    expect(JSON.stringify(contextMeter?.p ?? {})).toContain('200k (39%)');
+    const ctxWarningCard = ctxWireNodes.get('layer.info.context-body.compaction-warning');
+    expect(ctxWarningCard?.p['tone']).toBe('warning');
+    const ctxWarningText = JSON.stringify(
+      ctxWireNodes.get('layer.info.context-body.compaction-warning.inner.lbl')?.p ?? {},
+    );
+    expect(ctxWarningText).toContain('400k (78%)');
+    expect(ctxWarningText).toContain('agy acp');
     await ctx.controller.handleKey({
       name: 'escape',
       ctrl: false,
@@ -16242,14 +16444,18 @@ describe('agy 1.5.30 adaptation', () => {
     });
     await waitFor(() => !ctx.controller.store.getState().infoOverlay);
 
-    // 3. Open /usage and confirm informational-only group renders cleanly without error
+    // 3. Open /usage and confirm informational-only group and auto-compact warning render cleanly
     await ctx.controller.submitInput('/usage');
     await waitFor(() => ctx.controller.store.getState().infoOverlay?.kind === 'usage');
-    const infoNodes = Array.from(replayWire(host).values()).filter(
+    const usageWireNodes = Array.from(replayWire(host).values());
+    const infoNodes = usageWireNodes.filter(
       n => n.p['role'] === 'oma.usage.info',
     );
     expect(infoNodes.length).toBe(1);
     expect(JSON.stringify(infoNodes[0]?.p)).toContain('Shared pool across workspace users.');
+    expect(JSON.stringify(usageWireNodes)).toContain(
+      'AGY_CLI_AUTO_COMPACT_OVERRIDE=400K ignored',
+    );
     await ctx.controller.handleKey({
       name: 'escape',
       ctrl: false,
@@ -16541,6 +16747,459 @@ describe('agy 1.5.30 adaptation', () => {
     expect(JSON.stringify(errorNode?.p)).toContain('"href":"https://accounts.google.com/verify"');
     expect(wireNodes.some(n => JSON.stringify(n.p).includes('javascript:alert(1)'))).toBe(false);
 
+    await ctx.shutdown();
+  });
+});
+
+describe('agy 1.5.32 adaptation', () => {
+  test('honors AGY_CLI_AUTO_COMPACT_OVERRIDE natively on 1.5.32, locks admin-disabled MCP servers, and cancels active turn + queue before /logout', async () => {
+    const tmp = makeTempDir();
+    const previewStore = new PreviewStore({ sessionsDir: join(tmp, 'sessions') });
+    const host = new FakeTernHost();
+    const agySettingsPath = join(tmp, 'agy-settings.json');
+    const mcpToggleCalls: string[][] = [];
+    const rpcOrder: string[] = [];
+    let pendingPromptMsg: { id: string | number | undefined; sessionId: string } | null = null;
+    let promptStep = 0;
+
+    const ecosystemRunner: ExecCommandFn = async (cmd) => {
+      if (cmd[1] === 'usage') {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            status: 'SUCCESS',
+            command: {
+              name: 'usage',
+              data: { groups: [] },
+            },
+          }),
+          stderr: '',
+        };
+      }
+      if (cmd[1] === 'mcp' && cmd[2] === 'list') {
+        return {
+          exitCode: 0,
+          stdout: [
+            '- corp-mcp (disabled by admin) - npx -y @corp/mcp',
+            '- local-mcp (enabled) - npx -y @local/mcp',
+          ].join('\n'),
+          stderr: '',
+        };
+      }
+      if (cmd[1] === 'mcp') {
+        mcpToggleCalls.push([...cmd]);
+        return { exitCode: 0, stdout: 'ok\n', stderr: '' };
+      }
+      return { exitCode: 0, stdout: '', stderr: '' };
+    };
+
+    const ctx = await createTestController({
+      tmp,
+      cwd: tmp,
+      tag: 'agy-1532-adapt',
+      host,
+      previewStore,
+      agentVersion: '1.5.32',
+      onPrompt: (rec, msg, h) => {
+        promptStep += 1;
+        if (promptStep === 1) {
+          h.sendUpdate(rec.sessionId, {
+            sessionUpdate: 'usage_update',
+            used: 200_000,
+            size: 512_000,
+          });
+          h.sendUpdate(rec.sessionId, {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: 'Aligned on 1.5.32' },
+          });
+          h.reply(msg.id, { stopReason: 'end_turn' });
+          return true;
+        }
+        pendingPromptMsg = { id: msg.id, sessionId: rec.sessionId };
+        h.sendUpdate(rec.sessionId, {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'Working...' },
+        });
+        return true;
+      },
+      onRpc: (msg, h) => {
+        if (msg.method === 'session/cancel') {
+          rpcOrder.push('session/cancel');
+          if (pendingPromptMsg) {
+            const p = pendingPromptMsg;
+            pendingPromptMsg = null;
+            h.reply(p.id, { stopReason: 'cancelled' });
+          }
+          return true;
+        }
+        if (msg.method === 'auth/logout') {
+          rpcOrder.push('auth/logout');
+          h.reply(msg.id, {});
+          return true;
+        }
+      },
+      controllerOptions: {
+        env: { AGY_CLI_AUTO_COMPACT_OVERRIDE: '400K' },
+        ecosystemRunner,
+        agySettingsPath,
+      },
+    });
+    await ctx.boot();
+
+    // 1. No ignored-override startup toast on agy >= 1.5.32
+    expect(
+      ctx.controller.store
+        .getState()
+        .toasts.some(t => t.text.includes('AGY_CLI_AUTO_COMPACT_OVERRIDE')),
+    ).toBe(false);
+
+    await ctx.controller.submitInput('Check 1.5.32 ceiling');
+    await waitFor(() => ctx.controller.store.transcript.turns[0]?.status === 'done');
+
+    await ctx.controller.submitInput('/settings interface');
+    await waitFor(() => ctx.controller.store.getState().settings?.page === 'interface');
+    host.input.emitTspEvent({
+      ev: 'change',
+      sf: 'oma',
+      id: 'layer.settings',
+      item: 'agy.usageIndicator.context',
+      value: true,
+    });
+    await waitFor(() => ctx.controller.store.getState().usageIndicators.includes('context'));
+    await ctx.controller.handleKey({
+      name: 'escape',
+      ctrl: false,
+      alt: false,
+      shift: false,
+      meta: false,
+    });
+    await waitFor(() => !ctx.controller.store.getState().settings);
+
+    const nodes = replayWire(host);
+    const topMeter = nodes.get('dock.composer.context');
+    expect(topMeter?.p['label']).toBe('39%');
+    expect(topMeter?.p['total']).toBe('512k');
+    expect(topMeter?.p['thresholds']).toEqual({ warn: 150_000 / 512_000, bad: 0.9 });
+    expect(topMeter?.p['marks']).toEqual([
+      {
+        at: 400_000 / 512_000,
+        icon: 'compaction',
+        title: 'Auto-compact at 78% (400k)',
+      },
+    ]);
+
+    const factTexts = Array.from(nodes.values())
+      .filter(n => n.p['role'] === 'omp.composer.fact')
+      .map(n => ((n.p['spans'] as Array<{ t?: string }> | undefined) ?? []).map(s => s.t ?? '').join(''));
+    expect(factTexts).toContain('ctx 39%');
+
+    // /context keeps real 512k capacity on meter with auto-compact mark, accent override row, and NO ignored warning card
+    await ctx.controller.submitInput('/context');
+    await waitFor(() => ctx.controller.store.getState().infoOverlay?.kind === 'context');
+    const ctxNodes = replayWire(host);
+    const contextMeter = ctxNodes.get('layer.info.context-body.meter');
+    expect(contextMeter?.p['label']).toBe('200k (39%)');
+    expect(contextMeter?.p['total']).toBe('512k');
+    expect(contextMeter?.p['marks']).toEqual([
+      {
+        at: 400_000 / 512_000,
+        icon: 'compaction',
+        title: 'Auto-compact at 78% (400k)',
+      },
+    ]);
+    expect(ctxNodes.get('layer.info.context-body.compaction-warning')).toBeUndefined();
+    expect(ctxNodes.get('layer.info.context-body.compaction')?.p['items']).toEqual([
+      {
+        k: [{ t: 'Auto-compact', s: 'muted' }],
+        v: [
+          {
+            t: '400k (78%) · override (AGY_CLI_AUTO_COMPACT_OVERRIDE=400K)',
+            s: 'accent mono',
+          },
+        ],
+      },
+    ]);
+    ctx.controller.store.closeInfoOverlay();
+    await waitFor(() => !ctx.controller.store.getState().infoOverlay);
+
+    // /model shows override subtitle
+    await ctx.controller.submitInput('/model');
+    await waitFor(() => ctx.controller.store.getState().picker?.kind === 'model');
+    expect(replayWire(host).get('layer.modal')?.p['subtitle']).toBe(
+      'Auto-compact: 400k (78%) (override)',
+    );
+    ctx.controller.store.closePicker();
+    await waitFor(() => !ctx.controller.store.getState().picker);
+
+    // /usage shows real 512k capacity alongside 400k auto-compact override row
+    await ctx.controller.submitInput('/usage');
+    await waitFor(() => ctx.controller.store.getState().infoOverlay?.kind === 'usage');
+    const usageJson = JSON.stringify(Array.from(replayWire(host).values()));
+    expect(usageJson).toContain('of 512k (39.1%)');
+    expect(usageJson).toContain('400k (78%) · override (AGY_CLI_AUTO_COMPACT_OVERRIDE=400K)');
+    ctx.controller.store.closeInfoOverlay();
+    await waitFor(() => !ctx.controller.store.getState().infoOverlay);
+
+    // 2. /mcp renders `disabled by admin` badge and blocks toggle
+    await ctx.controller.submitInput('/mcp');
+    await waitFor(
+      () =>
+        ctx.controller.store.getState().picker?.kind === 'mcp' &&
+        !ctx.controller.store.getState().picker?.loading,
+    );
+    const mcpPicker = ctx.controller.store.getState().picker!;
+    const mcpComputed = computePickerData(ctx.controller.store.getState(), mcpPicker, []);
+    const corpItem = mcpComputed.items.find(i => i.id === 'corp-mcp');
+    expect(corpItem?.badges).toContainEqual({ text: 'disabled by admin', tone: 'warning' });
+    const toggleAction = mcpComputed.actions.find(a => a.id === 'toggle');
+    expect(toggleAction?.disabled).toBe('Disabled by admin');
+    const mcpJson = JSON.stringify(Array.from(replayWire(host).values()));
+    expect(mcpJson).toContain('disabled by admin');
+    expect(mcpJson).toContain('cannot be toggled locally');
+    host.input.emit('\r');
+    await Bun.sleep(20);
+    expect(mcpToggleCalls).toHaveLength(0);
+    ctx.controller.store.closePicker();
+    await waitFor(() => !ctx.controller.store.getState().picker);
+
+    // 3. /logout during active streaming turn cancels turn & clears queued input before auth/logout
+    await ctx.controller.submitInput('long running prompt');
+    await waitFor(() => ctx.controller.store.getState().isStreaming);
+    await ctx.controller.submitInput('queued followup');
+    await waitFor(() => ctx.controller.store.getState().queuedMessages.length === 1);
+
+    await ctx.controller.submitInput('/logout');
+    await waitFor(() => ctx.controller.store.getState().infoOverlay?.kind === 'logout_confirm');
+    host.input.emit('\r');
+    await waitFor(() => ctx.controller.store.getState().authRequired !== null);
+
+    expect(rpcOrder).toEqual(['session/cancel', 'auth/logout']);
+    expect(ctx.controller.store.getState().queuedMessages).toHaveLength(0);
+    expect(ctx.controller.store.getState().isStreaming).toBe(false);
+
+    await ctx.shutdown();
+  });
+});
+
+describe('omp.composer.context 1:1 parity', () => {
+  test('buildContextMeterModel matches omp thresholds, marks, parts, compaction suffix, and tooltips', () => {
+    expect(computeContextThresholds(1_000_000)).toEqual({ warn: 0.15, bad: 0.5 });
+    expect(computeContextThresholds(512_000)).toEqual({ warn: 150_000 / 512_000, bad: 0.9 });
+    expect(computeContextThresholds(200_000)).toEqual({ warn: 0.5, bad: 0.9 });
+
+    const model512 = buildContextMeterModel({
+      usage: { used: 200_000, size: 512_000, percent: 39 },
+      locale: 'en',
+      autoCompactOverrideRaw: '400K',
+      acpAutoCompactSupported: true,
+      compactionCount: 2,
+      speculationPercent: 65,
+      speculationState: 'running',
+      pendingCompaction: { queuedId: 'q1', targetTokens: 350_000, reason: 'queued-command' },
+    });
+
+    expect(model512.label).toBe('39%');
+    expect(model512.value).toBeCloseTo(200_000 / 512_000, 6);
+    expect(model512.total).toEqual([{ t: '512k' }, { t: ' ×2', s: 'dim' }]);
+    expect(model512.marks).toEqual([
+      {
+        at: 0.65,
+        icon: 'speculation',
+        title: 'Compaction summary starts at 65%',
+        tone: 'accent',
+      },
+      {
+        at: 400_000 / 512_000,
+        icon: 'compaction',
+        title: 'Auto-compact at 78% (400k)',
+      },
+      {
+        at: 350_000 / 512_000,
+        icon: 'shrink',
+        tone: 'accent',
+        title: 'Compaction pending on send (/compact) · click to cancel',
+        act: CONTEXT_CANCEL_COMPACTION_ACT,
+      },
+    ]);
+    expect(model512.title).toBe(
+      [
+        'Context 39% used',
+        '200k of 512k tokens',
+        'Compacted 2 times',
+        'Auto-compact at 78% (400k · 400K)',
+        'Compaction pending on send (/compact) · click shrink mark to cancel',
+      ].join('\n'),
+    );
+
+    const modelZhWarning = buildContextMeterModel({
+      usage: { used: 420_000, size: 512_000, percent: 82 },
+      locale: 'zh-CN',
+      autoCompactOverrideRaw: '400K',
+      acpAutoCompactSupported: false,
+      compactionCount: 1,
+      speculationPercent: 60,
+      speculationState: 'idle',
+    });
+    expect(modelZhWarning.total).toEqual([{ t: '512k' }, { t: ' ×1', s: 'dim' }]);
+    expect(modelZhWarning.parts).toEqual([
+      { value: 0.6 },
+      { value: 420_000 / 512_000 - 0.6, token: 'accent' },
+    ]);
+    expect(modelZhWarning.marks?.[1]).toEqual({
+      at: 400_000 / 512_000,
+      icon: 'compaction',
+      tone: 'warning',
+      title: 'AGY_CLI_AUTO_COMPACT_OVERRIDE=400K（78% · 400k）在 agy acp (< 1.5.32) 中未生效',
+    });
+    expect(modelZhWarning.title).toContain('上下文已使用 82%\n420k / 512k tokens\n已压缩 1 次');
+
+    const modelActiveHatch = buildContextMeterModel({
+      usage: { used: 320_000, size: 512_000, percent: 62.5 },
+      locale: 'en',
+      acpAutoCompactSupported: true,
+      isCompacting: true,
+    });
+    expect(modelActiveHatch.parts).toEqual([{ value: 320_000 / 512_000, hatch: true }]);
+    expect(modelActiveHatch.marks).toEqual([
+      {
+        at: 320_000 / 512_000,
+        icon: 'shrink',
+        tone: 'accent',
+        title: 'Compacting context…',
+      },
+    ]);
+  });
+
+  test('controller renders clickable shrink mark for queued /compact, hatched active compaction, and ×N suffix after completion', async () => {
+    const tmp = makeTempDir();
+    const previewStore = new PreviewStore({ sessionsDir: join(tmp, 'sessions') });
+    const host = new FakeTernHost();
+    let pendingTurn1: { id: string | number | undefined; sessionId: string } | null = null;
+
+    const ctx = await createTestController({
+      tmp,
+      cwd: tmp,
+      tag: 'ctx-meter-parity',
+      host,
+      previewStore,
+      agentVersion: '1.5.32',
+      onPrompt: (rec, msg, h) => {
+        if (rec.text === 'first turn') {
+          pendingTurn1 = { id: msg.id, sessionId: rec.sessionId };
+          h.sendUpdate(rec.sessionId, {
+            sessionUpdate: 'usage_update',
+            used: 200_000,
+            size: 512_000,
+          });
+          h.sendUpdate(rec.sessionId, {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: 'Working…' },
+          });
+          return true;
+        }
+        return false;
+      },
+      controllerOptions: {
+        env: { AGY_CLI_AUTO_COMPACT_OVERRIDE: '400K' },
+      },
+    });
+    await ctx.boot();
+
+    await ctx.controller.submitInput('first turn');
+    await waitFor(
+      () =>
+        ctx.controller.store.getState().isStreaming &&
+        ctx.controller.store.getState().usage?.used === 200_000,
+    );
+
+    // Queue `/compact` while turn 1 is streaming
+    await ctx.controller.submitInput('/compact focus on plan', { mode: 'queue' });
+    await waitFor(
+      () =>
+        ctx.controller.store.getState().queuedMessages.length === 1 &&
+        replayWire(host).get('dock.composer.context')?.p['label'] === '39%' &&
+        (replayWire(host).get('dock.composer.context')?.p['marks'] as unknown[] | undefined)
+          ?.length === 2,
+    );
+
+    const queuedMeter = replayWire(host).get('dock.composer.context');
+    expect(queuedMeter?.p['label']).toBe('39%');
+    expect(queuedMeter?.p['total']).toBe('512k');
+    expect(queuedMeter?.p['marks']).toEqual([
+      {
+        at: 400_000 / 512_000,
+        icon: 'compaction',
+        title: 'Auto-compact at 78% (400k)',
+      },
+      {
+        at: 200_000 / 512_000,
+        icon: 'shrink',
+        tone: 'accent',
+        title: 'Compaction pending on send (/compact) · click to cancel',
+        act: CONTEXT_CANCEL_COMPACTION_ACT,
+      },
+    ]);
+
+    // Clicking the shrink mark (`act: context.cancelCompaction`) cancels the queued /compact item
+    host.input.emitTspEvent({
+      ev: 'action',
+      sf: 'oma',
+      id: 'dock.composer.context',
+      act: CONTEXT_CANCEL_COMPACTION_ACT,
+    });
+    await waitFor(() => ctx.controller.store.getState().queuedMessages.length === 0);
+
+    const afterCancelMeter = replayWire(host).get('dock.composer.context');
+    expect(afterCancelMeter?.p['marks']).toEqual([
+      {
+        at: 400_000 / 512_000,
+        icon: 'compaction',
+        title: 'Auto-compact at 78% (400k)',
+      },
+    ]);
+
+    // Active compaction renders shrink mark + hatched parts
+    ctx.acp.sendUpdate(pendingTurn1!.sessionId, {
+      sessionUpdate: 'compaction_update',
+      status: 'running',
+      content: { type: 'text', text: 'Compacting conversation history...' },
+    });
+    await waitFor(
+      () =>
+        (replayWire(host).get('dock.composer.context')?.p['parts'] as unknown[] | undefined)
+          ?.length === 1,
+    );
+    const compactingMeter = replayWire(host).get('dock.composer.context');
+    expect(compactingMeter?.p['parts']).toEqual([{ value: 200_000 / 512_000, hatch: true }]);
+    expect(compactingMeter?.p['marks']).toEqual([
+      {
+        at: 400_000 / 512_000,
+        icon: 'compaction',
+        title: 'Auto-compact at 78% (400k)',
+      },
+      {
+        at: 200_000 / 512_000,
+        icon: 'shrink',
+        tone: 'accent',
+        title: 'Compacting context…',
+      },
+    ]);
+
+    // Completing compaction adds dimmed ` ×1` suffix on `total` and `Compacted once` in tooltip
+    ctx.acp.sendUpdate(pendingTurn1!.sessionId, {
+      sessionUpdate: 'compaction_update',
+      status: 'done',
+      content: { type: 'text', text: 'Context compacted' },
+    });
+    await waitFor(() =>
+      Array.isArray(replayWire(host).get('dock.composer.context')?.p['total']),
+    );
+    const compactedMeter = replayWire(host).get('dock.composer.context');
+    expect(compactedMeter?.p['total']).toEqual([{ t: '512k' }, { t: ' ×1', s: 'dim' }]);
+    expect(compactedMeter?.p['parts']).toBeUndefined();
+    expect(String(compactedMeter?.p['title'] ?? '')).toContain('Compacted once');
+
+    ctx.acp.reply(pendingTurn1!.id, { stopReason: 'end_turn' });
     await ctx.shutdown();
   });
 });

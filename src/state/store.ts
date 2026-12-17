@@ -132,7 +132,7 @@ export const GIT_FILTER_NODE_ID = 'layer.git.app.side.filter.input';
 export const GIT_SUMMARY_NODE_ID = 'layer.git.app.side.commit.summary.input';
 export const GIT_BODY_NODE_ID = 'layer.git.app.side.commit.body';
 export const PLAN_REVIEW_SAVE_INPUT_ID = 'layer.planReview.root.save.input';
-export const PLAN_REVIEW_TOC_PREFIX = 'layer.planReview.root.split.sidebar.toc.';
+export const PLAN_REVIEW_TOC_PREFIX = 'layer.planReview.root.split.toc.';
 
 export interface BeeMemberBlobPair {
   readonly active: string;
@@ -297,6 +297,7 @@ export interface TierInfo {
 export interface McpServerItem {
   readonly name: string;
   readonly enabled: boolean;
+  readonly disabledByAdmin?: boolean;
   readonly transport?: string;
   readonly command?: string;
   readonly url?: string;
@@ -590,6 +591,8 @@ export interface AppState {
   readonly usageIndicators: readonly AgyUsageIndicator[];
   /** Current terminal viewport height in rows (used e.g. for Swarm Overview >= 28-row threshold). */
   readonly terminalRows: number;
+  /** Current terminal viewport width in columns (used e.g. for responsive /git narrow layout). */
+  readonly terminalCols: number;
   /** Raw `AGY_CLI_AUTO_COMPACT_OVERRIDE` value inherited from environment if configured. */
   readonly autoCompactOverrideRaw?: string;
   readonly usage: ContextUsageState | null;
@@ -638,6 +641,7 @@ export interface AppStoreOptions {
   readonly orchestratorSettings?: AgyOrchestratorSettings;
   readonly usageIndicators?: readonly AgyUsageIndicator[];
   readonly terminalRows?: number;
+  readonly terminalCols?: number;
   readonly initialAgentVersion?: string;
   readonly autoCompactOverrideRaw?: string;
   readonly draft?: DraftEngineOptions;
@@ -776,6 +780,7 @@ export class AppStore {
   private _orchestratorSettings: AgyOrchestratorSettings;
   private _usageIndicators: AgyUsageIndicator[];
   private _terminalRows: number;
+  private _terminalCols: number;
   private readonly _autoCompactOverrideRaw: string | undefined;
   private _usage: ContextUsageState | null = null;
   private _usageQuota: UsageQuotaSnapshot | null = null;
@@ -841,6 +846,14 @@ export class AppStore {
         : typeof process.stdout?.rows === 'number' && process.stdout.rows > 0
           ? process.stdout.rows
           : 40;
+    this._terminalCols =
+      typeof options.terminalCols === 'number' &&
+      Number.isFinite(options.terminalCols) &&
+      options.terminalCols > 0
+        ? Math.round(options.terminalCols)
+        : typeof process.stdout?.columns === 'number' && process.stdout.columns > 0
+          ? process.stdout.columns
+          : 120;
     this._autoCompactOverrideRaw = options.autoCompactOverrideRaw?.trim() || undefined;
 
     this.draft = new DraftEngine({
@@ -937,6 +950,14 @@ export class AppStore {
     const normalized = Math.round(rows);
     if (this._terminalRows === normalized) return;
     this._terminalRows = normalized;
+    this.emit();
+  }
+
+  setTerminalCols(cols: number): void {
+    if (!Number.isFinite(cols) || cols <= 0) return;
+    const normalized = Math.round(cols);
+    if (this._terminalCols === normalized) return;
+    this._terminalCols = normalized;
     this.emit();
   }
 
@@ -1445,6 +1466,7 @@ export class AppStore {
       orchestratorSettings: this._orchestratorSettings,
       usageIndicators: this._usageIndicators,
       terminalRows: this._terminalRows,
+      terminalCols: this._terminalCols,
       ...(this._autoCompactOverrideRaw
         ? { autoCompactOverrideRaw: this._autoCompactOverrideRaw }
         : {}),
@@ -2814,6 +2836,7 @@ export class AppStore {
       diff: null,
       viewMode: 'split',
       wrap: false,
+      ignoreWhitespace: false,
       sidebarStyle: 'path',
       filterQuery: '',
       foldedSections: { unstaged: false, staged: false },
@@ -2930,6 +2953,15 @@ export class AppStore {
   toggleGitWrap(): void {
     if (!this._gitOverlay) return;
     this._gitOverlay = { ...this._gitOverlay, wrap: !this._gitOverlay.wrap };
+    this.emit();
+  }
+
+  toggleGitIgnoreWhitespace(): void {
+    if (!this._gitOverlay) return;
+    this._gitOverlay = {
+      ...this._gitOverlay,
+      ignoreWhitespace: !this._gitOverlay.ignoreWhitespace,
+    };
     this.emit();
   }
 

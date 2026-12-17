@@ -8,6 +8,8 @@
  * - 优雅 session/close + 500ms 超时 proc.kill() 清理与异常崩溃通知
  */
 
+import { isAbsolute } from "node:path";
+import { isSemverAtLeast } from "../config/config.ts";
 import { sameDir } from "./path.ts";
 import {
   AcpRpcError,
@@ -538,7 +540,7 @@ export class AcpClient {
   ): Promise<InitializeResult> {
     const req: InitializeParams = {
       protocolVersion: params?.protocolVersion ?? 1,
-      clientInfo: params?.clientInfo ?? { name: "oma", version: "0.5.3" },
+      clientInfo: params?.clientInfo ?? { name: "oma", version: "0.5.4" },
       clientCapabilities: params?.clientCapabilities ?? {},
       ...(params?._meta ? { _meta: params._meta } : {}),
     };
@@ -579,8 +581,8 @@ export class AcpClient {
   }
 
   /**
-   * 分页拉取全部历史会话，并在传入 cwd 时使用 sameDir() 本地精确筛选
-   * （实测 agy 1.5.13 忽略服务端 cwd 参数）。
+   * 分页拉取全部历史会话，并在传入 cwd 时使用 sameDir() 本地精确筛选。
+   * 在 agy >= 1.5.32 上同时下发服务端 cwd 过滤，遇到 -32602 时自动回退到无过滤分页拉取。
    */
   async listAllSessions(options?: {
     cwd?: string;
@@ -591,9 +593,33 @@ export class AcpClient {
     const all: SessionSummary[] = [];
     const seenIds = new Set<string>();
     let cursor: string | undefined;
+    let serverCwdFilter =
+      options?.cwd &&
+      isAbsolute(options.cwd) &&
+      isSemverAtLeast(this.agentInfo?.version, 1, 5, 32)
+        ? options.cwd
+        : undefined;
 
     for (let page = 0; page < maxPages; page++) {
-      const res = await this.listSessions(cursor ? { cursor } : {});
+      let res: SessionListResult;
+      try {
+        res = await this.listSessions({
+          ...(cursor ? { cursor } : {}),
+          ...(serverCwdFilter ? { cwd: serverCwdFilter } : {}),
+        });
+      } catch (err) {
+        if (
+          page === 0 &&
+          serverCwdFilter &&
+          err instanceof AcpRpcError &&
+          err.code === JSON_RPC_ERROR.INVALID_PARAMS
+        ) {
+          serverCwdFilter = undefined;
+          res = await this.listSessions(cursor ? { cursor } : {});
+        } else {
+          throw err;
+        }
+      }
       const batch = Array.isArray(res?.sessions) ? res.sessions : [];
       for (const item of batch) {
         if (!seenIds.has(item.sessionId)) {

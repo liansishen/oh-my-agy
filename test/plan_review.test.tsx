@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Node, type NodeJson } from '@stencil-hq/tern';
+import { PLAN_REVIEW_TOC_PREFIX } from '../src/state/store';
 import { dispatchSlashCommand } from '../src/commands/handlers';
 import { CommandRegistry } from '../src/commands/registry';
 import {
@@ -343,18 +344,22 @@ describe('/artifact command & PlanReviewView TSX rendering', () => {
       onCancel: () => {},
     };
 
-    const renderTree = (supportsDoc: boolean) => {
+    const renderRoot = (supportsDoc: boolean, overrideState = planState): NodeJson => {
       const el = (
         <PlanReviewView
-          planReview={planState}
+          planReview={overrideState}
           approvalChoices={choices}
           modelOptions={models}
           supportsDoc={supportsDoc}
           callbacks={noopCallbacks}
         />
       );
-      return flattenNodeJson((el as Node).toJSON());
+      return (el as Node).toJSON();
     };
+    const renderTree = (supportsDoc: boolean, overrideState = planState) =>
+      flattenNodeJson(renderRoot(supportsDoc, overrideState));
+
+    expect(PLAN_REVIEW_TOC_PREFIX).toBe('layer.planReview.root.split.toc.');
 
     const nodes1 = renderTree(true);
     const overlay1 = nodes1.find(n => n.k === 'overlay');
@@ -375,6 +380,50 @@ describe('/artifact command & PlanReviewView TSX rendering', () => {
       expect(spans?.every(sp => sp.s !== 'dim')).toBe(true);
       expect(spans?.some(sp => sp.s === 'muted')).toBe(true);
     }
+
+    // Multi-artifact <tabs> sits directly under <overlay> above <col key="root">, TOC sits directly inside split row, and statusMessage sits outside hidden hints
+    const multiArtifactState = {
+      ...planState,
+      artifacts: [
+        {
+          path: '/tmp/brain/s1/implementation_plan.md',
+          name: 'implementation_plan.md',
+          updatedAtMs: 1000,
+          userFacing: true,
+          requestFeedback: true,
+        },
+        {
+          path: '/tmp/brain/s1/task.md',
+          name: 'task.md',
+          updatedAtMs: 900,
+          userFacing: true,
+          requestFeedback: false,
+        },
+      ],
+      statusMessage: 'Saved to docs/plan.md',
+    };
+    const multiRootOverlay = renderRoot(true, multiArtifactState);
+    expect(multiRootOverlay.c?.[0]?.k).toBe('tabs');
+    expect(multiRootOverlay.c?.[0]?.p?.['variant']).toBe('segmented');
+    const rootGridCol = multiRootOverlay.c?.[1];
+    expect(rootGridCol?.k).toBe('col');
+    const splitRow = rootGridCol?.c?.[0];
+    expect(splitRow?.k).toBe('row');
+    expect(splitRow?.p?.['align']).toBeUndefined();
+    expect(splitRow?.c?.map(child => child.p?.['role'])).toEqual([
+      'omp.plan.toc',
+      'omp.plan.body',
+    ]);
+    const multiNodes = flattenNodeJson(multiRootOverlay);
+    const multiHintsRow = multiNodes.find(n => n.k === 'row' && n.p?.['role'] === 'omp.overlay.hints');
+    const multiHintsJson = JSON.stringify(multiHintsRow ?? {});
+    expect(multiHintsJson).not.toContain('Saved to docs/plan.md');
+    const visibleStatusNode = rootGridCol?.c?.find(
+      child =>
+        child.k === 'text' &&
+        JSON.stringify(child.p?.['spans'] ?? []).includes('Saved to docs/plan.md'),
+    );
+    expect(visibleStatusNode).toBeDefined();
 
     // Adding a comment hides the TOC sidebar and turns Approve into Refine
     const docText = getPlanReviewDocText(planState);

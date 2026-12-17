@@ -5,13 +5,12 @@ import {
   type KvItem,
   type SpanData,
   type StatItem,
+  type Tab,
   type TableRow,
   type Tone,
 } from '@stencil-hq/tern';
-import {
-  formatAutoCompactSummary,
-  resolveEffectiveContextCeiling,
-} from '../config/agy_settings';
+import { formatAutoCompactSummary } from '../config/agy_settings';
+import { supportsAcpAutoCompactOverride } from '../config/config';
 import { createTranslator, type SupportedLocale } from '../i18n';
 import {
   formatQuotaPercent,
@@ -35,8 +34,13 @@ import type {
   BackgroundJobsSnapshot,
   BackgroundJobStatus,
   BackgroundJobType,
+  CompactionStatusSummary,
   TranscriptTurn,
 } from '../state/transcript';
+import {
+  buildContextMeterModel,
+  deriveCompactionSummaryFromTurns,
+} from './context_meter';
 
 export interface InfoOverlayCallbacks {
   readonly onClose: () => void;
@@ -135,14 +139,13 @@ export interface InfoOverlayViewProps {
   readonly info: InfoOverlayState;
   readonly turns: readonly TranscriptTurn[];
   readonly jobs?: BackgroundJobsSnapshot;
+  readonly compactionSummary?: CompactionStatusSummary;
   readonly now?: number;
   readonly version: string;
   readonly configPath?: string;
   readonly agySettingsPath?: string;
   readonly callbacks: InfoOverlayCallbacks;
 }
-
-export const JOBS_LIST_PREFIX = 'layer.info.body.split.master.jobs.';
 
 const JOB_STATUS_TONE: Readonly<Record<BackgroundJobStatus, Tone>> = {
   running: 'pending',
@@ -327,6 +330,7 @@ function renderCloseFooter(onClose: () => void, extra?: JSX.Element): JSX.Elemen
  */
 export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
   const { state, info, turns, jobs, version, configPath, agySettingsPath, callbacks } = props;
+  const compactionSummary = props.compactionSummary ?? deriveCompactionSummaryFromTurns(turns);
   const now = props.now ?? Date.now();
   const effectiveConfigPath = info.configPath ?? configPath ?? 'config.toml';
   const effectiveAgyPath =
@@ -442,6 +446,9 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
     const allJobs = jobs?.all ?? [];
     const runningCount = jobs?.running.length ?? 0;
     const recentCount = jobs?.recent.length ?? 0;
+    const locale = getInfoLocale(state);
+    const isZh = locale === 'zh-CN';
+    const tr = createTranslator(locale);
 
     if (allJobs.length === 0) {
       return (
@@ -451,31 +458,20 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
           size="lg"
           modal
           role="omp.overlay.jobs"
-          head="Background jobs"
+          head={tr('overlay.jobs.head')}
+          foot={renderCloseFooter(callbacks.onClose)}
         >
           <col key="body">
             <col key="empty" role="omp.jobs.empty" align="center">
               <icon key="icon" name="jobs" />
-              <text key="title" role="omp.jobs.empty.title" text="No background jobs" />
+              <text key="title" role="omp.jobs.empty.title" text={tr('overlay.jobs.emptyTitle')} />
               <text
                 key="note"
                 role="omp.jobs.empty.note"
-                text="Commands and background tasks started in this session show up here while they run."
+                text={tr('overlay.jobs.emptyNote')}
                 wrap="word"
               />
             </col>
-            <row key="actions" role="omp.actions" gap="sm" align="center">
-              <spacer key="sp" grow={1} />
-              <button
-                key="close"
-                role="omp.btn"
-                keys={['escape']}
-                actions={{ click: 'close' }}
-                onClick={() => callbacks.onClose()}
-              >
-                Close
-              </button>
-            </row>
           </col>
         </overlay>
       );
@@ -498,17 +494,13 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
 
     const resolveSelectedJobId = (raw: string): string | undefined => {
       if (!raw) return undefined;
-      const stripped = raw.startsWith(JOBS_LIST_PREFIX)
-        ? raw.slice(JOBS_LIST_PREFIX.length)
-        : raw;
-      return keyToJobId.get(stripped) ?? (allJobs.some(j => j.id === raw) ? raw : undefined);
+      return keyToJobId.get(raw) ?? (allJobs.some(j => j.id === raw) ? raw : undefined);
     };
 
     const selectedEntry =
       keyedJobs.find(e => e.job.id === info.selectedJobId) ?? keyedJobs[0]!;
     const selected = selectedEntry.job;
     const selectedKey = selectedEntry.key;
-    const selectedListNodeId = `${JOBS_LIST_PREFIX}${selectedKey}`;
 
     const settled = selected.status !== 'running' || selected.endedAt !== undefined;
     const selectedAgeMs = Math.max(0, now - selected.startedAt);
@@ -518,9 +510,6 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
         ? Math.max(0, selected.endedAt - selected.startedAt)
         : selectedAgeMs);
 
-    const locale = getInfoLocale(state);
-    const isZh = locale === 'zh-CN';
-    const tr = createTranslator(locale);
     const facts: KvItem[] = [];
     if (selected.exitCode !== undefined) {
       facts.push({
@@ -587,6 +576,30 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
       if (resolved) callbacks.onSelectJob?.(resolved);
     };
 
+    const tabItems: Tab[] = keyedJobs.map(({ job, key }) => {
+      const isItemSettled = job.status !== 'running' || job.endedAt !== undefined;
+      const itemMs = isItemSettled
+        ? (job.tookMs ??
+          (job.endedAt !== undefined
+            ? Math.max(0, job.endedAt - job.startedAt)
+            : 0))
+        : Math.max(0, now - job.startedAt);
+      const oneLineLabel = job.label.replace(/\s+/g, ' ').trim();
+      const statusText = localizeJobStatusLabel(job.status, job.isDaemon, locale);
+      return {
+        id: key,
+        label:
+          job.type === 'bash'
+            ? [{ t: oneLineLabel, s: 'mono' }]
+            : oneLineLabel,
+        badge: formatJobDuration(itemMs),
+        icon: resolveJobIcon(job),
+        tone: JOB_STATUS_TONE[job.status],
+        title: `${statusText} · ${job.type} · ${oneLineLabel}`,
+        aria: `${oneLineLabel}, ${statusText}`,
+      };
+    });
+
     return (
       <overlay
         key="info"
@@ -595,104 +608,87 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
         modal
         role="omp.overlay.jobs"
         head={tr('overlay.jobs.head')}
+        meta={summaryText}
+        foot={
+          <row key="actions" role="omp.actions" gap="sm" align="center">
+            <text
+              key="summary"
+              role="omp.jobs.summary"
+              tone="muted"
+              text={summaryText}
+              wrap="none"
+            />
+            <spacer key="sp" grow={1} />
+            <button
+              key="close"
+              role="omp.btn"
+              keys={['escape']}
+              actions={{ click: 'close' }}
+              onClick={() => callbacks.onClose()}
+            >
+              Close
+            </button>
+          </row>
+        }
       >
         <col key="body">
-          <row key="split" role="omp.jobs.split">
-            <col key="master" role="omp.jobs.master">
-              <list
-                key="jobs"
-                selected={selectedListNodeId}
-                max={{ lines: 12 }}
-                actions={{ click: 'select', dblclick: 'activate' }}
-                onSelect={ev => handleJobPick(ev.item)}
-                onActivate={ev => handleJobPick(ev.item)}
-                onAction={{
-                  select: ev =>
-                    handleJobPick(
-                      typeof ev.item === 'string'
-                        ? ev.item
-                        : typeof ev.value === 'string'
-                          ? ev.value
-                          : undefined
-                    ),
-                  activate: ev =>
-                    handleJobPick(
-                      typeof ev.item === 'string'
-                        ? ev.item
-                        : typeof ev.value === 'string'
-                          ? ev.value
-                          : undefined
-                    ),
-                }}
-              >
-                {keyedJobs.map(({ job, key }) => {
-                  const isItemSettled = job.status !== 'running' || job.endedAt !== undefined;
-                  const itemMs = isItemSettled
-                    ? (job.tookMs ??
-                      (job.endedAt !== undefined
-                        ? Math.max(0, job.endedAt - job.startedAt)
-                        : 0))
-                    : Math.max(0, now - job.startedAt);
-                  const oneLineLabel = job.label.replace(/\s+/g, ' ').trim();
-                  const statusText = localizeJobStatusLabel(job.status, job.isDaemon, locale);
-                  return (
-                    <item
-                      key={key}
-                      label={
-                        job.type === 'bash'
-                          ? [{ t: oneLineLabel, s: 'mono' }]
-                          : oneLineLabel
-                      }
-                      value={[{ t: formatJobDuration(itemMs), s: 'mono' }]}
-                      icon={resolveJobIcon(job)}
-                      tone={JOB_STATUS_TONE[job.status]}
-                      title={`${statusText} · ${job.type} · ${oneLineLabel}`}
-                      aria={`${oneLineLabel}, ${statusText}`}
-                    />
-                  );
-                })}
-              </list>
-            </col>
+          <row key="bar" role="omp.jobs.bar" align="center">
+            <icon key="prefix" role="omp.jobs.prefix" name="jobs" />
+            <tabs
+              key="tabs"
+              role="omp.jobs.tabs"
+              active={selectedKey}
+              items={tabItems}
+              onSelect={ev => handleJobPick(ev.item)}
+              onAction={{
+                select: ev =>
+                  handleJobPick(
+                    typeof ev.item === 'string'
+                      ? ev.item
+                      : typeof ev.value === 'string'
+                        ? ev.value
+                        : undefined
+                  ),
+              }}
+            />
+          </row>
 
-            <col key={`detail-${selectedKey}`} role="omp.jobs.detail">
-              <row key="status" role="omp.jobs.status" gap="sm" align="center">
-                <text
-                  key="state"
-                  role="omp.jobs.state"
-                  tone={JOB_STATUS_TONE[selected.status]}
-                  wrap="none"
-                  spans={[
-                    JOB_STATUS_GLYPH[selected.status],
-                    {
-                      t: ` ${localizeJobStatusLabel(selected.status, selected.isDaemon, locale)}`,
-                    },
-                  ]}
+          <col key={`detail-${selectedKey}`} role="omp.jobs.detail">
+            <row key="status" gap="sm" align="center">
+              <text
+                key="state"
+                tone={JOB_STATUS_TONE[selected.status]}
+                wrap="none"
+                spans={[
+                  JOB_STATUS_GLYPH[selected.status],
+                  {
+                    t: ` ${localizeJobStatusLabel(selected.status, selected.isDaemon, locale)}`,
+                  },
+                ]}
+              />
+              {!settled ? (
+                <elapsed
+                  key="age-live"
+                  age={selectedAgeMs}
+                  format="short"
+                  title="Running for"
                 />
-                {!settled ? (
-                  <elapsed
-                    key="age-live"
-                    role="omp.jobs.age"
-                    age={selectedAgeMs}
-                    format="short"
-                    title="Running for"
-                  />
-                ) : (
-                  <elapsed
-                    key="age-stopped"
-                    role="omp.jobs.age"
-                    stopped={selectedTookMs}
-                    format="short"
-                    title="Ran for"
-                  />
-                )}
-                <text
-                  key="id"
-                  role="omp.jobs.id"
-                  spans={[{ t: `${selected.type} · ${selected.id}`, s: 'mono' }]}
-                  wrap="none"
-                  truncate="end"
+              ) : (
+                <elapsed
+                  key="age-stopped"
+                  stopped={selectedTookMs}
+                  format="short"
+                  title="Ran for"
                 />
-                <spacer key="sp" grow={1} />
+              )}
+              <text
+                key="id"
+                tone="muted"
+                spans={[{ t: `${selected.type} · ${selected.id}`, s: 'mono' }]}
+                wrap="none"
+                truncate="end"
+              />
+              <spacer key="sp" grow={1} />
                 {!settled && !selected.isDaemon && !state.isStreaming && callbacks.onDetachJob ? (
                   <button
                     key="detach"
@@ -776,22 +772,7 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
                   />
                 )}
               </col>
-            </col>
-          </row>
-
-          <row key="actions" role="omp.actions" gap="sm" align="center">
-            <text key="summary" role="omp.jobs.summary" text={summaryText} wrap="none" />
-            <spacer key="sp" grow={1} />
-            <button
-              key="close"
-              role="omp.btn"
-              keys={['escape']}
-              actions={{ click: 'close' }}
-              onClick={() => callbacks.onClose()}
-            >
-              Close
-            </button>
-          </row>
+          </col>
         </col>
       </overlay>
     );
@@ -871,20 +852,31 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
     const isZh = locale === 'zh-CN';
     const tr = createTranslator(locale);
     const breakdown = info.contextBreakdown;
+    const acpAutoCompactSupported = supportsAcpAutoCompactOverride(
+      state.agentVersion ?? state.agentInfo?.version,
+    );
     const hasUsage = Boolean(state.usage && state.usage.size > 0);
-    const effectiveContext =
-      hasUsage && state.usage
-        ? resolveEffectiveContextCeiling(state.usage.size, state.autoCompactOverrideRaw)
-        : null;
-    const effectiveContextPercent =
-      hasUsage && state.usage && effectiveContext && effectiveContext.ceiling > 0
-        ? Math.min(100, (state.usage.used / effectiveContext.ceiling) * 100)
-        : 0;
-    const meterValue =
-      hasUsage && state.usage && effectiveContext && effectiveContext.ceiling > 0
-        ? Math.min(1, Math.max(0, state.usage.used / effectiveContext.ceiling))
-        : undefined;
+    const contextMeter = buildContextMeterModel({
+      usage: state.usage,
+      locale,
+      autoCompactOverrideRaw: state.autoCompactOverrideRaw,
+      acpAutoCompactSupported,
+      compactionCount: compactionSummary.completedCount,
+      isCompacting: compactionSummary.isCompacting,
+    });
+    const contextPercent = contextMeter.percent ?? 0;
     const autoCompact = formatAutoCompactSummary(state.autoCompactOverrideRaw, state.usage?.size);
+    const showIgnoredWarning =
+      !acpAutoCompactSupported && autoCompact.isOverride && Boolean(autoCompact.info);
+    const autoCompactStatusText = acpAutoCompactSupported
+      ? autoCompact.label
+      : autoCompact.isOverride && autoCompact.info
+        ? isZh
+          ? `默认（由 agy acp 管理；AGY_CLI_AUTO_COMPACT_OVERRIDE=${autoCompact.info.raw} 未生效）`
+          : `Default (managed by agy acp; AGY_CLI_AUTO_COMPACT_OVERRIDE=${autoCompact.info.raw} ignored)`
+        : isZh
+          ? '默认（由 agy acp 管理）'
+          : 'Default (managed by agy acp)';
 
     const rows: TableRow[] = (breakdown?.categories ?? []).map(cat => ({
       id: cat.category,
@@ -918,21 +910,19 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
         <col key="context-body" gap="md">
           <meter
             key="meter"
-            value={meterValue}
+            value={contextMeter.value}
             style="bar"
             size="md"
-            thresholds={{ warn: 0.7, bad: 0.9 }}
+            thresholds={contextMeter.thresholds}
+            parts={contextMeter.parts}
+            marks={contextMeter.marks}
             label={
               hasUsage && state.usage
-                ? `${formatCompactTokens(state.usage.used)} (${Math.round(effectiveContextPercent)}%)`
+                ? `${formatCompactTokens(state.usage.used)} (${Math.round(contextPercent)}%)`
                 : tr('overlay.context.noUsage')
             }
-            total={
-              hasUsage && effectiveContext
-                ? formatCompactTokens(effectiveContext.ceiling)
-                : undefined
-            }
-            title={usageText ?? undefined}
+            total={contextMeter.total}
+            title={contextMeter.title}
           />
 
           <kv
@@ -943,13 +933,81 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
                 k: [{ t: tr('overlay.context.autoCompact'), s: 'muted' }],
                 v: [
                   {
-                    t: autoCompact.label,
-                    s: autoCompact.isOverride ? 'accent mono' : 'muted',
+                    t: autoCompactStatusText,
+                    s: acpAutoCompactSupported
+                      ? autoCompact.isOverride
+                        ? 'accent mono'
+                        : 'muted'
+                      : autoCompact.isOverride
+                        ? 'warning mono'
+                        : 'muted',
                   },
                 ],
               },
+              ...(compactionSummary.completedCount > 0
+                ? [
+                    {
+                      k: [{ t: isZh ? '已压缩' : 'Compacted', s: 'muted' as const }],
+                      v: [
+                        {
+                          t: isZh
+                            ? `${compactionSummary.completedCount} 次`
+                            : compactionSummary.completedCount === 1
+                              ? '1 time'
+                              : `${compactionSummary.completedCount} times`,
+                          s: 'mono' as const,
+                        },
+                      ],
+                    },
+                  ]
+                : []),
             ]}
           />
+
+          {showIgnoredWarning && autoCompact.info ? (
+            <card key="compaction-warning" role="oma.context.compaction.warning" tone="warning">
+              <row key="inner" gap="sm" align="center">
+                <icon key="ico" name="warn" tone="warning" />
+                <text
+                  key="lbl"
+                  wrap="word"
+                  spans={
+                    isZh
+                      ? [
+                          { t: '检测到 ', s: 'warning' },
+                          { t: `AGY_CLI_AUTO_COMPACT_OVERRIDE=${autoCompact.info.raw}`, s: 'code' },
+                          {
+                            t: `（目标 ${autoCompact.compactLabel}${autoCompact.info.clamped ? '，已截断至窗口上限' : ''}），`,
+                            s: 'warning',
+                          },
+                          { t: 'agy acp', s: 'code' },
+                          {
+                            t: ' 服务端当前忽略该环境变量，自动压缩仍按模型默认阈值触发。如需提前压缩，请手动运行 ',
+                            s: 'warning',
+                          },
+                          { t: '/compact', s: 'code' },
+                          { t: '。', s: 'warning' },
+                        ]
+                      : [
+                          { t: 'Detected ', s: 'warning' },
+                          { t: `AGY_CLI_AUTO_COMPACT_OVERRIDE=${autoCompact.info.raw}`, s: 'code' },
+                          {
+                            t: ` (${autoCompact.compactLabel}${autoCompact.info.clamped ? ', clamped' : ''}), `,
+                            s: 'warning',
+                          },
+                          { t: 'agy acp', s: 'code' },
+                          {
+                            t: ' currently ignores this variable and compacts at the model default threshold. Run ',
+                            s: 'warning',
+                          },
+                          { t: '/compact', s: 'code' },
+                          { t: ' manually to compact earlier.', s: 'warning' },
+                        ]
+                  }
+                />
+              </row>
+            </card>
+          ) : null}
 
           <section key="breakdown" head={tr('overlay.context.breakdown')}>
             <table
@@ -995,30 +1053,45 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
             key="note"
             wrap="word"
             spans={
-              isZh
-                ? [
-                    { t: '提示：运行 ', s: 'muted' },
-                    { t: '/compact', s: 'code' },
-                    { t: ' 可立即压缩总结上下文，或设置环境变量 ', s: 'muted' },
-                    { t: 'AGY_CLI_AUTO_COMPACT_OVERRIDE', s: 'code' },
-                    { t: ' 覆盖自动压缩阈值。', s: 'muted' },
-                  ]
-                : [
-                    {
-                      t: 'Tip: Run ',
-                      s: 'muted',
-                    },
-                    { t: '/compact', s: 'code' },
-                    {
-                      t: ' to summarize and compress now, or set ',
-                      s: 'muted',
-                    },
-                    { t: 'AGY_CLI_AUTO_COMPACT_OVERRIDE', s: 'code' },
-                    {
-                      t: ' to override the auto-compaction threshold.',
-                      s: 'muted',
-                    },
-                  ]
+              acpAutoCompactSupported
+                ? isZh
+                  ? [
+                      { t: '提示：运行 ', s: 'muted' },
+                      { t: '/compact', s: 'code' },
+                      { t: ' 可立即压缩总结上下文，或设置环境变量 ', s: 'muted' },
+                      { t: 'AGY_CLI_AUTO_COMPACT_OVERRIDE', s: 'code' },
+                      { t: ' 覆盖自动压缩阈值。', s: 'muted' },
+                    ]
+                  : [
+                      { t: 'Tip: Run ', s: 'muted' },
+                      { t: '/compact', s: 'code' },
+                      { t: ' to summarize and compress now, or set ', s: 'muted' },
+                      { t: 'AGY_CLI_AUTO_COMPACT_OVERRIDE', s: 'code' },
+                      { t: ' to override the auto-compaction threshold.', s: 'muted' },
+                    ]
+                : isZh
+                  ? [
+                      { t: '提示：运行 ', s: 'muted' },
+                      { t: '/compact', s: 'code' },
+                      { t: ' 可立即压缩总结上下文。注：', s: 'muted' },
+                      { t: 'AGY_CLI_AUTO_COMPACT_OVERRIDE', s: 'code' },
+                      { t: ' 仅在原生 ', s: 'muted' },
+                      { t: 'agy', s: 'code' },
+                      { t: ' TUI 生效，', s: 'muted' },
+                      { t: 'agy acp', s: 'code' },
+                      { t: ' 会话按模型默认阈值自动压缩。', s: 'muted' },
+                    ]
+                  : [
+                      { t: 'Tip: Run ', s: 'muted' },
+                      { t: '/compact', s: 'code' },
+                      { t: ' to summarize and compress now. Note: ', s: 'muted' },
+                      { t: 'AGY_CLI_AUTO_COMPACT_OVERRIDE', s: 'code' },
+                      { t: ' applies only in native ', s: 'muted' },
+                      { t: 'agy', s: 'code' },
+                      { t: ' TUI; ', s: 'muted' },
+                      { t: 'agy acp', s: 'code' },
+                      { t: ' sessions compact at the model default threshold.', s: 'muted' },
+                    ]
             }
           />
         </col>
@@ -1032,21 +1105,25 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
     const tr = createTranslator(locale);
     const totalTools = turns.reduce((sum, t) => sum + t.toolCalls.length, 0);
     const totalThoughts = turns.reduce((sum, t) => sum + t.thoughts.length, 0);
-    const effectiveUsageContext =
-      state.usage && state.usage.size > 0
-        ? resolveEffectiveContextCeiling(state.usage.size, state.autoCompactOverrideRaw)
-        : null;
-    const effectiveUsagePercent =
-      state.usage && effectiveUsageContext && effectiveUsageContext.ceiling > 0
-        ? Math.min(100, (state.usage.used / effectiveUsageContext.ceiling) * 100)
+    const acpAutoCompactSupported = supportsAcpAutoCompactOverride(
+      state.agentVersion ?? state.agentInfo?.version,
+    );
+    const rawUsageCeiling = state.usage && state.usage.size > 0 ? state.usage.size : 0;
+    const usagePercent =
+      state.usage && rawUsageCeiling > 0
+        ? Math.min(100, (state.usage.used / rawUsageCeiling) * 100)
         : (state.usage?.percent ?? 0);
     const contextTone: Tone | undefined = state.usage
-      ? effectiveUsagePercent >= 90
+      ? usagePercent >= 90
         ? 'error'
-        : effectiveUsagePercent >= 70
+        : usagePercent >= 70
           ? 'warning'
           : undefined
       : undefined;
+    const usageAutoCompact = formatAutoCompactSummary(
+      state.autoCompactOverrideRaw,
+      state.usage?.size,
+    );
     const statItems: StatItem[] = [
       {
         label: tr('overlay.usage.subscription'),
@@ -1061,10 +1138,10 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
       {
         label: tr('overlay.usage.contextUsed'),
         value: state.usage ? formatCompactTokens(state.usage.used) : '—',
-        sub: state.usage && effectiveUsageContext
+        sub: state.usage && rawUsageCeiling > 0
           ? isZh
-            ? `共 ${formatCompactTokens(effectiveUsageContext.ceiling)} (${effectiveUsagePercent.toFixed(1)}%)`
-            : `of ${formatCompactTokens(effectiveUsageContext.ceiling)} (${effectiveUsagePercent.toFixed(1)}%)`
+            ? `共 ${formatCompactTokens(rawUsageCeiling)} (${usagePercent.toFixed(1)}%)`
+            : `of ${formatCompactTokens(rawUsageCeiling)} (${usagePercent.toFixed(1)}%)`
           : isZh
             ? '等待 usage_update 上报'
             : 'Waiting for usage_update',
@@ -1116,6 +1193,23 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
                   t: state.tier!.upgradeUri!.trim(),
                   s: 'link' as const,
                   href: state.tier!.upgradeUri!.trim(),
+                },
+              ],
+            },
+          ]
+        : []),
+      ...(usageAutoCompact.isOverride && usageAutoCompact.info
+        ? [
+            {
+              k: [{ t: tr('overlay.context.autoCompact'), s: 'muted' as const }],
+              v: [
+                {
+                  t: acpAutoCompactSupported
+                    ? usageAutoCompact.label
+                    : isZh
+                      ? `默认（由 agy acp 管理；AGY_CLI_AUTO_COMPACT_OVERRIDE=${usageAutoCompact.info.raw} 未生效）`
+                      : `Default (managed by agy acp; AGY_CLI_AUTO_COMPACT_OVERRIDE=${usageAutoCompact.info.raw} ignored)`,
+                  s: (acpAutoCompactSupported ? 'accent mono' : 'warning mono') as 'accent mono' | 'warning mono',
                 },
               ],
             },

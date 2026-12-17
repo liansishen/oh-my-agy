@@ -936,4 +936,64 @@ describe('git_tui repository snapshot, diff, and actions', () => {
     );
     expect(visible.map(f => f.path)).toEqual(['src/app/updater.ts']);
   });
+
+  test('loadGitFileDiff passes -w when ignoreWhitespace is true across unstaged, staged, and commit files', async () => {
+    const recordedCalls: string[][] = [];
+    const exec: GitExecFn = async args => {
+      recordedCalls.push([...args]);
+      return { exitCode: 0, stdout: '', stderr: '' };
+    };
+
+    const unstagedRes = await loadGitFileDiff(
+      '/tmp/repo',
+      { path: 'src/a.ts', kind: 'modified', area: 'unstaged' },
+      { ignoreWhitespace: true, exec },
+    );
+    expect(unstagedRes.kind).toBe('empty');
+    expect(unstagedRes.message).toBe('No non-whitespace differences.');
+
+    await loadGitFileDiff(
+      '/tmp/repo',
+      { path: 'src/b.ts', kind: 'modified', area: 'staged' },
+      { ignoreWhitespace: true, exec },
+    );
+    await loadGitFileDiff(
+      '/tmp/repo',
+      { path: 'src/c.ts', kind: 'modified', area: 'commit' },
+      { ignoreWhitespace: true, headSha: 'abc123', parentSha: 'def456', exec },
+    );
+
+    expect(recordedCalls[0]).toEqual([
+      '--literal-pathspecs',
+      'diff',
+      '--no-color',
+      '-w',
+      '-U3',
+      '--',
+      'src/a.ts',
+    ]);
+    expect(recordedCalls[1]).toEqual([
+      '--literal-pathspecs',
+      'diff',
+      '--cached',
+      '--no-color',
+      '-w',
+      '-U3',
+      '--',
+      'src/b.ts',
+    ]);
+    expect(recordedCalls[2]).toEqual([
+      '--literal-pathspecs',
+      'diff',
+      '--no-color',
+      '-M',
+      '-C',
+      '-w',
+      '-U3',
+      'def456',
+      'abc123',
+      '--',
+      'src/c.ts',
+    ]);
+  });
 });

@@ -17,10 +17,11 @@ import {
 } from '../acp/model';
 import type { SlashCommandDef } from '../commands/registry';
 import {
+  parseAutoCompactOverride,
   parseOrchestratorModelSpec,
-  resolveEffectiveContextCeiling,
   type AgyUsageIndicator,
 } from '../config/agy_settings';
+import { supportsAcpAutoCompactOverride } from '../config/config';
 import type { DraftState } from '../editor/draft';
 import { buildPasteChipPreview } from '../editor/paste';
 import {
@@ -46,9 +47,19 @@ import {
   resolveJobDisplayName,
   type JobLineItem,
 } from '../state/job_lines';
-import type { BackgroundJobsSnapshot, PlanState, TranscriptTurn } from '../state/transcript';
+import type {
+  BackgroundJobsSnapshot,
+  CompactionStatusSummary,
+  PlanState,
+  TranscriptTurn,
+} from '../state/transcript';
 import type { TrayViewSnapshot } from '../state/tray';
 import { BEE_HUD_SIZE, BEE_ORBIT_SIZE, MAX_ORBIT_BEES, type OrbitBeeSpec } from './assets';
+import {
+  buildContextMeterModel,
+  CONTEXT_CANCEL_COMPACTION_ACT,
+  findQueuedCompactMessage,
+} from './context_meter';
 import { JobLinesView } from './JobLinesView';
 import { TrayView } from './TrayView';
 
@@ -124,6 +135,7 @@ export interface ComposerCallbacks {
   readonly onTrayAction?: (act: string, ref: string) => void;
   readonly onEditQueuedMessage?: (id: string) => void;
   readonly onSteerQueuedMessage?: (id: string) => void;
+  readonly onCancelQueuedCompaction?: (id: string) => void;
 }
 
 export interface ComposerViewProps {
@@ -135,6 +147,7 @@ export interface ComposerViewProps {
   readonly jobs?: BackgroundJobsSnapshot;
   readonly tray?: TrayViewSnapshot | null;
   readonly activeTurn?: TranscriptTurn;
+  readonly compactionSummary?: CompactionStatusSummary;
   readonly hasTurns: boolean;
   readonly commands?: readonly SlashCommandDef[];
   readonly workingStartedAt?: number;
@@ -522,6 +535,7 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
     jobs,
     tray,
     activeTurn,
+    compactionSummary,
     commands,
     workingStartedAt,
     hasPendingApproval,
@@ -758,8 +772,8 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
       : `${jobsAria}  /jobs`;
 
   const modeId = controls.currentModeId ?? 'default';
-  const modeLabel = controls.currentModeName || modeId;
-  const showModeChip = modeId !== 'default';
+  const modeLabel = controls.currentModeName || (modeId === 'default' ? 'Default' : modeId);
+  const modeTone = resolveModeTone(modeId);
   const isOrchestratorActive = isOrchestratorModelId(controls.currentModelId);
   const isOrchestratorWorking = isOrchestratorActive && (state.isStreaming || isBackgroundBusy);
   const orchestratorMark = isOrchestratorWorking ? 'working' : undefined;
@@ -770,11 +784,21 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
   const decor = computeEditorDecor(draft.text);
   const ghost = computeEditorGhost(draft, commands, state.completion.open);
 
-  const hasUsageData = Boolean(state.usage && state.usage.size > 0);
-  const meterValue =
-    hasUsageData && state.usage
-      ? Math.min(1, Math.max(0, state.usage.used / state.usage.size))
-      : undefined;
+  const acpAutoCompactSupported = supportsAcpAutoCompactOverride(
+    state.agentVersion ?? state.agentInfo?.version
+  );
+  const queuedCompact = findQueuedCompactMessage(state.queuedMessages);
+  const contextMeter = buildContextMeterModel({
+    usage: state.usage,
+    locale,
+    autoCompactOverrideRaw: state.autoCompactOverrideRaw,
+    acpAutoCompactSupported,
+    compactionCount: compactionSummary?.completedCount ?? 0,
+    isCompacting: compactionSummary?.isCompacting ?? false,
+    pendingCompaction: queuedCompact
+      ? { queuedId: queuedCompact.id, reason: 'queued-command' }
+      : null,
+  });
 
   // Dynamic perimeter bees matching the real active (non-retired) member count while in swarm mode
   const orbitBees = ENABLE_SWARM_ORBIT_FX ? resolveOrbitSwarmBees(state) : [];
@@ -1067,14 +1091,24 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
         <meter
           key="context"
           role="omp.composer.context"
-          value={meterValue}
+          value={contextMeter.value}
           style="bar"
-          thresholds={{ warn: 0.7, bad: 0.9 }}
-          label={hasUsageData && state.usage ? `${Math.round(state.usage.percent)}%` : undefined}
-          total={hasUsageData && state.usage ? formatCompactTokens(state.usage.size) : undefined}
-          title={usageText ?? 'Context window usage'}
+          thresholds={contextMeter.thresholds}
+          parts={contextMeter.parts}
+          marks={contextMeter.marks}
+          label={contextMeter.label}
+          total={contextMeter.total}
+          title={contextMeter.title}
           actions={{ click: 'status.context' }}
           onClick={() => callbacks.onOpenContext()}
+          onAction={
+            queuedCompact && callbacks.onCancelQueuedCompaction
+              ? {
+                  [CONTEXT_CANCEL_COMPACTION_ACT]: () =>
+                    callbacks.onCancelQueuedCompaction?.(queuedCompact.id),
+                }
+              : undefined
+          }
         />
 
         {state.pendingAttachments.length > 0 ? (
@@ -1151,21 +1185,23 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
         ) : null}
 
         <row key="line" role="omp.composer.line" align="start" gap="sm">
-          {showModeChip ? (
-            <row
-              key="mode"
-              role="omp.composer.mode"
-              gap="xs"
-              align="center"
-              tone={modeId === 'plan' ? 'info' : 'accent'}
-              title={locale === 'zh-CN' ? '权限模式（Shift+Tab 切换）' : 'Permission mode (Shift+Tab to cycle)'}
-              actions={{ click: 'mode.cycle' }}
-              onClick={() => callbacks.onCycleMode()}
-            >
-              <icon key="icon" name={modeId === 'plan' ? 'plan' : 'shield'} />
-              <text key="label" text={modeLabel} wrap="none" />
-            </row>
-          ) : null}
+          <row
+            key="mode"
+            role="omp.composer.mode"
+            gap="xs"
+            align="center"
+            tone={modeTone}
+            title={
+              locale === 'zh-CN'
+                ? `权限模式：${modeLabel}（点击或 Shift+Tab 切换）`
+                : `Permission mode: ${modeLabel} (click or Shift+Tab to cycle)`
+            }
+            actions={{ click: 'mode.cycle' }}
+            onClick={() => callbacks.onCycleMode()}
+          >
+            <icon key="icon" name={modeId === 'plan' ? 'plan' : 'shield'} />
+            <text key="label" text={modeLabel} wrap="none" />
+          </row>
 
           <editor
             key="input"
@@ -1319,18 +1355,16 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
 
           {renderComposerExtras({
             locale,
-            modeId,
-            modeLabel,
             gitStatus: state.gitStatus,
             sessionMetrics: state.sessionMetrics,
             usage: state.usage,
             autoCompactOverrideRaw: state.autoCompactOverrideRaw,
+            acpAutoCompactSupported,
             usageIndicators: state.usageIndicators,
             usageQuota: state.usageQuota,
             currentModelId: state.controls.currentModelId,
             currentModelName: state.controls.currentModelName,
             isCtrlCArmed,
-            onCycleMode: callbacks.onCycleMode,
             onOpenContext: callbacks.onOpenContext,
             onOpenUsage: callbacks.onOpenUsage,
             onOpenGit: callbacks.onOpenGit,
@@ -1595,18 +1629,16 @@ function buildTokenHovercard(
 
 interface ComposerExtrasParams {
   readonly locale?: SupportedLocale;
-  readonly modeId: string;
-  readonly modeLabel: string;
   readonly gitStatus: GitStatusSnapshot | null;
   readonly sessionMetrics: SessionMetricsSnapshot | null;
   readonly usage: AppState['usage'];
   readonly autoCompactOverrideRaw?: string;
+  readonly acpAutoCompactSupported?: boolean;
   readonly usageIndicators?: readonly AgyUsageIndicator[];
   readonly usageQuota?: UsageQuotaSnapshot | null;
   readonly currentModelId?: string | null;
   readonly currentModelName?: string | null;
   readonly isCtrlCArmed: boolean;
-  readonly onCycleMode: () => void;
   readonly onOpenContext: () => void;
   readonly onOpenUsage?: () => void;
   readonly onOpenGit?: () => void;
@@ -1729,18 +1761,16 @@ function buildQuotaStatusSegment(params: {
 function renderComposerExtras(params: ComposerExtrasParams): JSX.Element {
   const {
     locale = 'en',
-    modeId,
-    modeLabel,
     gitStatus,
     sessionMetrics,
     usage,
     autoCompactOverrideRaw,
+    acpAutoCompactSupported,
     usageIndicators,
     usageQuota,
     currentModelId,
     currentModelName,
     isCtrlCArmed,
-    onCycleMode,
     onOpenContext,
     onOpenUsage,
     onOpenGit,
@@ -1750,13 +1780,13 @@ function renderComposerExtras(params: ComposerExtrasParams): JSX.Element {
 
   const indicatorSet = new Set(usageIndicators ?? []);
   const showContextIndicator = indicatorSet.has('context') && Boolean(usage && usage.size > 0);
-  const contextCeiling =
+  const autoCompactOverride =
     showContextIndicator && usage
-      ? resolveEffectiveContextCeiling(usage.size, autoCompactOverrideRaw)
+      ? parseAutoCompactOverride(autoCompactOverrideRaw, usage.size)
       : null;
   const contextPct =
-    usage && contextCeiling && contextCeiling.ceiling > 0
-      ? Math.min(100, (usage.used / contextCeiling.ceiling) * 100)
+    usage && usage.size > 0
+      ? Math.min(100, Math.max(0, (usage.used / usage.size) * 100))
       : (usage?.percent ?? 0);
   const quotaSeg = buildQuotaStatusSegment({
     showQuota: indicatorSet.has('quota'),
@@ -1766,7 +1796,6 @@ function renderComposerExtras(params: ComposerExtrasParams): JSX.Element {
     currentModelName,
   });
 
-  const modeTone = resolveModeTone(modeId);
   const tpsText = formatTpsText(sessionMetrics?.currentTps);
   const isStreamingTps = Boolean(sessionMetrics?.isStreamingTps);
   const hasTokenMetrics = Boolean(
@@ -1776,21 +1805,6 @@ function renderComposerExtras(params: ComposerExtrasParams): JSX.Element {
 
   return (
     <status key="extras" role="omp.composer.extras" transparent grow={1}>
-      <seg
-        key="mode"
-        role="omp.composer.fact"
-        priority={10}
-        tone={modeTone}
-        icon={modeId === 'plan' ? 'plan' : 'shield'}
-        spans={[{ t: modeLabel, s: modeTone }]}
-        title={
-          isZh
-            ? `权限模式：${modeLabel}（点击或 Shift+Tab 切换）`
-            : `Permission mode: ${modeLabel} (click or Shift+Tab to cycle)`
-        }
-        actions={{ click: 'mode.cycle' }}
-        onClick={() => onCycleMode()}
-      />
       {gitStatus !== null ? (
         <seg
           key="git"
@@ -1845,7 +1859,7 @@ function renderComposerExtras(params: ComposerExtrasParams): JSX.Element {
           onClick={() => onOpenContext()}
         />
       ) : null}
-      {showContextIndicator && usage && contextCeiling ? (
+      {showContextIndicator && usage ? (
         <seg
           key="ctx"
           role="omp.composer.fact"
@@ -1860,8 +1874,8 @@ function renderComposerExtras(params: ComposerExtrasParams): JSX.Element {
           ]}
           title={
             isZh
-              ? `上下文窗口：${usage.used.toLocaleString('en-US')} / ${contextCeiling.ceiling.toLocaleString('en-US')} (${formatExactPercent(contextPct)})${contextCeiling.isOverride ? `，原始容量 ${usage.size.toLocaleString('en-US')}` : ''} — 点击打开 /context`
-              : `Context window: ${usage.used.toLocaleString('en-US')} / ${contextCeiling.ceiling.toLocaleString('en-US')} (${formatExactPercent(contextPct)})${contextCeiling.isOverride ? `, capacity ${usage.size.toLocaleString('en-US')}` : ''} — click for /context`
+              ? `上下文窗口：${usage.used.toLocaleString('en-US')} / ${usage.size.toLocaleString('en-US')} (${formatExactPercent(contextPct)})${acpAutoCompactSupported && autoCompactOverride?.effectiveTokens !== undefined && autoCompactOverride.effectivePercent !== undefined ? `，自动压缩阈值 ${formatCompactTokens(autoCompactOverride.effectiveTokens)} (${Math.round(autoCompactOverride.effectivePercent)}%)` : !acpAutoCompactSupported && autoCompactOverride ? `（AGY_CLI_AUTO_COMPACT_OVERRIDE=${autoCompactOverride.raw} 在 agy acp 中未生效）` : ''} — 点击打开 /context`
+              : `Context window: ${usage.used.toLocaleString('en-US')} / ${usage.size.toLocaleString('en-US')} (${formatExactPercent(contextPct)})${acpAutoCompactSupported && autoCompactOverride?.effectiveTokens !== undefined && autoCompactOverride.effectivePercent !== undefined ? `, auto-compact at ${formatCompactTokens(autoCompactOverride.effectiveTokens)} (${Math.round(autoCompactOverride.effectivePercent)}%)` : !acpAutoCompactSupported && autoCompactOverride ? ` (AGY_CLI_AUTO_COMPACT_OVERRIDE=${autoCompactOverride.raw} ignored by agy acp)` : ''} — click for /context`
           }
           actions={{ click: 'status.context.indicator' }}
           onClick={() => onOpenContext()}

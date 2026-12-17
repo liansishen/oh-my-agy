@@ -83,6 +83,7 @@ export interface GitOverlayState {
   readonly diff: GitFileDiffResult | null;
   readonly viewMode: GitDiffViewMode;
   readonly wrap: boolean;
+  readonly ignoreWhitespace: boolean;
   readonly sidebarStyle: GitSidebarStyle;
   readonly filterQuery: string;
   readonly foldedSections: Readonly<Record<'unstaged' | 'staged', boolean>>;
@@ -1013,6 +1014,7 @@ export async function loadGitFileDiff(
   file: GitChangedFile,
   options?: {
     readonly wholeFile?: boolean;
+    readonly ignoreWhitespace?: boolean;
     readonly headSha?: string;
     readonly parentSha?: string;
     readonly timeoutMs?: number;
@@ -1034,6 +1036,7 @@ export async function loadGitFileDiff(
     : null;
   const fullDocLineCount = fullDoc ? fullDoc.split(/\r?\n/).length : 0;
   const contextArg = options?.wholeFile ? `-U${Math.max(99999, fullDocLineCount + 10)}` : '-U3';
+  const wsArgs = options?.ignoreWhitespace ? ['-w'] : [];
 
   if (file.area === 'unstaged' && file.kind === 'untracked') {
     const absPath = path.resolve(cwd, file.path);
@@ -1152,20 +1155,20 @@ export async function loadGitFileDiff(
       // Compare exact dual endpoints (`HEAD:<origPath>` vs index `:<path>`) so 100% renames
       // report 0 additions/deletions instead of `+N / -0` and modified renames show only actual edits.
       const dualRes = await exec(
-        ['--literal-pathspecs', 'diff', '--no-color', '--no-ext-diff', contextArg, `HEAD:${file.origPath}`, `:${file.path}`],
+        ['--literal-pathspecs', 'diff', '--no-color', '--no-ext-diff', ...wsArgs, contextArg, `HEAD:${file.origPath}`, `:${file.path}`],
         execOpts,
       );
       if (dualRes.exitCode === 0) {
         res = dualRes;
       } else {
         res = await exec(
-          ['--literal-pathspecs', 'diff', '--cached', '--no-color', '-M', '-C', contextArg, '--', file.origPath, file.path],
+          ['--literal-pathspecs', 'diff', '--cached', '--no-color', '-M', '-C', ...wsArgs, contextArg, '--', file.origPath, file.path],
           execOpts,
         );
       }
     } else {
       res = await exec(
-        ['--literal-pathspecs', 'diff', '--cached', '--no-color', contextArg, '--', file.path],
+        ['--literal-pathspecs', 'diff', '--cached', '--no-color', ...wsArgs, contextArg, '--', file.path],
         execOpts,
       );
     }
@@ -1174,33 +1177,33 @@ export async function loadGitFileDiff(
     if (firstParent) {
       if (isRenameOrCopy && file.origPath) {
         const dualRes = await exec(
-          ['--literal-pathspecs', 'diff', '--no-color', '--no-ext-diff', contextArg, `${firstParent}:${file.origPath}`, `${headRev}:${file.path}`],
+          ['--literal-pathspecs', 'diff', '--no-color', '--no-ext-diff', ...wsArgs, contextArg, `${firstParent}:${file.origPath}`, `${headRev}:${file.path}`],
           execOpts,
         );
         if (dualRes.exitCode === 0) {
           res = dualRes;
         } else {
           res = await exec(
-            ['--literal-pathspecs', 'diff', '--no-color', '-M', '-C', contextArg, firstParent, headRev, '--', file.origPath, file.path],
+            ['--literal-pathspecs', 'diff', '--no-color', '-M', '-C', ...wsArgs, contextArg, firstParent, headRev, '--', file.origPath, file.path],
             execOpts,
           );
         }
       } else {
         res = await exec(
-          ['--literal-pathspecs', 'diff', '--no-color', '-M', '-C', contextArg, firstParent, headRev, '--', file.path],
+          ['--literal-pathspecs', 'diff', '--no-color', '-M', '-C', ...wsArgs, contextArg, firstParent, headRev, '--', file.path],
           execOpts,
         );
       }
     } else {
       // Root commit (works identically for both SHA-1 and SHA-256 repositories)
       res = await exec(
-        ['--literal-pathspecs', 'show', '--format=', '--no-color', '--root', '-M', '-C', contextArg, headRev, '--', file.path],
+        ['--literal-pathspecs', 'show', '--format=', '--no-color', '--root', '-M', '-C', ...wsArgs, contextArg, headRev, '--', file.path],
         execOpts,
       );
     }
   } else {
     res = await exec(
-      ['--literal-pathspecs', 'diff', '--no-color', contextArg, '--', file.path],
+      ['--literal-pathspecs', 'diff', '--no-color', ...wsArgs, contextArg, '--', file.path],
       execOpts,
     );
   }
@@ -1237,7 +1240,9 @@ export async function loadGitFileDiff(
     }
     const emptyMsg = isRenameOrCopy && file.origPath
       ? `${file.kind === 'copied' ? 'Copied' : 'Renamed'} from ${file.origPath} (100% identical).`
-      : 'No textual differences.';
+      : options?.ignoreWhitespace
+        ? 'No non-whitespace differences.'
+        : 'No textual differences.';
     return {
       fileKey: key,
       filePath: file.path,

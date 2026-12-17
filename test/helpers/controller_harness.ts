@@ -452,6 +452,7 @@ export async function createTestController(opts: CreateTestControllerOptions = {
     cli: parseCliArgs(opts.cliArgs ?? []),
     config: mergedConfig,
     cwd,
+    env: {},
     session,
     output: host.safeOutput,
     acpSpawn: acp.createSpawnFn(),
