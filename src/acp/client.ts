@@ -167,6 +167,7 @@ export function defaultBunSpawn(
     stdin: "pipe",
     stdout: "pipe",
     stderr: "pipe",
+    windowsHide: true,
   });
 
   if (!proc.stdin || typeof proc.stdin === "number") {
@@ -190,7 +191,35 @@ export function defaultBunSpawn(
     stderr: stderrStream,
     exited: proc.exited,
     pid: proc.pid,
-    kill: (signal) => proc.kill(signal),
+    kill: (signal) => {
+      if (process.platform === "win32" && typeof proc.pid === "number" && proc.pid > 0) {
+        try {
+          const killer = Bun.spawn(
+            ["taskkill", "/PID", String(proc.pid), "/T", "/F"],
+            {
+              stdin: "ignore",
+              stdout: "ignore",
+              stderr: "ignore",
+              windowsHide: true,
+            },
+          );
+          killer.unref();
+          void killer.exited
+            .catch(() => {})
+            .finally(() => {
+              try {
+                proc.kill(signal);
+              } catch {
+                // ignore if already exited
+              }
+            });
+          return;
+        } catch {
+          // fall back to direct kill if taskkill fails to spawn
+        }
+      }
+      proc.kill(signal);
+    },
   };
 }
 

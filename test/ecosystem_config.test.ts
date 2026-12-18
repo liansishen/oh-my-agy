@@ -62,6 +62,7 @@ import { isAcpSkillCommand, resolveAcpCommandIcon } from '../src/commands/regist
 import {
   addMcpServer,
   checkAgyAuthStatus,
+  defaultExecCommand,
   exportTranscriptMarkdown,
   fetchUsageQuota,
   formatQuotaPercent,
@@ -1415,7 +1416,7 @@ describe('Usage quota parsing & fetching (agy -p /usage)', () => {
       },
     });
     expect(ok).toBe('1.5.17');
-    expect(calls).toEqual([{ cmd: ['/custom/agy', '--version'], timeoutMs: 800 }]);
+    expect(calls).toEqual([{ cmd: ['/custom/agy', '--version'], timeoutMs: 3_000 }]);
 
     expect(
       await probeAgyVersion('agy', {
@@ -1430,6 +1431,43 @@ describe('Usage quota parsing & fetching (agy -p /usage)', () => {
         },
       }),
     ).toBeUndefined();
+  });
+
+  test('defaultExecCommand resolves promptly on timeout even when descendants inherit stdout/stderr pipes', async () => {
+    const inheritedPipeScript = [
+      'process.stdout.write("partial\\n");',
+      'const child = Bun.spawn([process.execPath, "-e", "setTimeout(() => {}, 2500)"], { stdin: "ignore", stdout: "inherit", stderr: "inherit" });',
+      'child.unref();',
+      'process.exit(0);',
+    ].join(' ');
+
+    const t0 = Date.now();
+    const exitedParentRes = await defaultExecCommand([process.execPath, '-e', inheritedPipeScript], {
+      timeoutMs: 150,
+    });
+    const exitedElapsed = Date.now() - t0;
+
+    expect(exitedParentRes.exitCode).toBe(124);
+    expect(exitedParentRes.stdout).toContain('partial');
+    expect(exitedParentRes.stderr).toContain('Command timed out after 150ms');
+    expect(exitedElapsed).toBeLessThan(1200);
+
+    const liveTreeScript = [
+      'process.stdout.write("partial\\n");',
+      'Bun.spawn([process.execPath, "-e", "setTimeout(() => {}, 2500)"], { stdin: "ignore", stdout: "inherit", stderr: "inherit" });',
+      'setTimeout(() => {}, 2500);',
+    ].join(' ');
+
+    const t1 = Date.now();
+    const liveTreeRes = await defaultExecCommand([process.execPath, '-e', liveTreeScript], {
+      timeoutMs: 150,
+    });
+    const liveElapsed = Date.now() - t1;
+
+    expect(liveTreeRes.exitCode).toBe(124);
+    expect(liveTreeRes.stdout).toContain('partial');
+    expect(liveTreeRes.stderr).toContain('Command timed out after 150ms');
+    expect(liveElapsed).toBeLessThan(1200);
   });
 
   test('agy 1.5.28: parseUsageQuotaOutput preserves buckets when remaining_fraction is omitted or text prints quota info unavailable', () => {

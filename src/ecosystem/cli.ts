@@ -35,6 +35,102 @@ export interface EcosystemCliOptions {
 
 const DEFAULT_EXEC_TIMEOUT_MS = 10_000;
 
+interface PipeTextReader {
+  readonly promise: Promise<string>;
+  readonly getPartial: () => string;
+  readonly cancel: () => void;
+}
+
+function readPipeText(
+  stream: ReadableStream<Uint8Array> | number | null | undefined,
+): PipeTextReader {
+  if (!stream || typeof stream === 'number') {
+    return {
+      promise: Promise.resolve(''),
+      getPartial: () => '',
+      cancel: () => {},
+    };
+  }
+
+  const reader = stream.getReader();
+  const decoder = new TextDecoder('utf-8', { fatal: false });
+  let text = '';
+  let cancelled = false;
+  let settled = false;
+
+  const promise = (async (): Promise<string> => {
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (value) {
+          text += decoder.decode(value, { stream: true });
+        }
+      }
+      text += decoder.decode();
+      return text;
+    } catch {
+      text += decoder.decode();
+      return text;
+    } finally {
+      settled = true;
+      try {
+        reader.releaseLock();
+      } catch {
+        // already released
+      }
+    }
+  })();
+
+  return {
+    promise,
+    getPartial: () => text,
+    cancel: () => {
+      if (cancelled || settled) return;
+      cancelled = true;
+      void reader.cancel().catch(() => {});
+    },
+  };
+}
+
+function terminateSubprocessTree(proc: ReturnType<typeof Bun.spawn>): void {
+  if (process.platform === 'win32' && typeof proc.pid === 'number' && proc.pid > 0) {
+    // Run `taskkill /T` before `proc.kill()` so parent-child linkage remains intact
+    // while terminating outer launchers and any orphaned/suspended descendants.
+    try {
+      const killer = Bun.spawn(['taskkill', '/PID', String(proc.pid), '/T', '/F'], {
+        stdin: 'ignore',
+        stdout: 'ignore',
+        stderr: 'ignore',
+        windowsHide: true,
+      });
+      killer.unref();
+      void killer.exited
+        .catch(() => {})
+        .finally(() => {
+          try {
+            proc.kill();
+          } catch {
+            // already exited
+          }
+        });
+      return;
+    } catch {
+      // fall back to direct kill if taskkill fails to spawn
+    }
+  }
+
+  try {
+    proc.kill('SIGKILL');
+  } catch {
+    try {
+      proc.kill();
+    } catch {
+      // already exited
+    }
+  }
+}
+
 export async function defaultExecCommand(
   cmd: readonly string[],
   options: ExecCommandOptions = {},
@@ -52,54 +148,68 @@ export async function defaultExecCommand(
       stdin: 'ignore',
       stdout: 'pipe',
       stderr: 'pipe',
+      windowsHide: true,
     });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     return { exitCode: 127, stdout: '', stderr: message };
   }
 
-  let timedOut = false;
-  const timer =
-    timeoutMs > 0
-      ? setTimeout(() => {
-          timedOut = true;
-          try {
-            proc.kill();
-          } catch {
-            // already exited
-          }
-        }, timeoutMs)
-      : undefined;
+  const stdoutReader = readPipeText(proc.stdout);
+  const stderrReader = readPipeText(proc.stderr);
+  const exitedPromise = proc.exited.catch(() => -1);
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
 
   try {
-    const stdoutPromise =
-      proc.stdout && typeof proc.stdout !== 'number'
-        ? new Response(proc.stdout).text()
-        : Promise.resolve('');
-    const stderrPromise =
-      proc.stderr && typeof proc.stderr !== 'number'
-        ? new Response(proc.stderr).text()
-        : Promise.resolve('');
+    const completionPromise = Promise.all([
+      exitedPromise,
+      stdoutReader.promise,
+      stderrReader.promise,
+    ]).then(([exitCode, stdout, stderr]) => ({
+      timedOut: false as const,
+      exitCode,
+      stdout,
+      stderr,
+    }));
 
-    const [exitCode, stdout, stderr] = await Promise.all([
-      proc.exited,
-      stdoutPromise,
-      stderrPromise,
-    ]);
+    const outcome =
+      timeoutMs > 0
+        ? await Promise.race([
+            completionPromise,
+            new Promise<{ readonly timedOut: true }>((resolve) => {
+              timer = setTimeout(() => resolve({ timedOut: true }), timeoutMs);
+            }),
+          ])
+        : await completionPromise;
 
-    if (timedOut) {
+    if (outcome.timedOut) {
+      stdoutReader.cancel();
+      stderrReader.cancel();
+      terminateSubprocessTree(proc);
+      try {
+        proc.unref();
+      } catch {
+        // ignore if already exited
+      }
+      const partialStdout = stdoutReader.getPartial();
+      const partialStderr = stderrReader.getPartial();
       return {
         exitCode: 124,
-        stdout,
-        stderr: stderr
-          ? `${stderr}\nCommand timed out after ${timeoutMs}ms`
+        stdout: partialStdout,
+        stderr: partialStderr
+          ? `${partialStderr}\nCommand timed out after ${timeoutMs}ms`
           : `Command timed out after ${timeoutMs}ms`,
       };
     }
 
-    return { exitCode, stdout, stderr };
+    return {
+      exitCode: outcome.exitCode,
+      stdout: outcome.stdout,
+      stderr: outcome.stderr,
+    };
   } finally {
-    if (timer) clearTimeout(timer);
+    if (timer !== undefined) clearTimeout(timer);
   }
 }
 
@@ -927,7 +1037,7 @@ export interface FetchUsageQuotaResult {
 }
 
 const DEFAULT_USAGE_TIMEOUT_MS = 20_000;
-const DEFAULT_VERSION_PROBE_TIMEOUT_MS = 800;
+const DEFAULT_VERSION_PROBE_TIMEOUT_MS = 3_000;
 
 /**
  * Extracts a semver-like `agy` version string from `agy --version` stdout.
