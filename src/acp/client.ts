@@ -346,19 +346,38 @@ export class AcpClient {
     return logoutCap !== undefined && logoutCap !== false;
   }
 
+  private getSessionCapabilitiesRecord(): Record<string, unknown> | undefined {
+    const caps = this.lastInitializeResult?.agentCapabilities;
+    return (
+      (caps?.sessionCapabilities as Record<string, unknown> | undefined) ??
+      (caps?.["session_capabilities"] as Record<string, unknown> | undefined)
+    );
+  }
+
   /** 服务端 initialize 响应中是否声明支持标准 ACP `session/fork` RPC（agy 1.5.23+） */
   get supportsFork(): boolean {
-    const caps = this.lastInitializeResult?.agentCapabilities;
-    const sessionCaps =
-      caps?.sessionCapabilities ??
-      (caps?.["session_capabilities"] as Record<string, unknown> | undefined);
-    const forkCap = sessionCaps?.["fork"];
+    const forkCap = this.getSessionCapabilitiesRecord()?.["fork"];
     return forkCap !== undefined && forkCap !== false;
+  }
+
+  /** 服务端 initialize 响应中是否声明支持额外工作区目录能力（agy 1.6.0+） */
+  get supportsAdditionalDirectories(): boolean {
+    const sessionCaps = this.getSessionCapabilitiesRecord();
+    const cap =
+      sessionCaps?.["additionalDirectories"] ??
+      sessionCaps?.["additional_directories"];
+    return cap !== undefined && cap !== false;
   }
 
   /** 服务端 initialize 响应中是否声明支持 `autoReview` 元数据（agy 1.5.25+） */
   get supportsAutoReview(): boolean {
     const cap = this.lastInitializeResult?.agentCapabilities?._meta?.antigravity?.autoReview;
+    return cap !== undefined && cap !== false;
+  }
+
+  /** 服务端 initialize 响应中是否声明支持 `turnUsage` 元数据（agy 1.6.0+） */
+  get supportsTurnUsage(): boolean {
+    const cap = this.lastInitializeResult?.agentCapabilities?._meta?.antigravity?.turnUsage;
     return cap !== undefined && cap !== false;
   }
 

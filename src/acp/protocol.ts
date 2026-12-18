@@ -217,6 +217,7 @@ export interface SessionCapabilities {
   resume?: Record<string, unknown> | boolean;
   close?: Record<string, unknown> | boolean;
   fork?: Record<string, unknown> | boolean;
+  additionalDirectories?: Record<string, unknown> | boolean;
   [key: string]: unknown;
 }
 
@@ -232,6 +233,7 @@ export interface AntigravityAgentCapabilities {
     [key: string]: unknown;
   };
   autoReview?: boolean | Record<string, unknown>;
+  turnUsage?: boolean | Record<string, unknown>;
   [key: string]: unknown;
 }
 

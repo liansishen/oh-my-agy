@@ -102,4 +102,49 @@ describe('agent_embed — local HTML artifact widget rendering', () => {
       `> 交互式小部件: [延迟图表](${pathToFileURL('/tmp/oma-embed-workspace/widgets/chart.html').href})`,
     );
   });
+
+  test('blocks remote file:// hosts, control characters, external URLs, and UNC paths while allowing valid local file:// URIs', () => {
+    const workspace = '/tmp/oma-embed-workspace';
+    const staticHtml = '<h3>Valid Local</h3>';
+    const staticPath = '/tmp/oma-embed-workspace/reports/static.html';
+    const readCalls: string[] = [];
+
+    const readFileFn = (resolvedPath: string) => {
+      readCalls.push(resolvedPath);
+      if (resolvedPath === staticPath) {
+        return { html: staticHtml, mtimeMs: 1 };
+      }
+      return null;
+    };
+
+    const validFileUri = pathToFileURL(staticPath).href;
+    const localhostFileUri = `file://localhost${staticPath}`;
+    expect(transformAgentEmbedsInMarkdown(`<agent-embed src="${validFileUri}" />`, { cwd: workspace, readFileFn })).toBe('### Valid Local');
+    expect(transformAgentEmbedsInMarkdown(`<agent-embed src="${localhostFileUri}" />`, { cwd: workspace, readFileFn })).toBe('### Valid Local');
+    expect(readCalls).toEqual([staticPath, staticPath]);
+
+    readCalls.length = 0;
+
+    const blockedInputs = [
+      '<agent-embed src="file://evil.example/share/a.html" title="Remote File" />',
+      '<agent-embed src="file:///tmp/a%00.html" title="Null Byte" />',
+      '<agent-embed src="reports/\u202eevil.html" title="Bidi\x1b[31mTitle" />',
+      '<agent-embed src="https://evil.example/report.html" title="External HTTPS" />',
+      '<agent-embed src="javascript:alert(1)" title="JS Scheme" />',
+      '<agent-embed src="//evil.example/share/a.html" title="POSIX UNC" />',
+      '<agent-embed src="\\\\evil.example\\share\\a.html" title="Win UNC" />',
+    ];
+
+    for (const input of blockedInputs) {
+      const out = transformAgentEmbedsInMarkdown(input, { cwd: workspace, locale: 'en', readFileFn });
+      expect(out).not.toContain('](');
+      expect(out).not.toContain('file://');
+      expect(out).not.toContain('https://');
+      expect(out).not.toContain('javascript:');
+      expect(out).not.toContain('\x1b');
+      expect(out).toStartWith('> Interactive widget');
+    }
+
+    expect(readCalls).toEqual([]);
+  });
 });

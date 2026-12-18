@@ -6,6 +6,11 @@ import { createTranslator, type SupportedLocale } from '../i18n';
 const MAX_AGENT_EMBED_HTML_BYTES = 1_048_576;
 const MAX_EMBED_CACHE_ENTRIES = 64;
 
+const UNSAFE_EMBED_CONTROL_RE = /[\x00-\x1f\x7f-\x9f]|\p{Cf}/u;
+const UNSAFE_EMBED_CONTROL_GLOBAL_RE = /[\x00-\x1f\x7f-\x9f]|\p{Cf}/gu;
+const EXTERNAL_URI_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
+const WIN_DRIVE_PATH_RE = /^[a-zA-Z]:[\\/]/;
+
 const AGENT_EMBED_TAG_RE = /<agent-embed\b([^>]*?)(?:\/>|>([\s\S]*?)<\/agent-embed>)/gi;
 const ATTR_RE = /([a-zA-Z_:][a-zA-Z0-9_.:-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
 
@@ -250,16 +255,45 @@ function parseTagAttributes(rawAttrs: string): Record<string, string> {
 function resolveEmbedTarget(
   rawTarget: string,
   cwd: string,
-): { readonly resolvedPath: string | null; readonly fileUrl: string } {
+): { readonly resolvedPath: string; readonly fileUrl: string } | null {
   const trimmed = rawTarget.trim();
+  if (!trimmed || UNSAFE_EMBED_CONTROL_RE.test(trimmed)) {
+    return null;
+  }
+
   if (/^file:\/\//i.test(trimmed)) {
     const normalized = trimmed.replace(/^file:\/\/([A-Za-z]:[\\/])/i, 'file:///$1');
+    let parsed: URL;
     try {
-      const fsPath = fileURLToPath(normalized);
-      return { resolvedPath: fsPath, fileUrl: pathToFileURL(fsPath).href };
+      parsed = new URL(normalized);
     } catch {
-      return { resolvedPath: null, fileUrl: trimmed };
+      return null;
     }
+    if (parsed.protocol !== 'file:' || parsed.username || parsed.password) {
+      return null;
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (host !== '' && host !== 'localhost') {
+      return null;
+    }
+    let fsPath: string;
+    try {
+      fsPath = fileURLToPath(parsed);
+    } catch {
+      return null;
+    }
+    if (UNSAFE_EMBED_CONTROL_RE.test(fsPath)) {
+      return null;
+    }
+    return { resolvedPath: fsPath, fileUrl: pathToFileURL(fsPath).href };
+  }
+
+  if (trimmed.startsWith('\\\\') || trimmed.startsWith('//')) {
+    return null;
+  }
+
+  if (EXTERNAL_URI_SCHEME_RE.test(trimmed) && !WIN_DRIVE_PATH_RE.test(trimmed)) {
+    return null;
   }
 
   const resolvedPath = path.resolve(cwd, trimmed);
@@ -294,13 +328,15 @@ function renderSingleEmbed(
   }
 
   const cwd = options.cwd || process.cwd();
-  const { resolvedPath, fileUrl } = resolveEmbedTarget(rawTarget, cwd);
-  const label = titleAttr || (resolvedPath ? path.basename(resolvedPath) : rawTarget);
-  const fallbackNotice = `> ${interactiveLabel}: [${label}](${fileUrl})`;
-
-  if (!resolvedPath) {
-    return fallbackNotice;
+  const resolved = resolveEmbedTarget(rawTarget, cwd);
+  if (!resolved) {
+    const safeTitle = titleAttr.replace(UNSAFE_EMBED_CONTROL_GLOBAL_RE, '').trim();
+    return safeTitle ? `> ${interactiveLabel}: ${safeTitle}` : `> ${interactiveLabel}`;
   }
+
+  const { resolvedPath, fileUrl } = resolved;
+  const label = titleAttr || path.basename(resolvedPath) || rawTarget;
+  const fallbackNotice = `> ${interactiveLabel}: [${label}](${fileUrl})`;
 
   const customReader = options.readFileFn;
   if (!customReader) {

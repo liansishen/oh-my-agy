@@ -265,6 +265,33 @@ function stripAnsi(text: string): string {
   return sanitizeCliText(text);
 }
 
+/**
+ * Validates that an MCP server name does not contain path separators,
+ * traversal segments, or control/Unicode format characters.
+ */
+export function isSafeMcpServerName(name: string): boolean {
+  const trimmed = name.trim();
+  if (!trimmed) return false;
+  if (UNSAFE_URL_CONTROL_RE.test(name)) return false;
+  if (trimmed.includes('/') || trimmed.includes('\\')) return false;
+  if (trimmed === '.' || trimmed === '..' || trimmed.includes('..')) return false;
+  return true;
+}
+
+function validateMcpServerNameFailure(rawName: string): EcosystemActionResult | null {
+  if (isSafeMcpServerName(rawName)) {
+    return null;
+  }
+  const error = `Invalid MCP server name "${rawName.trim()}": path separators, traversal segments, and control characters are not allowed`;
+  return {
+    ok: false,
+    exitCode: 1,
+    stdout: '',
+    stderr: error,
+    error,
+  };
+}
+
 // ---------------------------------------------------------------------------
 // MCP Servers (`agy mcp list/enable/disable/add/remove`)
 // ---------------------------------------------------------------------------
@@ -311,7 +338,7 @@ function inferTransportFromTarget(target?: string): 'stdio' | 'http' | undefined
 
 function normalizeMcpObject(nameFallback: string, obj: Record<string, unknown>): McpServerItem | null {
   const rawName = typeof obj['name'] === 'string' && obj['name'].trim() ? obj['name'].trim() : nameFallback;
-  if (!rawName) return null;
+  if (!rawName || !isSafeMcpServerName(rawName)) return null;
 
   const rawStatusStr = typeof obj['status'] === 'string' ? obj['status'].trim() : '';
   const rawDetailStr =
@@ -439,7 +466,7 @@ export function parseMcpListOutput(stdout: string): McpServerItem[] {
 
     // Pattern A: `name (disabled) - cmd` or `name [enabled]: cmd`
     const annotatedMatch =
-      /^([A-Za-z0-9._/@-]+)\s*(?:\(([^)]+)\)|\[([^\]]+)\])?\s*(?:[:—–-]\s*(.*))?$/.exec(
+      /^([A-Za-z0-9._@-]+)\s*(?:\(([^)]+)\)|\[([^\]]+)\])?\s*(?:[:—–-]\s*(.*))?$/.exec(
         rest,
       );
     // Pattern B: multi-space tabular columns `name   stdio   enabled   npx ...`
@@ -497,7 +524,7 @@ export function parseMcpListOutput(stdout: string): McpServerItem[] {
       }
     }
 
-    if (!name || seen.has(name)) continue;
+    if (!name || !isSafeMcpServerName(name) || seen.has(name)) continue;
     seen.add(name);
 
     if (/\bdisabled\s+by\s+admin\b/i.test(detail)) {
@@ -568,6 +595,10 @@ export async function setMcpServerEnabled(
       error: 'MCP server name is required',
     };
   }
+  const invalidName = validateMcpServerNameFailure(name);
+  if (invalidName) {
+    return invalidName;
+  }
   const exec = options.execCommand ?? defaultExecCommand;
   const bin = resolveBin(agyBin);
   const sub = enabled ? 'enable' : 'disable';
@@ -599,6 +630,10 @@ export async function addMcpServer(
   if (!name || !commandOrUrl) {
     const error = 'MCP server name and commandOrUrl are required';
     return { ok: false, exitCode: 1, stdout: '', stderr: error, error };
+  }
+  const invalidName = validateMcpServerNameFailure(input.name);
+  if (invalidName) {
+    return invalidName;
   }
 
   const bin = resolveBin(agyBin);
@@ -672,6 +707,10 @@ export async function removeMcpServer(
       stderr: 'MCP server name is required',
       error: 'MCP server name is required',
     };
+  }
+  const invalidName = validateMcpServerNameFailure(name);
+  if (invalidName) {
+    return invalidName;
   }
   const exec = options.execCommand ?? defaultExecCommand;
   const bin = resolveBin(agyBin);
@@ -960,7 +999,7 @@ export function parseAgentsOutput(stdout: string): AgentItem[] {
       }
     }
 
-    if (!name || seen.has(name)) continue;
+    if (!name || !isSafeMcpServerName(name) || seen.has(name)) continue;
     seen.add(name);
     agents.push({ name, description, source });
   }

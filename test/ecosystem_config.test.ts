@@ -71,6 +71,7 @@ import {
   formatQuotaResetDisplay,
   formatTranscriptMarkdown,
   isSafeHttpsUrl,
+  isSafeMcpServerName,
   listAgents,
   listMcpServers,
   listPlugins,
@@ -1840,5 +1841,78 @@ describe('Usage quota parsing & fetching (agy -p /usage)', () => {
     expect(strippedRes.error).toBe(
       'Your workspace plan lacks quota access. Run /logout to sign in with another account.',
     );
+  });
+
+  test('adapts to agy 1.6.0: isSafeMcpServerName validation, unsafe MCP rejection, and Remote Control credential guard', async () => {
+    expect(isSafeMcpServerName('github')).toBe(true);
+    expect(isSafeMcpServerName('corp-mcp')).toBe(true);
+    expect(isSafeMcpServerName('my.server')).toBe(true);
+    expect(isSafeMcpServerName('team@prod')).toBe(true);
+
+    for (const unsafeName of [
+      '',
+      '   ',
+      '.',
+      '..',
+      '../escape',
+      'foo..bar',
+      'org/server',
+      'org\\server',
+      'bad\0name',
+      'bad\nname',
+      'bad\u202ename',
+    ]) {
+      expect(isSafeMcpServerName(unsafeName)).toBe(false);
+    }
+
+    const parsedText = parseMcpListOutput(
+      [
+        '- github (enabled) - npx -y @mcp/github',
+        '- bad/server (enabled) - npx -y @bad/server',
+        '- ../escape (enabled) - npx -y @bad/escape',
+        'evil\\name   stdio   enabled   npx -y @bad/win',
+      ].join('\n'),
+    );
+    expect(parsedText.map((s) => s.name)).toEqual(['github']);
+
+    const parsedJson = parseMcpListOutput(
+      JSON.stringify({
+        servers: [
+          { name: 'corp-mcp', enabled: true, command: 'node ok.js' },
+          { name: 'bad/name', enabled: true, command: 'node bad.js' },
+          { name: '..\\traverse', enabled: true, command: 'node bad2.js' },
+          { name: 'bad\x00ctrl', enabled: true, command: 'node bad3.js' },
+        ],
+      }),
+    );
+    expect(parsedJson.map((s) => s.name)).toEqual(['corp-mcp']);
+
+    const calls: string[][] = [];
+    const execCommand: ExecCommandFn = async (cmd) => {
+      calls.push([...cmd]);
+      return { exitCode: 0, stdout: '', stderr: '' };
+    };
+
+    const addBad = await addMcpServer(
+      '/usr/bin/agy',
+      { name: '../evil', commandOrUrl: 'npx', args: ['-y', '@bad/mcp'] },
+      { execCommand },
+    );
+    expect(addBad.ok).toBe(false);
+    expect(addBad.error).toContain('Invalid MCP server name');
+
+    const toggleBad = await setMcpServerEnabled('/usr/bin/agy', 'org/server', true, { execCommand });
+    expect(toggleBad.ok).toBe(false);
+    expect(toggleBad.error).toContain('Invalid MCP server name');
+
+    const removeBad = await removeMcpServer('/usr/bin/agy', 'bad\nname', { execCommand });
+    expect(removeBad.ok).toBe(false);
+    expect(removeBad.error).toContain('Invalid MCP server name');
+
+    expect(calls).toEqual([]);
+
+    expect(() => getAgySettingsPath({ path: '/tmp/remote-control.json' })).toThrow();
+    expect(() => getAgySettingsPath({ path: '/tmp/remote_control_state.json' })).toThrow();
+    expect(() => getAgySettingsPath({ path: '/tmp/remote-control/creds.json' })).toThrow();
   });
 });
