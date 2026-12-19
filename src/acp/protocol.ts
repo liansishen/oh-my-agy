@@ -1325,8 +1325,20 @@ export function extractContentText(
   switch (content.type) {
     case "text":
       return content.text;
-    case "resource":
-      return "text" in content.resource ? content.resource.text : "";
+    case "resource": {
+      if ("text" in content.resource) {
+        return content.resource.text;
+      }
+      const mime = content.resource.mimeType?.trim();
+      if (mime) {
+        return `[resource: ${mime}]`;
+      }
+      const uri = content.resource.uri?.trim();
+      if (uri) {
+        return `[resource: ${uri}]`;
+      }
+      return "(attached media)";
+    }
     case "resource_link":
       return content.title || content.name || content.uri;
     case "image":

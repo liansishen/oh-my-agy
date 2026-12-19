@@ -89,6 +89,19 @@ export interface ApprovalDecisionResult {
 }
 
 const PREFIX_BOUNDARY_RE = /[_\-:/.\s]/;
+const UNSAFE_LABEL_OSC_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
+const UNSAFE_LABEL_CSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
+const UNSAFE_LABEL_ESC_RE = /\x1b[@-Z\\-_]/g;
+
+function sanitizeApprovalLabel(raw: string): string {
+  return raw
+    .replace(UNSAFE_LABEL_OSC_RE, '')
+    .replace(UNSAFE_LABEL_CSI_RE, '')
+    .replace(UNSAFE_LABEL_ESC_RE, '')
+    .replace(/[\x00-\x1f\x7f-\x9f]/g, '')
+    .replace(/\p{Cf}/gu, '')
+    .trim();
+}
 
 /**
  * Match a single tool identifier against an `auto_allow_tools` rule.
@@ -181,7 +194,8 @@ export function mapPermissionOptions(
     extractAutoReviewMetadata(toolCall?._meta) ??
     undefined;
   const reviewDetail = autoReview ? formatAutoReviewPromptDetail(autoReview) : null;
-  const label = toolCall?.title || toolCall?.name || toolCall?.kind || 'this tool';
+  const rawLabel = toolCall?.title || toolCall?.name || toolCall?.kind || 'this tool';
+  const label = sanitizeApprovalLabel(rawLabel) || 'this tool';
   const askText = reviewDetail ? `Allow ${label}? (${reviewDetail})` : `Allow ${label}?`;
 
   return {

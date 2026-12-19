@@ -210,6 +210,7 @@ import {
   type TodoPhase,
 } from '../state/todo';
 import {
+  ATTACHED_MEDIA_PLACEHOLDER,
   buildElicitationContent,
   type AttachmentItem,
   type BackgroundJobItem,
@@ -264,7 +265,12 @@ import {
   normalizePasteText,
   shouldCollapsePaste,
 } from '../editor/paste';
-import { createOscWriter, resolveOsc94Enabled, type OscWriter } from '../termio/osc';
+import {
+  createOscWriter,
+  resolveOsc7501Brief,
+  resolveOsc94Enabled,
+  type OscWriter,
+} from '../termio/osc';
 import { SafeTermOutput } from '../termio/output';
 import { buildAppView } from '../ui/AppView';
 import {
@@ -1109,10 +1115,13 @@ export class AppController {
     );
   }
 
-  #createOscWriter(): OscWriter {
+  #createOscWriter(conversationTitle?: string): OscWriter {
+    const env = this.#env ?? process.env;
     return createOscWriter(this.#output, {
       osc7501: this.#config.ui.osc_7501,
-      osc94: resolveOsc94Enabled(process.env),
+      osc7501Brief: resolveOsc7501Brief(env),
+      conversationTitle,
+      osc94: resolveOsc94Enabled(env),
       reopenAnchor: this.#config.ui.reopen_anchor,
       osc7: true,
       now: this.#now,
@@ -1121,7 +1130,8 @@ export class AppController {
 
   #recreateOscWriter(): void {
     const wasCursorHidden = this.osc.cursorHidden;
-    this.osc = this.#createOscWriter();
+    const wasTitle = this.osc.conversationTitle;
+    this.osc = this.#createOscWriter(wasTitle);
     if (wasCursorHidden) {
       this.osc.hideCursor();
     }
@@ -10965,13 +10975,16 @@ export class AppController {
   // -------------------------------------------------------------------------
 
   #syncTerminalTitle(options?: { readonly force?: boolean; readonly hideCursor?: boolean }): void {
-    const nextTitle = formatTerminalTitle(this.store.getState().sessionTitle);
+    const sessionTitle = this.store.getState().sessionTitle;
+    const nextTitle = formatTerminalTitle(sessionTitle);
     if (options?.hideCursor) {
       this.osc.setTitleAndHideCursor(nextTitle);
       this.#lastEmittedTerminalTitle = nextTitle;
+      this.osc.setConversationTitle(sessionTitle);
       return;
     }
     if (!options?.force && nextTitle === this.#lastEmittedTerminalTitle) {
+      this.osc.setConversationTitle(sessionTitle);
       return;
     }
     if (this.osc.cursorHidden) {
@@ -10980,6 +10993,7 @@ export class AppController {
       this.osc.setTitle(nextTitle);
     }
     this.#lastEmittedTerminalTitle = nextTitle;
+    this.osc.setConversationTitle(sessionTitle);
   }
 
   async #persistSessionAnchorAndOsc(): Promise<void> {
@@ -10990,11 +11004,15 @@ export class AppController {
     if (!expectedSid) return;
     const expectedEpoch = this.#lifecycle.epoch;
 
-    const firstUserText = this.store.transcript.turns.find(t => t.user?.text)?.user?.text;
-    const title =
-      state.sessionTitle ||
-      (firstUserText ? firstUserText.trim().split(/\r?\n/)[0]?.slice(0, 80) : '') ||
-      'New Session';
+    const firstUserTurn = this.store.transcript.turns.find(
+      t => t.user && (t.user.text.trim().length > 0 || t.user.attachments.length > 0),
+    );
+    const firstUserText = firstUserTurn?.user?.text.trim()
+      ? firstUserTurn.user.text.trim().split(/\r?\n/)[0]?.slice(0, 80)
+      : firstUserTurn?.user && firstUserTurn.user.attachments.length > 0
+        ? ATTACHED_MEDIA_PLACEHOLDER
+        : '';
+    const title = state.sessionTitle || firstUserText || 'New Session';
     const preservedTodoState =
       this.#preservedAnchorTodoState?.sessionId === expectedSid &&
       this.#preservedAnchorTodoState.todoState.toolCallCount >=

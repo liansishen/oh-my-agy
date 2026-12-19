@@ -1011,6 +1011,18 @@ describe("src/acp/protocol.ts tool_call 状态、exit_code 与辅助函数", () 
       }),
     ).toBe("const x = 1;");
     expect(
+      extractContentText({
+        type: "resource",
+        resource: { uri: "file:///doc.pdf", mimeType: "application/pdf", blob: "AQID" },
+      }),
+    ).toBe("[resource: application/pdf]");
+    expect(
+      extractContentText({
+        type: "resource",
+        resource: { uri: "file:///blob.bin", blob: "AQID" },
+      }),
+    ).toBe("[resource: file:///blob.bin]");
+    expect(
       extractNoticeText({
         sessionUpdate: "compaction_update",
         message: "Compacting context...",

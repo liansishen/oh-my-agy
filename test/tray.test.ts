@@ -2055,4 +2055,57 @@ describe('ComposerView working phase intent & AppController Fleet Tray integrati
       watcher.dispose();
     }
   });
+
+  test('SubagentActivityWatcher formats multimodal read_file DocumentOptions, SpreadsheetOptions, and Video/AudioOptions summaries', async () => {
+    const tmp = makeTempDir('oma-watcher-multimodal-');
+    const brainDir = join(tmp, 'brain');
+    const convId = 'conv-multimodal-1';
+    const logsDir = join(brainDir, convId, '.system_generated', 'logs');
+    mkdirSync(logsDir, { recursive: true });
+    const filePath = join(logsDir, 'transcript.jsonl');
+
+    const lines = [
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-19T07:00:00Z',
+        tool_calls: [
+          {
+            name: 'read_file',
+            args: { Path: '/repo/spec.pdf', DocumentOptions: { StartPage: 2, EndPage: 5 } },
+          },
+          {
+            name: 'read_file',
+            args: { Path: '/repo/budget.xlsx', SpreadsheetOptions: { SheetIndex: 2, VisibleCells: 'A1:D10' } },
+          },
+          {
+            name: 'read_file',
+            args: { Path: '/repo/demo.mp4', VideoOptions: { StartTime: 30_000, EndTime: 90_000 } },
+          },
+          {
+            name: 'read_file',
+            args: { Path: '/repo/call.wav', AudioOptions: { StartTime: 5_000 } },
+          },
+        ],
+      }),
+    ];
+    writeFileSync(filePath, `${lines.join('\n')}\n`, 'utf8');
+
+    const watcher = new SubagentActivityWatcher({
+      pathOpts: { baseBrainDir: brainDir },
+      onChange: () => {},
+    });
+    try {
+      watcher.syncTargets([{ conversationId: convId, active: true }], []);
+      await watcher.refreshNow();
+      const subjects = watcher.getSnapshot(convId)?.spans.map(s => s.subject);
+      expect(subjects).toEqual([
+        'spec.pdf (p.2-5)',
+        'budget.xlsx (sheet 2 A1:D10)',
+        'demo.mp4 (0:30-1:30)',
+        'call.wav (0:05+)',
+      ]);
+    } finally {
+      watcher.dispose();
+    }
+  });
 });

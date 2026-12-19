@@ -361,4 +361,48 @@ describe('Controller dynamic OSC terminal title & local /rename', () => {
 
     await ctx.shutdown();
   });
+
+  test('syncs conversation title onto OSC 7501 reports and honors AGY_CLI_OSC7501_MESSAGES=brief', async () => {
+    const capture = createTitleCaptureHost();
+    const ctx = await createTestController({
+      host: capture.base,
+      newSessionId: n => `sess-osc7501-${n}`,
+    });
+
+    await ctx.boot();
+    expect(capture.base.osc7501).toContain('state=idle');
+    expect(capture.base.osc7501.some(s => s.includes('title=oma'))).toBe(false);
+
+    ctx.acp.sendUpdate('sess-osc7501-1', {
+      sessionUpdate: 'session_info_update',
+      title: 'Fix Auth Flow',
+    });
+    await waitFor(() => capture.base.osc7501.includes('state=idle:title=Fix Auth Flow'));
+
+    await ctx.controller.submitInput('/rename Custom Focus');
+    await waitFor(() => capture.base.osc7501.includes('state=idle:title=Custom Focus'));
+
+    await ctx.controller.submitInput('/new');
+    await waitFor(() => ctx.controller.store.getState().sessionId === 'sess-osc7501-2');
+    expect(capture.base.osc7501[capture.base.osc7501.length - 1]).toBe('state=idle');
+    await ctx.shutdown();
+
+    const briefCapture = createTitleCaptureHost();
+    const briefCtx = await createTestController({
+      host: briefCapture.base,
+      newSessionId: 'sess-osc7501-brief',
+      controllerOptions: {
+        env: { AGY_CLI_OSC7501_MESSAGES: 'brief' },
+      },
+    });
+    await briefCtx.boot();
+    briefCtx.acp.sendUpdate('sess-osc7501-brief', {
+      sessionUpdate: 'session_info_update',
+      title: 'Secret Title',
+    });
+    await waitFor(() => briefCtx.controller.store.getState().sessionTitle === 'Secret Title');
+    expect(briefCapture.oscTitles).toContain('Secret Title');
+    expect(briefCapture.base.osc7501.some(s => s.includes('title='))).toBe(false);
+    await briefCtx.shutdown();
+  });
 });

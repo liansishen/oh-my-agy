@@ -32,7 +32,9 @@ export function encodeOsc94(state: Osc94State, progress = 0): string {
 
 /**
  * Resolves whether OSC 9;4 attention indicators should be enabled for the current terminal.
- * `AGY_CLI_OSC94=on|off` overrides auto-detection (matching `agy 1.5.28`).
+ * `AGY_CLI_OSC94=on|off` overrides auto-detection (matching `agy 1.5.28` / `1.6.1`).
+ * Enabled inside `tmux` by default (including SSH sessions from a local `tmux` pane),
+ * while remaining disabled inside GNU Screen (`STY`).
  */
 export function resolveOsc94Enabled(
   env: Readonly<Record<string, string | undefined>> = process.env,
@@ -44,8 +46,11 @@ export function resolveOsc94Enabled(
   if (override === 'off' || override === 'false' || override === '0') {
     return false;
   }
-  if (env['TMUX'] || env['STY']) {
+  if (env['STY']) {
     return false;
+  }
+  if (env['TMUX']) {
+    return true;
   }
   if (
     env['WT_SESSION'] ||
@@ -68,15 +73,30 @@ export function resolveOsc94Enabled(
   );
 }
 
+/**
+ * Returns true when `AGY_CLI_OSC7501_MESSAGES=brief` requests omitting titles
+ * from OSC 7501 status reports (matching `agy 1.6.1`).
+ */
+export function resolveOsc7501Brief(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): boolean {
+  return env['AGY_CLI_OSC7501_MESSAGES']?.trim().toLowerCase() === 'brief';
+}
+
 export type OscBlockedKind = 'permission' | 'question' | 'auth' | (string & {});
 
 export type Osc7501Status =
-  | { readonly state: 'idle' }
-  | { readonly state: 'working' }
-  | { readonly state: 'blocked'; readonly kind: OscBlockedKind }
-  | { readonly state: 'done' }
-  | { readonly state: 'error' }
+  | { readonly state: 'idle'; readonly title?: string }
+  | { readonly state: 'working'; readonly title?: string }
+  | { readonly state: 'blocked'; readonly kind: OscBlockedKind; readonly title?: string }
+  | { readonly state: 'done'; readonly title?: string }
+  | { readonly state: 'error'; readonly title?: string }
   | { readonly state: 'clear' };
+
+const OSC7501_MAX_TITLE_CHARS = 120;
+const ANSI_OSC_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
+const ANSI_CSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
+const ANSI_ESC_TWO_BYTE_RE = /\x1b[@-Z\\-_]/g;
 
 /**
  * Strips control characters and OSC 7501 delimiter characters (`:` / `;`) from
@@ -87,48 +107,75 @@ function sanitizeOscToken(value: string): string {
 }
 
 /**
+ * Sanitizes a conversation title for OSC 7501 `title=<value>`: removes ANSI
+ * escape sequences, C0/DEL/C1 controls, and Unicode format/BiDi chars, replaces
+ * `:` / `;` delimiters with spaces, collapses whitespace, and caps length.
+ */
+export function sanitizeOsc7501Title(title: string | null | undefined): string {
+  if (!title) return '';
+  const cleaned = title
+    .replace(ANSI_OSC_RE, '')
+    .replace(ANSI_CSI_RE, '')
+    .replace(ANSI_ESC_TWO_BYTE_RE, '')
+    .replace(/[\x00-\x1f\x7f-\x9f]/g, '')
+    .replace(/\p{Cf}/gu, '')
+    .replace(/[:;]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (cleaned.length <= OSC7501_MAX_TITLE_CHARS) {
+    return cleaned;
+  }
+  return cleaned.slice(0, OSC7501_MAX_TITLE_CHARS).trimEnd();
+}
+
+/**
  * Encodes an OSC 7501 agent status sequence terminated by ST (`ESC \`).
  *
  * Key-value pairs are strictly separated by colons (`:`), e.g.
- * `\x1b]7501;state=blocked:kind=permission\x1b\\`.
+ * `\x1b]7501;state=blocked:kind=permission:title=Fix Auth\x1b\\`.
  */
 export function encodeOsc7501(status: Osc7501Status): string {
+  if (status.state === 'clear') {
+    return `${ESC}]7501;state=clear${ST}`;
+  }
+  const safeTitle = sanitizeOsc7501Title(status.title);
+  const titleSuffix = safeTitle.length > 0 ? `:title=${safeTitle}` : '';
   switch (status.state) {
     case 'idle':
-      return `${ESC}]7501;state=idle${ST}`;
+      return `${ESC}]7501;state=idle${titleSuffix}${ST}`;
     case 'working':
-      return `${ESC}]7501;state=working${ST}`;
+      return `${ESC}]7501;state=working${titleSuffix}${ST}`;
     case 'blocked': {
       const kind = sanitizeOscToken(status.kind) || 'permission';
-      return `${ESC}]7501;state=blocked:kind=${kind}${ST}`;
+      return `${ESC}]7501;state=blocked:kind=${kind}${titleSuffix}${ST}`;
     }
     case 'done':
-      return `${ESC}]7501;state=done${ST}`;
+      return `${ESC}]7501;state=done${titleSuffix}${ST}`;
     case 'error':
-      return `${ESC}]7501;state=error${ST}`;
-    case 'clear':
-      return `${ESC}]7501;state=clear${ST}`;
+      return `${ESC}]7501;state=error${titleSuffix}${ST}`;
   }
 }
 
-export function encodeOsc7501Idle(): string {
-  return encodeOsc7501({ state: 'idle' });
+export function encodeOsc7501Idle(title?: string): string {
+  return encodeOsc7501(title !== undefined ? { state: 'idle', title } : { state: 'idle' });
 }
 
-export function encodeOsc7501Working(): string {
-  return encodeOsc7501({ state: 'working' });
+export function encodeOsc7501Working(title?: string): string {
+  return encodeOsc7501(title !== undefined ? { state: 'working', title } : { state: 'working' });
 }
 
-export function encodeOsc7501Blocked(kind: OscBlockedKind = 'permission'): string {
-  return encodeOsc7501({ state: 'blocked', kind });
+export function encodeOsc7501Blocked(kind: OscBlockedKind = 'permission', title?: string): string {
+  return encodeOsc7501(
+    title !== undefined ? { state: 'blocked', kind, title } : { state: 'blocked', kind },
+  );
 }
 
-export function encodeOsc7501Done(): string {
-  return encodeOsc7501({ state: 'done' });
+export function encodeOsc7501Done(title?: string): string {
+  return encodeOsc7501(title !== undefined ? { state: 'done', title } : { state: 'done' });
 }
 
-export function encodeOsc7501Error(): string {
-  return encodeOsc7501({ state: 'error' });
+export function encodeOsc7501Error(title?: string): string {
+  return encodeOsc7501(title !== undefined ? { state: 'error', title } : { state: 'error' });
 }
 
 export function encodeOsc7501Clear(): string {
@@ -226,6 +273,10 @@ const DEFAULT_CURSOR_REASSERT_MIN_INTERVAL_MS = 200;
 export interface OscWriterOptions {
   /** Enable OSC 7501 status reporting. Default `true`. */
   readonly osc7501?: boolean;
+  /** Omit `title` from OSC 7501 status reports (`AGY_CLI_OSC7501_MESSAGES=brief`). Default `false`. */
+  readonly osc7501Brief?: boolean;
+  /** Initial conversation title included in OSC 7501 reports without emitting on construction. */
+  readonly conversationTitle?: string | null;
   /** Enable OSC 9;4 attention progress indicators. Default `false` (enable via `resolveOsc94Enabled()`). */
   readonly osc94?: boolean;
   /** Enable OSC 1337 reopen anchor reporting. Default `true`. */
@@ -245,6 +296,7 @@ export interface OscWriterOptions {
 export class OscWriter {
   readonly #output: TermOutput;
   readonly #osc7501: boolean;
+  readonly #osc7501Brief: boolean;
   readonly #osc94: boolean;
   readonly #reopenAnchor: boolean;
   readonly #osc7: boolean;
@@ -253,20 +305,63 @@ export class OscWriter {
   #osc94Active = false;
   #cursorHiddenDesired = false;
   #lastCursorHideAt = -Infinity;
+  #conversationTitle: string | undefined;
+  #lastOsc7501Status: Osc7501Status | undefined;
 
   constructor(output: TermOutput, options: OscWriterOptions = {}) {
     this.#output = output;
     this.#osc7501 = options.osc7501 ?? true;
+    this.#osc7501Brief = options.osc7501Brief ?? false;
     this.#osc94 = options.osc94 ?? false;
     this.#reopenAnchor = options.reopenAnchor ?? true;
     this.#osc7 = options.osc7 ?? true;
     this.#hostname = options.hostname;
     this.#now = options.now ?? (() => Date.now());
+    this.#conversationTitle = sanitizeOsc7501Title(options.conversationTitle) || undefined;
   }
 
   /** Whether native terminal cursor suppression (`\x1b[?25l`) is currently armed. */
   get cursorHidden(): boolean {
     return this.#cursorHiddenDesired;
+  }
+
+  /** Current sanitized conversation title attached to OSC 7501 reports. */
+  get conversationTitle(): string | undefined {
+    return this.#conversationTitle;
+  }
+
+  #withEffectiveTitle(status: Osc7501Status): Osc7501Status {
+    if (status.state === 'clear' || this.#osc7501Brief) {
+      if (status.state === 'blocked') {
+        return { state: 'blocked', kind: status.kind };
+      }
+      return { state: status.state };
+    }
+    const effectiveTitle = status.title ?? this.#conversationTitle;
+    if (effectiveTitle === undefined) {
+      return status;
+    }
+    if (status.state === 'blocked') {
+      return { state: 'blocked', kind: status.kind, title: effectiveTitle };
+    }
+    return { state: status.state, title: effectiveTitle };
+  }
+
+  setConversationTitle(title: string | null | undefined): boolean {
+    const next = sanitizeOsc7501Title(title) || undefined;
+    if (next === this.#conversationTitle) {
+      return false;
+    }
+    this.#conversationTitle = next;
+    if (
+      this.#osc7501 &&
+      !this.#osc7501Brief &&
+      this.#lastOsc7501Status &&
+      this.#lastOsc7501Status.state !== 'clear'
+    ) {
+      return this.#emit(encodeOsc7501(this.#withEffectiveTitle(this.#lastOsc7501Status)));
+    }
+    return false;
   }
 
   #emit(sequence: string): boolean {
@@ -298,7 +393,10 @@ export class OscWriter {
   }
 
   setStatus(status: Osc7501Status): boolean {
-    const emitted7501 = this.#osc7501 ? this.#emit(encodeOsc7501(status)) : false;
+    this.#lastOsc7501Status = status.state === 'clear' ? undefined : status;
+    const emitted7501 = this.#osc7501
+      ? this.#emit(encodeOsc7501(this.#withEffectiveTitle(status)))
+      : false;
     const emitted94 = this.#emitOsc94ForStatus(status);
     return emitted7501 || emitted94;
   }

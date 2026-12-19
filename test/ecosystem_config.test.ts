@@ -1914,5 +1914,6 @@ describe('Usage quota parsing & fetching (agy -p /usage)', () => {
     expect(() => getAgySettingsPath({ path: '/tmp/remote-control.json' })).toThrow();
     expect(() => getAgySettingsPath({ path: '/tmp/remote_control_state.json' })).toThrow();
     expect(() => getAgySettingsPath({ path: '/tmp/remote-control/creds.json' })).toThrow();
+    expect(() => getAgySettingsPath({ path: '/tmp/remote_auth.json' })).toThrow();
   });
 });

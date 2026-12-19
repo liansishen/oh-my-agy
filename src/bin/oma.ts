@@ -32,7 +32,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
     throw err;
   }
 
-  if (cli.version) {
+  if (cli.version && !cli.help) {
     process.stdout.write(`${formatVersionText()}\n`);
     return 0;
   }

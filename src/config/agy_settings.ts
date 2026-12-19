@@ -178,6 +178,7 @@ const FORBIDDEN_CREDENTIAL_FILENAMES = new Set([
   'jetski-standalone-oauth-token',
   'credentials.json',
   'auth.json',
+  'remote_auth.json',
   'tokens.json',
 ]);
 
