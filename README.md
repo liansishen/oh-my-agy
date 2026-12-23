@@ -116,4 +116,4 @@ tern plugin install .\plugins\oma-reopen
 
 ## License
 
-[MIT](LICENSE)
+[MITNC-1.0](LICENSE) (`LicenseRef-MITNC-1.0`)
