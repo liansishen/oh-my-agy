@@ -50,6 +50,7 @@ import {
   formatFullLocalTime,
   formatTurnTime,
   LONG_RUNNING_TOOL_THRESHOLD_MS,
+  parseSubagentEntries,
   TranscriptStore,
 } from '../src/state/transcript';
 import {
@@ -3963,5 +3964,96 @@ describe('QueuedMessages & Transcript steer primitives', () => {
       mode: 'accept-edits',
       trigger: { type: 'default_fallback' },
     });
+  });
+
+  test('agy 1.6.1: replays binary resource user_message_chunk, labels media-only previews, and sanitizes subagent/approval BiDi & control chars', () => {
+    const transcript = new TranscriptStore();
+    transcript.applySessionUpdate(
+      {
+        sessionUpdate: 'user_message_chunk',
+        content: {
+          type: 'resource',
+          resource: {
+            uri: 'file:///report.pdf',
+            mimeType: 'application/pdf',
+            blob: 'AQID',
+          },
+        },
+      },
+      { isReplaying: true },
+    );
+    expect(transcript.turns).toHaveLength(1);
+    expect(transcript.turns[0]?.user?.text).toBe('[resource: application/pdf]');
+
+    const previewTranscript = new TranscriptStore();
+    previewTranscript.beginUserTurn('', [
+      {
+        id: 'img-1',
+        kind: 'image',
+        name: 'shot.png',
+        mime: 'image/png',
+        base64Data: 'AAAA',
+      },
+    ]);
+    expect(previewTranscript.getPreviewMessages()).toEqual([
+      { role: 'user', text: '(attached media)' },
+    ]);
+
+    const dirtySubagent = {
+      toolCallId: 'tc-sub-bidi',
+      acpStatus: 'in_progress' as const,
+      status: 'running' as const,
+      rawName: 'invoke_subagent',
+      displayName: 'task',
+      targetKind: 'text' as const,
+      title: 'invoke_subagent',
+      rawInput: {
+        TypeName: 'res\u202eearch\x1b[31m',
+        Role: 'Code\u200b Researcher\nBot',
+        Prompt: 'Inspect',
+      },
+      outputText: '',
+      diffs: [],
+      locations: [],
+      startedAt: 1000,
+      eventSeq: 1,
+      collapsed: false,
+      awaitingPermission: false,
+      cancelled: false,
+    };
+    const subEntries = parseSubagentEntries(dirtySubagent);
+    expect(subEntries[0]?.name).toBe('Code ResearcherBot');
+    expect(subEntries[0]?.agentType).toBe('research');
+
+    const dirtySwarm = {
+      ...dirtySubagent,
+      toolCallId: 'tc-swarm-bidi',
+      rawName: 'swarm',
+      title: 'swarm',
+      rawInput: {
+        action: 'add',
+        name: 'wor\u202eker\x07-1',
+        brief: 'Run',
+      },
+    };
+    expect(parseSubagentEntries(dirtySwarm)[0]?.name).toBe('worker-1');
+
+    const queue = new ApprovalQueue();
+    const mapped = queue.enqueue(
+      'req-bidi',
+      {
+        sessionId: 's1',
+        toolCall: {
+          toolCallId: 'tc-bidi',
+          title: 'edit\u202e\x1b[31m file.ts\n',
+        },
+        options: [{ optionId: 'ok', name: 'Allow', kind: 'allow_once' }],
+      },
+      () => {},
+    );
+    expect(mapped.autoAllowed).toBe(false);
+    if (!mapped.autoAllowed) {
+      expect(mapped.item.mapped.ask.text).toBe('Allow edit file.ts?');
+    }
   });
 });

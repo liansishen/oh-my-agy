@@ -35,6 +35,102 @@ export interface EcosystemCliOptions {
 
 const DEFAULT_EXEC_TIMEOUT_MS = 10_000;
 
+interface PipeTextReader {
+  readonly promise: Promise<string>;
+  readonly getPartial: () => string;
+  readonly cancel: () => void;
+}
+
+function readPipeText(
+  stream: ReadableStream<Uint8Array> | number | null | undefined,
+): PipeTextReader {
+  if (!stream || typeof stream === 'number') {
+    return {
+      promise: Promise.resolve(''),
+      getPartial: () => '',
+      cancel: () => {},
+    };
+  }
+
+  const reader = stream.getReader();
+  const decoder = new TextDecoder('utf-8', { fatal: false });
+  let text = '';
+  let cancelled = false;
+  let settled = false;
+
+  const promise = (async (): Promise<string> => {
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (value) {
+          text += decoder.decode(value, { stream: true });
+        }
+      }
+      text += decoder.decode();
+      return text;
+    } catch {
+      text += decoder.decode();
+      return text;
+    } finally {
+      settled = true;
+      try {
+        reader.releaseLock();
+      } catch {
+        // already released
+      }
+    }
+  })();
+
+  return {
+    promise,
+    getPartial: () => text,
+    cancel: () => {
+      if (cancelled || settled) return;
+      cancelled = true;
+      void reader.cancel().catch(() => {});
+    },
+  };
+}
+
+function terminateSubprocessTree(proc: ReturnType<typeof Bun.spawn>): void {
+  if (process.platform === 'win32' && typeof proc.pid === 'number' && proc.pid > 0) {
+    // Run `taskkill /T` before `proc.kill()` so parent-child linkage remains intact
+    // while terminating outer launchers and any orphaned/suspended descendants.
+    try {
+      const killer = Bun.spawn(['taskkill', '/PID', String(proc.pid), '/T', '/F'], {
+        stdin: 'ignore',
+        stdout: 'ignore',
+        stderr: 'ignore',
+        windowsHide: true,
+      });
+      killer.unref();
+      void killer.exited
+        .catch(() => {})
+        .finally(() => {
+          try {
+            proc.kill();
+          } catch {
+            // already exited
+          }
+        });
+      return;
+    } catch {
+      // fall back to direct kill if taskkill fails to spawn
+    }
+  }
+
+  try {
+    proc.kill('SIGKILL');
+  } catch {
+    try {
+      proc.kill();
+    } catch {
+      // already exited
+    }
+  }
+}
+
 export async function defaultExecCommand(
   cmd: readonly string[],
   options: ExecCommandOptions = {},
@@ -52,54 +148,68 @@ export async function defaultExecCommand(
       stdin: 'ignore',
       stdout: 'pipe',
       stderr: 'pipe',
+      windowsHide: true,
     });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     return { exitCode: 127, stdout: '', stderr: message };
   }
 
-  let timedOut = false;
-  const timer =
-    timeoutMs > 0
-      ? setTimeout(() => {
-          timedOut = true;
-          try {
-            proc.kill();
-          } catch {
-            // already exited
-          }
-        }, timeoutMs)
-      : undefined;
+  const stdoutReader = readPipeText(proc.stdout);
+  const stderrReader = readPipeText(proc.stderr);
+  const exitedPromise = proc.exited.catch(() => -1);
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
 
   try {
-    const stdoutPromise =
-      proc.stdout && typeof proc.stdout !== 'number'
-        ? new Response(proc.stdout).text()
-        : Promise.resolve('');
-    const stderrPromise =
-      proc.stderr && typeof proc.stderr !== 'number'
-        ? new Response(proc.stderr).text()
-        : Promise.resolve('');
+    const completionPromise = Promise.all([
+      exitedPromise,
+      stdoutReader.promise,
+      stderrReader.promise,
+    ]).then(([exitCode, stdout, stderr]) => ({
+      timedOut: false as const,
+      exitCode,
+      stdout,
+      stderr,
+    }));
 
-    const [exitCode, stdout, stderr] = await Promise.all([
-      proc.exited,
-      stdoutPromise,
-      stderrPromise,
-    ]);
+    const outcome =
+      timeoutMs > 0
+        ? await Promise.race([
+            completionPromise,
+            new Promise<{ readonly timedOut: true }>((resolve) => {
+              timer = setTimeout(() => resolve({ timedOut: true }), timeoutMs);
+            }),
+          ])
+        : await completionPromise;
 
-    if (timedOut) {
+    if (outcome.timedOut) {
+      stdoutReader.cancel();
+      stderrReader.cancel();
+      terminateSubprocessTree(proc);
+      try {
+        proc.unref();
+      } catch {
+        // ignore if already exited
+      }
+      const partialStdout = stdoutReader.getPartial();
+      const partialStderr = stderrReader.getPartial();
       return {
         exitCode: 124,
-        stdout,
-        stderr: stderr
-          ? `${stderr}\nCommand timed out after ${timeoutMs}ms`
+        stdout: partialStdout,
+        stderr: partialStderr
+          ? `${partialStderr}\nCommand timed out after ${timeoutMs}ms`
           : `Command timed out after ${timeoutMs}ms`,
       };
     }
 
-    return { exitCode, stdout, stderr };
+    return {
+      exitCode: outcome.exitCode,
+      stdout: outcome.stdout,
+      stderr: outcome.stderr,
+    };
   } finally {
-    if (timer) clearTimeout(timer);
+    if (timer !== undefined) clearTimeout(timer);
   }
 }
 
@@ -155,6 +265,33 @@ function stripAnsi(text: string): string {
   return sanitizeCliText(text);
 }
 
+/**
+ * Validates that an MCP server name does not contain path separators,
+ * traversal segments, or control/Unicode format characters.
+ */
+export function isSafeMcpServerName(name: string): boolean {
+  const trimmed = name.trim();
+  if (!trimmed) return false;
+  if (UNSAFE_URL_CONTROL_RE.test(name)) return false;
+  if (trimmed.includes('/') || trimmed.includes('\\')) return false;
+  if (trimmed === '.' || trimmed === '..' || trimmed.includes('..')) return false;
+  return true;
+}
+
+function validateMcpServerNameFailure(rawName: string): EcosystemActionResult | null {
+  if (isSafeMcpServerName(rawName)) {
+    return null;
+  }
+  const error = `Invalid MCP server name "${rawName.trim()}": path separators, traversal segments, and control characters are not allowed`;
+  return {
+    ok: false,
+    exitCode: 1,
+    stdout: '',
+    stderr: error,
+    error,
+  };
+}
+
 // ---------------------------------------------------------------------------
 // MCP Servers (`agy mcp list/enable/disable/add/remove`)
 // ---------------------------------------------------------------------------
@@ -201,7 +338,7 @@ function inferTransportFromTarget(target?: string): 'stdio' | 'http' | undefined
 
 function normalizeMcpObject(nameFallback: string, obj: Record<string, unknown>): McpServerItem | null {
   const rawName = typeof obj['name'] === 'string' && obj['name'].trim() ? obj['name'].trim() : nameFallback;
-  if (!rawName) return null;
+  if (!rawName || !isSafeMcpServerName(rawName)) return null;
 
   const rawStatusStr = typeof obj['status'] === 'string' ? obj['status'].trim() : '';
   const rawDetailStr =
@@ -329,7 +466,7 @@ export function parseMcpListOutput(stdout: string): McpServerItem[] {
 
     // Pattern A: `name (disabled) - cmd` or `name [enabled]: cmd`
     const annotatedMatch =
-      /^([A-Za-z0-9._/@-]+)\s*(?:\(([^)]+)\)|\[([^\]]+)\])?\s*(?:[:—–-]\s*(.*))?$/.exec(
+      /^([A-Za-z0-9._@-]+)\s*(?:\(([^)]+)\)|\[([^\]]+)\])?\s*(?:[:—–-]\s*(.*))?$/.exec(
         rest,
       );
     // Pattern B: multi-space tabular columns `name   stdio   enabled   npx ...`
@@ -387,7 +524,7 @@ export function parseMcpListOutput(stdout: string): McpServerItem[] {
       }
     }
 
-    if (!name || seen.has(name)) continue;
+    if (!name || !isSafeMcpServerName(name) || seen.has(name)) continue;
     seen.add(name);
 
     if (/\bdisabled\s+by\s+admin\b/i.test(detail)) {
@@ -458,6 +595,10 @@ export async function setMcpServerEnabled(
       error: 'MCP server name is required',
     };
   }
+  const invalidName = validateMcpServerNameFailure(name);
+  if (invalidName) {
+    return invalidName;
+  }
   const exec = options.execCommand ?? defaultExecCommand;
   const bin = resolveBin(agyBin);
   const sub = enabled ? 'enable' : 'disable';
@@ -489,6 +630,10 @@ export async function addMcpServer(
   if (!name || !commandOrUrl) {
     const error = 'MCP server name and commandOrUrl are required';
     return { ok: false, exitCode: 1, stdout: '', stderr: error, error };
+  }
+  const invalidName = validateMcpServerNameFailure(input.name);
+  if (invalidName) {
+    return invalidName;
   }
 
   const bin = resolveBin(agyBin);
@@ -563,6 +708,10 @@ export async function removeMcpServer(
       error: 'MCP server name is required',
     };
   }
+  const invalidName = validateMcpServerNameFailure(name);
+  if (invalidName) {
+    return invalidName;
+  }
   const exec = options.execCommand ?? defaultExecCommand;
   const bin = resolveBin(agyBin);
   const res = await exec([bin, 'mcp', 'remove', trimmedName], {
@@ -592,6 +741,7 @@ export interface PluginItem {
   readonly version?: string;
   readonly description?: string;
   readonly enabled: boolean;
+  readonly needsReview?: boolean;
   readonly source?: string;
   readonly path?: string;
 }
@@ -614,13 +764,18 @@ function normalizePluginEntry(entry: unknown, fallbackName = ''): PluginItem | n
     fallbackName;
   if (!name) return null;
 
-  let enabled = true;
+  const needsReview =
+    rec['needsReview'] === true ||
+    rec['needs_review'] === true ||
+    (typeof rec['status'] === 'string' && /\bneeds[\s_-]*review\b/i.test(rec['status']));
+
+  let enabled = !needsReview;
   if (typeof rec['enabled'] === 'boolean') {
     enabled = rec['enabled'];
   } else if (typeof rec['disabled'] === 'boolean') {
     enabled = !rec['disabled'];
   } else if (typeof rec['status'] === 'string') {
-    enabled = !/disabled|off|inactive/i.test(rec['status']);
+    enabled = !/disabled|off|inactive|needs[\s_-]*review/i.test(rec['status']);
   }
 
   const version = typeof rec['version'] === 'string' ? rec['version'].trim() || undefined : undefined;
@@ -639,7 +794,15 @@ function normalizePluginEntry(entry: unknown, fallbackName = ''): PluginItem | n
         ? rec['dir'].trim() || undefined
         : undefined;
 
-  return { name, version, description, enabled, source, path };
+  return {
+    name,
+    version,
+    description,
+    enabled,
+    ...(needsReview ? { needsReview: true } : {}),
+    source,
+    path,
+  };
 }
 
 export function parsePluginsJsonOutput(stdout: string): PluginItem[] {
@@ -850,7 +1013,7 @@ export function parseAgentsOutput(stdout: string): AgentItem[] {
       }
     }
 
-    if (!name || seen.has(name)) continue;
+    if (!name || !isSafeMcpServerName(name) || seen.has(name)) continue;
     seen.add(name);
     agents.push({ name, description, source });
   }
@@ -927,7 +1090,7 @@ export interface FetchUsageQuotaResult {
 }
 
 const DEFAULT_USAGE_TIMEOUT_MS = 20_000;
-const DEFAULT_VERSION_PROBE_TIMEOUT_MS = 800;
+const DEFAULT_VERSION_PROBE_TIMEOUT_MS = 3_000;
 
 /**
  * Extracts a semver-like `agy` version string from `agy --version` stdout.

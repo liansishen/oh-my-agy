@@ -7,6 +7,7 @@ import type { AcpChildProcess, AcpSpawnFn } from '../src/acp/client';
 import { AcpRpcError } from '../src/acp/protocol';
 import { saveSessionPreview } from '../src/preview/store';
 import { getTranscriptPath } from '../src/state/session_metrics';
+import { main } from '../src/bin/oma';
 import {
   CliParseError,
   OMA_VERSION,
@@ -134,6 +135,28 @@ describe('parseCliArgs', () => {
     expect(parseCliArgs(['--help']).help).toBe(true);
     expect(parseCliArgs(['-h']).help).toBe(true);
     expect(formatVersionText()).toContain(`oma ${OMA_VERSION}`);
+  });
+
+  test('prints help instead of version when both --version and --help are passed', async () => {
+    const writes: string[] = [];
+    const origWrite = process.stdout.write.bind(process.stdout);
+    process.stdout.write = ((chunk: string | Uint8Array) => {
+      writes.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'));
+      return true;
+    }) as typeof process.stdout.write;
+    try {
+      const helpCode = await main(['--version', '--help', '--locale', 'en']);
+      expect(helpCode).toBe(0);
+      expect(writes.join('')).toContain('Usage: oma');
+      expect(writes.join('')).not.toContain(`oma ${OMA_VERSION}`);
+
+      writes.length = 0;
+      const verCode = await main(['--version']);
+      expect(verCode).toBe(0);
+      expect(writes.join('')).toContain(`oma ${OMA_VERSION}`);
+    } finally {
+      process.stdout.write = origWrite;
+    }
   });
 
   test('throws CliParseError on unknown flags or missing option values', () => {

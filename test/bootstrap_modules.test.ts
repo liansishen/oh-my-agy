@@ -57,7 +57,10 @@ import {
   encodeOsc7501Working,
   encodeOsc94,
   encodeReopenAnchor,
+  extractOsc7501PlainTextPreview,
+  resolveOsc7501Brief,
   resolveOsc94Enabled,
+  sanitizeOsc7501Title,
 } from '../src/termio/osc.ts';
 import { SafeTermOutput, type RawTermTarget } from '../src/termio/output.ts';
 
@@ -214,7 +217,10 @@ describe('OSC 7501 / OSC 1337 / OSC 7 encoding & OscWriter', () => {
     expect(resolveOsc94Enabled({ AGY_CLI_OSC94: 'on' })).toBe(true);
     expect(resolveOsc94Enabled({ AGY_CLI_OSC94: 'off', TERM_PROGRAM: 'ghostty' })).toBe(false);
     expect(resolveOsc94Enabled({ TERM_PROGRAM: 'ghostty' })).toBe(true);
-    expect(resolveOsc94Enabled({ TERM_PROGRAM: 'ghostty', TMUX: '/tmp/tmux' })).toBe(false);
+    expect(resolveOsc94Enabled({ TERM_PROGRAM: 'ghostty', TMUX: '/tmp/tmux' })).toBe(true);
+    expect(resolveOsc94Enabled({ TMUX: '/tmp/tmux' })).toBe(true);
+    expect(resolveOsc94Enabled({ TMUX: '/tmp/tmux', AGY_CLI_OSC94: 'off' })).toBe(false);
+    expect(resolveOsc94Enabled({ STY: '1234.pts-0', TERM_PROGRAM: 'ghostty' })).toBe(false);
     expect(resolveOsc94Enabled({ WT_SESSION: '1' })).toBe(true);
 
     const writes: string[] = [];
@@ -241,6 +247,133 @@ describe('OSC 7501 / OSC 1337 / OSC 7 encoding & OscWriter', () => {
       '\x1b]9;4;2;100\x1b\\',
       '\x1b]9;4;0;0\x1b\\',
     ]);
+  });
+
+  test('agy 1.6.1: OSC 7501 includes sanitized title on active states and honors AGY_CLI_OSC7501_MESSAGES=brief', () => {
+    expect(resolveOsc7501Brief({})).toBe(false);
+    expect(resolveOsc7501Brief({ AGY_CLI_OSC7501_MESSAGES: 'brief' })).toBe(true);
+    expect(resolveOsc7501Brief({ AGY_CLI_OSC7501_MESSAGES: ' BRIEF ' })).toBe(true);
+    expect(sanitizeOsc7501Title('Fix:Auth;\u202e\x1b[31m  Flow\nTest')).toBe('Fix Auth FlowTest');
+
+    expect(encodeOsc7501Idle('Fix Auth')).toBe('\x1b]7501;state=idle:title=Fix Auth\x1b\\');
+    expect(encodeOsc7501Working('Fix Auth')).toBe('\x1b]7501;state=working:title=Fix Auth\x1b\\');
+    expect(encodeOsc7501Blocked('permission', 'Fix:Auth')).toBe(
+      '\x1b]7501;state=blocked:kind=permission:title=Fix Auth\x1b\\',
+    );
+    expect(encodeOsc7501Done('Fix Auth')).toBe('\x1b]7501;state=done:title=Fix Auth\x1b\\');
+    expect(encodeOsc7501Error('Fix Auth')).toBe('\x1b]7501;state=error:title=Fix Auth\x1b\\');
+    expect(encodeOsc7501Clear()).toBe('\x1b]7501;state=clear\x1b\\');
+
+    const writes: string[] = [];
+    const safeOut = new SafeTermOutput({
+      write(data) {
+        writes.push(String(data));
+      },
+    });
+    const writer = createOscWriter(safeOut, {
+      osc7501: true,
+      osc94: false,
+      reopenAnchor: false,
+      osc7: false,
+    });
+
+    expect(writer.setStatusIdle()).toBe(true);
+    expect(writer.setConversationTitle('Session One')).toBe(true);
+    expect(writer.setConversationTitle('Session One')).toBe(false);
+    expect(writer.setStatusWorking()).toBe(true);
+    expect(writer.setStatusBlocked('question')).toBe(true);
+    expect(writer.setStatusDone()).toBe(true);
+    expect(writer.setStatusError()).toBe(true);
+    expect(writer.setStatusClear()).toBe(true);
+    expect(writer.setConversationTitle(null)).toBe(false);
+
+    expect(writes).toEqual([
+      '\x1b]7501;state=idle\x1b\\',
+      '\x1b]7501;state=idle:title=Session One\x1b\\',
+      '\x1b]7501;state=working:title=Session One\x1b\\',
+      '\x1b]7501;state=blocked:kind=question:title=Session One\x1b\\',
+      '\x1b]7501;state=done:title=Session One\x1b\\',
+      '\x1b]7501;state=error:title=Session One\x1b\\',
+      '\x1b]7501;state=clear\x1b\\',
+    ]);
+
+    const briefWrites: string[] = [];
+    const briefOut = new SafeTermOutput({
+      write(data) {
+        briefWrites.push(String(data));
+      },
+    });
+    const briefWriter = createOscWriter(briefOut, {
+      osc7501: true,
+      osc7501Brief: true,
+      conversationTitle: 'Hidden Title',
+      osc94: false,
+      reopenAnchor: false,
+      osc7: false,
+    });
+    expect(briefWriter.setStatusWorking()).toBe(true);
+    expect(briefWriter.setConversationTitle('Another Title')).toBe(false);
+    expect(briefWriter.setStatusDone()).toBe(true);
+    expect(briefWrites).toEqual([
+      '\x1b]7501;state=working\x1b\\',
+      '\x1b]7501;state=done\x1b\\',
+    ]);
+  });
+
+  test('agy 1.6.2: OSC 7501 emits first plain-text reply line without Markdown, code blocks, or escapes', () => {
+    const reply = [
+      '```ts',
+      'const ignored = true;',
+      '```',
+      '',
+      '---',
+      '> ## **Done**: check [report](https://example.com) and `oma` \x1b[32mOK\x1b[0m\u202e;',
+      'Second line ignored.',
+    ].join('\n');
+
+    expect(extractOsc7501PlainTextPreview(reply)).toBe('Done check report and oma OK');
+    expect(encodeOsc7501Done('Fix Auth', reply)).toBe(
+      '\x1b]7501;state=done:title=Fix Auth:msg=Done check report and oma OK\x1b\\',
+    );
+    expect(extractOsc7501PlainTextPreview('```js\nonly code\n```')).toBe('');
+
+    const writes: string[] = [];
+    const safeOut = new SafeTermOutput({
+      write(data) {
+        writes.push(String(data));
+      },
+    });
+    const writer = createOscWriter(safeOut, {
+      osc7501: true,
+      osc94: false,
+      reopenAnchor: false,
+      osc7: false,
+    });
+    expect(writer.setStatusDone('- All *tests* passed!')).toBe(true);
+    expect(writer.setConversationTitle('Release 0.5.5')).toBe(true);
+    expect(writes).toEqual([
+      '\x1b]7501;state=done:msg=All tests passed!\x1b\\',
+      '\x1b]7501;state=done:title=Release 0.5.5:msg=All tests passed!\x1b\\',
+    ]);
+
+    const briefWrites: string[] = [];
+    const briefWriter = createOscWriter(
+      new SafeTermOutput({
+        write(data) {
+          briefWrites.push(String(data));
+        },
+      }),
+      {
+        osc7501: true,
+        osc7501Brief: true,
+        conversationTitle: 'Hidden',
+        osc94: false,
+        reopenAnchor: false,
+        osc7: false,
+      },
+    );
+    expect(briefWriter.setStatusDone('Should be omitted')).toBe(true);
+    expect(briefWrites).toEqual(['\x1b]7501;state=done\x1b\\']);
   });
 });
 

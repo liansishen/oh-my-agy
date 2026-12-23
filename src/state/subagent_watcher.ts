@@ -188,6 +188,106 @@ function firstPositiveIntField(
   return undefined;
 }
 
+function firstNonNegativeIntField(
+  obj: Record<string, unknown> | null,
+  keys: readonly string[],
+): number | undefined {
+  if (!obj) return undefined;
+  for (const key of keys) {
+    const val = obj[key];
+    if (typeof val === 'number' && Number.isFinite(val) && val >= 0) {
+      return Math.trunc(val);
+    }
+    const decoded = stripQuotedArgString(val);
+    if (decoded && /^\d+$/.test(decoded)) {
+      const parsed = Number.parseInt(decoded, 10);
+      if (Number.isFinite(parsed) && parsed >= 0) {
+        return parsed;
+      }
+    }
+  }
+  return undefined;
+}
+
+function getNestedRecord(
+  obj: Record<string, unknown> | null,
+  keys: readonly string[],
+): Record<string, unknown> | null {
+  if (!obj) return null;
+  for (const key of keys) {
+    const val = obj[key];
+    if (isPlainObject(val)) return val;
+    if (typeof val === 'string') {
+      const parsed = parseArgsRecord(val);
+      if (parsed) return parsed;
+    }
+  }
+  return null;
+}
+
+function formatCompactMediaTime(ms: number): string {
+  const totalSec = Math.floor(Math.max(0, ms) / 1000);
+  const hours = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  if (hours > 0) {
+    return `${hours}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
+  return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
+function formatMultimodalReadDetail(args: Record<string, unknown> | null): string | undefined {
+  if (!args) return undefined;
+
+  const docOpts = getNestedRecord(args, ['DocumentOptions', 'documentOptions', 'document_options']);
+  if (docOpts) {
+    const startPage = firstPositiveIntField(docOpts, ['StartPage', 'startPage', 'start_page']);
+    const endPage = firstPositiveIntField(docOpts, ['EndPage', 'endPage', 'end_page']);
+    if (startPage !== undefined && endPage !== undefined) {
+      return `p.${startPage}-${endPage}`;
+    }
+    if (startPage !== undefined) {
+      return `p.${startPage}`;
+    }
+    if (endPage !== undefined) {
+      return `p.1-${endPage}`;
+    }
+  }
+
+  const sheetOpts = getNestedRecord(args, [
+    'SpreadsheetOptions',
+    'spreadsheetOptions',
+    'spreadsheet_options',
+  ]);
+  if (sheetOpts) {
+    const sheetIndex = firstPositiveIntField(sheetOpts, ['SheetIndex', 'sheetIndex', 'sheet_index']);
+    const cells = firstStringField(sheetOpts, ['VisibleCells', 'visibleCells', 'visible_cells']);
+    const parts: string[] = [];
+    if (sheetIndex !== undefined) parts.push(`sheet ${sheetIndex}`);
+    if (cells) parts.push(cells);
+    if (parts.length > 0) return parts.join(' ');
+  }
+
+  const mediaOpts =
+    getNestedRecord(args, ['VideoOptions', 'videoOptions', 'video_options']) ??
+    getNestedRecord(args, ['AudioOptions', 'audioOptions', 'audio_options']);
+  if (mediaOpts) {
+    const startMs = firstNonNegativeIntField(mediaOpts, ['StartTime', 'startTime', 'start_time']);
+    const endMs = firstNonNegativeIntField(mediaOpts, ['EndTime', 'endTime', 'end_time']);
+    if (startMs !== undefined && endMs !== undefined) {
+      return `${formatCompactMediaTime(startMs)}-${formatCompactMediaTime(endMs)}`;
+    }
+    if (startMs !== undefined) {
+      return `${formatCompactMediaTime(startMs)}+`;
+    }
+    if (endMs !== undefined) {
+      return `0:00-${formatCompactMediaTime(endMs)}`;
+    }
+  }
+
+  return undefined;
+}
+
 function pathBasename(rawPath: string): string {
   const trimmed = rawPath.trim();
   if (!trimmed) return '';
@@ -329,7 +429,8 @@ function formatToolCallEvent(
       } else if (startLine !== undefined) {
         subject = `${base}:${startLine}`;
       } else {
-        subject = base;
+        const multimodalDetail = formatMultimodalReadDetail(args);
+        subject = multimodalDetail ? `${base} (${multimodalDetail})` : base;
       }
       target = {
         kind: 'file',

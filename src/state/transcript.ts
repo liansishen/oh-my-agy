@@ -63,6 +63,23 @@ import {
 } from './todo';
 
 export const LONG_RUNNING_TOOL_THRESHOLD_MS = 10_000;
+export const ATTACHED_MEDIA_PLACEHOLDER = '(attached media)';
+const SUBAGENT_LABEL_OSC_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
+const SUBAGENT_LABEL_CSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
+const SUBAGENT_LABEL_ESC_RE = /\x1b[@-Z\\-_]/g;
+
+function sanitizeSubagentLabel(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  const cleaned = raw
+    .replace(SUBAGENT_LABEL_OSC_RE, '')
+    .replace(SUBAGENT_LABEL_CSI_RE, '')
+    .replace(SUBAGENT_LABEL_ESC_RE, '')
+    .replace(/[\x00-\x1f\x7f-\x9f]/g, '')
+    .replace(/\p{Cf}/gu, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned.length > 0 ? cleaned : undefined;
+}
 const MAX_PENDING_TODO_SNAPSHOTS = 32;
 const FALLBACK_FAILED_TODO_TEXT = 'Todo tool call failed.';
 const MUTATING_TODO_OPS = new Set<string>(['init', 'start', 'done', 'rm', 'drop', 'append']);
@@ -1433,24 +1450,27 @@ function extractInvokeSubagentDetails(tool: ToolCallItem): {
   readonly conversationId?: string;
 } {
   const inputRec = getToolInputRecord(tool);
-  const explicitName = firstUnquotedStringField(inputRec, ['Name', 'name']);
-  const role = firstUnquotedStringField(inputRec, ['Role', 'role']);
-  const typeName = firstUnquotedStringField(inputRec, [
-    'TypeName',
-    'typeName',
-    'type_name',
-    'subagent_type',
-    'subagentType',
-    'agent',
-    'subagent',
-  ]);
+  const explicitName = sanitizeSubagentLabel(firstUnquotedStringField(inputRec, ['Name', 'name']));
+  const role = sanitizeSubagentLabel(firstUnquotedStringField(inputRec, ['Role', 'role']));
+  const typeName = sanitizeSubagentLabel(
+    firstUnquotedStringField(inputRec, [
+      'TypeName',
+      'typeName',
+      'type_name',
+      'subagent_type',
+      'subagentType',
+      'agent',
+      'subagent',
+    ]),
+  );
   const strippedTitle = tool.title
     .trim()
     .replace(/^(?:(?:run|invoke|launch|spawn|call)\s+)?subagent\s*[:\-–—]?\s*/i, '')
     .trim();
+  const sanitizedTitle = sanitizeSubagentLabel(strippedTitle);
   const titleFallback =
-    strippedTitle.length > 0 && !GENERIC_SUBAGENT_TITLE_NAMES.has(strippedTitle.toLowerCase())
-      ? strippedTitle
+    sanitizedTitle && !GENERIC_SUBAGENT_TITLE_NAMES.has(sanitizedTitle.toLowerCase())
+      ? sanitizedTitle
       : undefined;
   const name = explicitName ?? role ?? typeName ?? titleFallback ?? 'subagent';
   const task = firstUnquotedStringField(inputRec, [
@@ -1791,7 +1811,7 @@ export function parseSubagentEntries(tool: ToolCallItem): SubagentEntry[] {
 
   if (isSwarm) {
     const action = firstStringField(inputRec, ['action']) ?? 'run';
-    const baseName = firstStringField(inputRec, ['name']) ?? 'swarm';
+    const baseName = sanitizeSubagentLabel(firstStringField(inputRec, ['name'])) ?? 'swarm';
     const brief = firstStringField(inputRec, ['brief', 'title']);
     const model = firstStringField(inputRec, ['model']);
     const workspace = firstStringField(inputRec, ['workspace']);
@@ -4610,8 +4630,12 @@ export class TranscriptStore {
     };
 
     for (const turn of recent) {
-      if (turn.user && turn.user.text.trim().length > 0) {
-        messages.push({ role: 'user', text: clip(turn.user.text) });
+      if (turn.user) {
+        if (turn.user.text.trim().length > 0) {
+          messages.push({ role: 'user', text: clip(turn.user.text) });
+        } else if (turn.user.attachments.length > 0) {
+          messages.push({ role: 'user', text: ATTACHED_MEDIA_PLACEHOLDER });
+        }
       }
       if (turn.assistantText.trim().length > 0) {
         messages.push({ role: 'assistant', text: clip(turn.assistantText) });

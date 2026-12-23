@@ -178,17 +178,23 @@ const FORBIDDEN_CREDENTIAL_FILENAMES = new Set([
   'jetski-standalone-oauth-token',
   'credentials.json',
   'auth.json',
+  'remote_auth.json',
   'tokens.json',
 ]);
 
 function assertSafeSettingsPath(filePath: string): void {
-  const base = basename(filePath.replace(/\\/g, '/')).toLowerCase();
+  const normalizedPath = filePath.replace(/\\/g, '/').toLowerCase();
+  const base = basename(normalizedPath);
   if (
     FORBIDDEN_CREDENTIAL_FILENAMES.has(base) ||
     base.includes('oauth') ||
     base.includes('keyring') ||
     base.includes('credential') ||
-    base.includes('token')
+    base.includes('token') ||
+    base.includes('remote-control') ||
+    base.includes('remote_control') ||
+    base.includes('remotecontrol') ||
+    /(?:^|\/)remote[-_]?control(?:\/|$)/.test(normalizedPath)
   ) {
     throw new Error(`Refusing to access credential-like file: ${filePath}`);
   }

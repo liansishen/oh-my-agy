@@ -308,6 +308,7 @@ export interface McpServerItem {
 export interface PluginItem {
   readonly name: string;
   readonly enabled: boolean;
+  readonly needsReview?: boolean;
   readonly version?: string;
   readonly description?: string;
   readonly source?: string;

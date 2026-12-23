@@ -165,7 +165,7 @@ function getLocalizedSettingsPages(locale: SupportedLocale): readonly SettingsPa
 function getModeFallbackOptions(locale: SupportedLocale): readonly PrefsOption[] {
   if (locale === 'zh-CN') {
     return [
-      { value: 'default', label: '默认 (Default)' },
+      { value: 'default', label: '询问确认 (Request review)' },
       { value: 'accept-edits', label: '自动应用编辑 (Accept edits)' },
       { value: 'auto', label: '全自动 (Auto)' },
       { value: 'plan', label: '规划模式 (Plan)' },
@@ -175,7 +175,7 @@ function getModeFallbackOptions(locale: SupportedLocale): readonly PrefsOption[]
 }
 
 const MODE_FALLBACK_OPTIONS: readonly PrefsOption[] = [
-  { value: 'default', label: 'Default' },
+  { value: 'default', label: 'Request review' },
   { value: 'accept-edits', label: 'Accept edits' },
   { value: 'auto', label: 'Auto' },
   { value: 'plan', label: 'Plan' },

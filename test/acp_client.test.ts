@@ -1011,6 +1011,18 @@ describe("src/acp/protocol.ts tool_call 状态、exit_code 与辅助函数", () 
       }),
     ).toBe("const x = 1;");
     expect(
+      extractContentText({
+        type: "resource",
+        resource: { uri: "file:///doc.pdf", mimeType: "application/pdf", blob: "AQID" },
+      }),
+    ).toBe("[resource: application/pdf]");
+    expect(
+      extractContentText({
+        type: "resource",
+        resource: { uri: "file:///blob.bin", blob: "AQID" },
+      }),
+    ).toBe("[resource: file:///blob.bin]");
+    expect(
       extractNoticeText({
         sessionUpdate: "compaction_update",
         message: "Compacting context...",
@@ -2095,6 +2107,71 @@ describe("src/acp/client.ts Mock ACP 端到端协议测试", () => {
     expect(resFallback.map((s) => s.sessionId)).toEqual(["s-repo-a"]);
     expect(listRequests[2]?.["cwd"]).toBe("/workspace/repo-a");
     expect(listRequests[3]?.["cwd"]).toBeUndefined();
+
+    await client.close({ timeoutMs: 50 });
+  });
+
+  test("agy 1.6.0: initialize additionalDirectories 与 turnUsage 能力检测", async () => {
+    let capMode: "camel_true" | "snake_true" | "false" | "omitted" = "camel_true";
+    const harness = createMockAcpHarness();
+    harness.onClientMessage((msg) => {
+      if (!("id" in msg) || !("method" in msg)) return;
+      if (msg.method === "initialize") {
+        const sessionCaps =
+          capMode === "camel_true"
+            ? { sessionCapabilities: { additionalDirectories: {} } }
+            : capMode === "snake_true"
+              ? { session_capabilities: { additional_directories: {} } }
+              : capMode === "false"
+                ? { sessionCapabilities: { additionalDirectories: false } }
+                : {};
+        const metaAntigravity =
+          capMode === "camel_true" || capMode === "snake_true"
+            ? { turnUsage: true }
+            : capMode === "false"
+              ? { turnUsage: false }
+              : {};
+        harness.sendFromServer({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            protocolVersion: 1,
+            agentInfo: { name: "Antigravity ACP Server", version: "1.6.0" },
+            agentCapabilities: {
+              loadSession: true,
+              ...sessionCaps,
+              _meta: {
+                antigravity: metaAntigravity,
+              },
+            },
+          },
+        });
+      }
+    });
+
+    const client = new AcpClient({ spawn: harness.spawn });
+    client.start();
+    expect(client.supportsAdditionalDirectories).toBe(false);
+    expect(client.supportsTurnUsage).toBe(false);
+
+    await client.initialize();
+    expect(client.supportsAdditionalDirectories).toBe(true);
+    expect(client.supportsTurnUsage).toBe(true);
+
+    capMode = "snake_true";
+    await client.initialize();
+    expect(client.supportsAdditionalDirectories).toBe(true);
+    expect(client.supportsTurnUsage).toBe(true);
+
+    capMode = "false";
+    await client.initialize();
+    expect(client.supportsAdditionalDirectories).toBe(false);
+    expect(client.supportsTurnUsage).toBe(false);
+
+    capMode = "omitted";
+    await client.initialize();
+    expect(client.supportsAdditionalDirectories).toBe(false);
+    expect(client.supportsTurnUsage).toBe(false);
 
     await client.close({ timeoutMs: 50 });
   });

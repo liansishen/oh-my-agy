@@ -272,6 +272,7 @@ async function runCommand(
       stdin: options.stdinText !== undefined ? 'pipe' : 'ignore',
       stdout: 'pipe',
       stderr: 'ignore',
+      windowsHide: true,
     });
   } catch {
     return { ok: false, stdout: new Uint8Array(0) };

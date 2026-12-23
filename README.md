@@ -33,7 +33,7 @@ curl -fsSL https://raw.githubusercontent.com/liansishen/oh-my-agy/main/scripts/i
 默认安装到 `~/.local/bin/oma`（以 `root` 运行且存在 `/usr/local/bin` 时自动创建 `/usr/local/bin/oma` 软链接）；若检测到 `tern`，自动安装 `oma-reopen` 插件。
 
 > **安装脚本可选环境变量**：
-> - `OMA_VERSION`：指定版本（如 `v0.5.4`，默认 `latest`）
+> - `OMA_VERSION`：指定版本（如 `v0.5.5`，默认 `latest`）
 > - `OMA_INSTALL_DIR`：自定义安装目录
 > - `OMA_SKIP_PLUGIN=1`：跳过自动安装 `oma-reopen` Tern 插件
 > - `OMA_REPO`：自定义 GitHub 仓库（默认 `liansishen/oh-my-agy`）
@@ -49,7 +49,7 @@ oma update --check
 
 # 强制重装或切换到指定版本
 oma update --force
-oma update --version v0.5.4
+oma update --version v0.5.5
 ```
 
 ## 核心特性
@@ -70,6 +70,7 @@ oma update --version v0.5.4
   - **原生 Plan Review 审阅面板与 `/artifact` 入口（`omp.overlay.planReview`）**：自动捕获单模型与 Orchestrator 在 `plan` 模式下完成落盘的计划制品并在回合结束时弹出审阅面板，内置左侧目录导航、Tern 原生 `<doc>` 双击原地编辑与划词边栏批注、分裂式 `Approve / Refine` 按钮（支持恢复进入 `plan` 前模式与切换执行模型）、`Save` 另存与 `Esc` 草稿保留，并可通过 `/artifact`（`/review`）随时重开或切换多份会话制品；
   - **增强粘贴（OSC 5522）、多模态附件与 `agy 1.5.26–1.5.31` ACP 对齐**：支持 OSC 5522 流式图片传输、跨平台（含 WSL/SSH）多格式剪贴板图片识别、大段粘贴折叠与附件加载胶囊；支持音频、视频与 PDF 多模态提示块；全面适配 `agy 1.5.26–1.5.31`（ACP HTTP MCP、`eagerMcpServers`、`oma_todo` 延迟调用兼容、`usageIndicators` 状态栏指标、按轮次 `messageId` 对话分叉与 `agy login` 认证切换、计数与纯说明配额组、本地 HTML `<agent-embed>` 渲染、`/git` `f:/-f:` 路径筛选、`/copy prompt` / `Alt+C`、自动压缩上限百分比对齐、多市场同名插件区分、服务端取消/中止轮次清理孤儿审批与提问卡片、`/usage` 账号资格验证链接与 CLI 输出净化、跨模型族服务端默认推理强度缓存，以及 Windows 双斜杠 `file://C:/` URI 标准化和 Diff hunk 行号统计修复）；
   - **`agy 1.5.32` 适配与 `Tern / omp` 界面 1:1 对齐（v0.5.4）**：权限模式仅保留在 Composer 顶部标签栏并展示 `Default` 模式；按真实 `512k` 上下文上限展示底部 Meter，并在 1:1 复刻 `omp` 的阈值/压缩/精简图标标记与 `×N` 压缩计数后缀，同时明确提示 `agy acp` 忽略 `AGY_CLI_AUTO_COMPACT_OVERRIDE` 的情况；适配 `agy 1.5.32`（ACP 自动压缩门控、会话列表按工作目录筛选、Admin 托管 MCP 只读策略、软链配置文件保留及登出状态清理）；将 `/jobs` 迁移为原生 Tern 页签布局，并将 `PlanReview` 与 `/git` 界面（中文视图页签、Commit 输入框聚焦排版与 Diff 忽略空白字符开关）与 `omp` 1:1 对齐；
+  - **`agy 1.6.0–1.6.2` 全面适配与启动性能优化（v0.5.5）**：移除启动期阻塞版本探测并加固子进程超时清理；适配 `agy 1.6.0`（`<agent-embed>` 本地路径与 URL 安全守卫、MCP 服务名校验、Remote Control 凭证保护与 ACP 能力协商）；适配 `agy 1.6.1`（`tmux` 默认启用 OSC 9;4、OSC 7501 携带标题与 `AGY_CLI_OSC7501_MESSAGES=brief`、纯媒体提示词回放、审批标签与认证净化、多模态 `read_file` 参数展示）；适配 `agy 1.6.2`（`<agent-embed>` 优先渲染同名 `.md` 伴生文件否则展示可点击 `file://` 链接、`default` 模式显示文案改为 `Request review`、插件列表与预览解析并标示 `needs review` 审核状态、OSC 7501 `state=done` 附带去除 Markdown 与代码块的首行纯文本回复预览）；
   - **`omp` 风格双行/逐步骤轮次用量遥测与 `oma update` SOCKS5 代理**：新增 `omp.usage.turn` 与 `omp.turn.usage` 双行轮次耗时/TTFT/TPS 与分步 Token 统计，并为 `oma update` 内置 SOCKS5/SOCKS5h 代理支持；
   - **中英文双语国际化支持（`en` / `zh-CN`）**：支持通过 `ui.locale`（`auto` / `en` / `zh-CN`，默认 `auto`）、`--locale <tag>` 启动参数以及 Tern TSP `locale` 协议事件与系统语言环境（`LC_ALL`/`LC_MESSAGES`/`LANG`）自动检测并实时切换界面语言，全面覆盖 Composer、设置面板、斜杠命令补全与全部浮层弹窗，并同步提供 [oma-reopen](plugins/oma-reopen/plugin.toml) 插件中文元数据；
   - **光标下方 `/` 与 `@` 智能补全 & 全量命令**：支持带空格、逗号与前导 `@` 路径的统一 `@"..."` 文件引用解析，覆盖 `/artifact`（`/review`）、`/todo`、`/resume`、`/git`、`/jobs`（`/tasks`）、`/settings`（`/config`）、`/permissions`、`/status`、`/context`、`/usage`、`/mcp`、`/plugins`、`/skills`、`/agents`、`/model`、`/thought`、`/thinking`、`/mode`、`/new`、`/export`、`/copy`、`/login`、`/logout`、`/log`、`/compact`、`/help`、`/quit`；

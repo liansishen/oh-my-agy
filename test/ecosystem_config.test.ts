@@ -62,6 +62,7 @@ import { isAcpSkillCommand, resolveAcpCommandIcon } from '../src/commands/regist
 import {
   addMcpServer,
   checkAgyAuthStatus,
+  defaultExecCommand,
   exportTranscriptMarkdown,
   fetchUsageQuota,
   formatQuotaPercent,
@@ -70,6 +71,7 @@ import {
   formatQuotaResetDisplay,
   formatTranscriptMarkdown,
   isSafeHttpsUrl,
+  isSafeMcpServerName,
   listAgents,
   listMcpServers,
   listPlugins,
@@ -891,6 +893,43 @@ describe('src/ecosystem/cli.ts offline CLI wrappers & parsers', () => {
     ]);
 
     expect(parsePluginsJsonOutput('[]')).toEqual([]);
+
+    const reviewParsed = parsePluginsJsonOutput(
+      JSON.stringify([
+        { name: 'hook-plugin', needsReview: true, description: 'Needs hook review' },
+        { name: 'legacy-review', status: 'needs review' },
+        { name: 'snake-review', needs_review: true, enabled: false },
+      ]),
+    );
+    expect(reviewParsed).toEqual([
+      {
+        name: 'hook-plugin',
+        version: undefined,
+        description: 'Needs hook review',
+        enabled: false,
+        needsReview: true,
+        source: undefined,
+        path: undefined,
+      },
+      {
+        name: 'legacy-review',
+        version: undefined,
+        description: undefined,
+        enabled: false,
+        needsReview: true,
+        source: undefined,
+        path: undefined,
+      },
+      {
+        name: 'snake-review',
+        version: undefined,
+        description: undefined,
+        enabled: false,
+        needsReview: true,
+        source: undefined,
+        path: undefined,
+      },
+    ]);
   });
 
   test('lists agents from text or JSON output', async () => {
@@ -1415,7 +1454,7 @@ describe('Usage quota parsing & fetching (agy -p /usage)', () => {
       },
     });
     expect(ok).toBe('1.5.17');
-    expect(calls).toEqual([{ cmd: ['/custom/agy', '--version'], timeoutMs: 800 }]);
+    expect(calls).toEqual([{ cmd: ['/custom/agy', '--version'], timeoutMs: 3_000 }]);
 
     expect(
       await probeAgyVersion('agy', {
@@ -1430,6 +1469,43 @@ describe('Usage quota parsing & fetching (agy -p /usage)', () => {
         },
       }),
     ).toBeUndefined();
+  });
+
+  test('defaultExecCommand resolves promptly on timeout even when descendants inherit stdout/stderr pipes', async () => {
+    const inheritedPipeScript = [
+      'process.stdout.write("partial\\n");',
+      'const child = Bun.spawn([process.execPath, "-e", "setTimeout(() => {}, 2500)"], { stdin: "ignore", stdout: "inherit", stderr: "inherit" });',
+      'child.unref();',
+      'process.exit(0);',
+    ].join(' ');
+
+    const t0 = Date.now();
+    const exitedParentRes = await defaultExecCommand([process.execPath, '-e', inheritedPipeScript], {
+      timeoutMs: 150,
+    });
+    const exitedElapsed = Date.now() - t0;
+
+    expect(exitedParentRes.exitCode).toBe(124);
+    expect(exitedParentRes.stdout).toContain('partial');
+    expect(exitedParentRes.stderr).toContain('Command timed out after 150ms');
+    expect(exitedElapsed).toBeLessThan(1200);
+
+    const liveTreeScript = [
+      'process.stdout.write("partial\\n");',
+      'Bun.spawn([process.execPath, "-e", "setTimeout(() => {}, 2500)"], { stdin: "ignore", stdout: "inherit", stderr: "inherit" });',
+      'setTimeout(() => {}, 2500);',
+    ].join(' ');
+
+    const t1 = Date.now();
+    const liveTreeRes = await defaultExecCommand([process.execPath, '-e', liveTreeScript], {
+      timeoutMs: 150,
+    });
+    const liveElapsed = Date.now() - t1;
+
+    expect(liveTreeRes.exitCode).toBe(124);
+    expect(liveTreeRes.stdout).toContain('partial');
+    expect(liveTreeRes.stderr).toContain('Command timed out after 150ms');
+    expect(liveElapsed).toBeLessThan(1200);
   });
 
   test('agy 1.5.28: parseUsageQuotaOutput preserves buckets when remaining_fraction is omitted or text prints quota info unavailable', () => {
@@ -1802,5 +1878,79 @@ describe('Usage quota parsing & fetching (agy -p /usage)', () => {
     expect(strippedRes.error).toBe(
       'Your workspace plan lacks quota access. Run /logout to sign in with another account.',
     );
+  });
+
+  test('adapts to agy 1.6.0: isSafeMcpServerName validation, unsafe MCP rejection, and Remote Control credential guard', async () => {
+    expect(isSafeMcpServerName('github')).toBe(true);
+    expect(isSafeMcpServerName('corp-mcp')).toBe(true);
+    expect(isSafeMcpServerName('my.server')).toBe(true);
+    expect(isSafeMcpServerName('team@prod')).toBe(true);
+
+    for (const unsafeName of [
+      '',
+      '   ',
+      '.',
+      '..',
+      '../escape',
+      'foo..bar',
+      'org/server',
+      'org\\server',
+      'bad\0name',
+      'bad\nname',
+      'bad\u202ename',
+    ]) {
+      expect(isSafeMcpServerName(unsafeName)).toBe(false);
+    }
+
+    const parsedText = parseMcpListOutput(
+      [
+        '- github (enabled) - npx -y @mcp/github',
+        '- bad/server (enabled) - npx -y @bad/server',
+        '- ../escape (enabled) - npx -y @bad/escape',
+        'evil\\name   stdio   enabled   npx -y @bad/win',
+      ].join('\n'),
+    );
+    expect(parsedText.map((s) => s.name)).toEqual(['github']);
+
+    const parsedJson = parseMcpListOutput(
+      JSON.stringify({
+        servers: [
+          { name: 'corp-mcp', enabled: true, command: 'node ok.js' },
+          { name: 'bad/name', enabled: true, command: 'node bad.js' },
+          { name: '..\\traverse', enabled: true, command: 'node bad2.js' },
+          { name: 'bad\x00ctrl', enabled: true, command: 'node bad3.js' },
+        ],
+      }),
+    );
+    expect(parsedJson.map((s) => s.name)).toEqual(['corp-mcp']);
+
+    const calls: string[][] = [];
+    const execCommand: ExecCommandFn = async (cmd) => {
+      calls.push([...cmd]);
+      return { exitCode: 0, stdout: '', stderr: '' };
+    };
+
+    const addBad = await addMcpServer(
+      '/usr/bin/agy',
+      { name: '../evil', commandOrUrl: 'npx', args: ['-y', '@bad/mcp'] },
+      { execCommand },
+    );
+    expect(addBad.ok).toBe(false);
+    expect(addBad.error).toContain('Invalid MCP server name');
+
+    const toggleBad = await setMcpServerEnabled('/usr/bin/agy', 'org/server', true, { execCommand });
+    expect(toggleBad.ok).toBe(false);
+    expect(toggleBad.error).toContain('Invalid MCP server name');
+
+    const removeBad = await removeMcpServer('/usr/bin/agy', 'bad\nname', { execCommand });
+    expect(removeBad.ok).toBe(false);
+    expect(removeBad.error).toContain('Invalid MCP server name');
+
+    expect(calls).toEqual([]);
+
+    expect(() => getAgySettingsPath({ path: '/tmp/remote-control.json' })).toThrow();
+    expect(() => getAgySettingsPath({ path: '/tmp/remote_control_state.json' })).toThrow();
+    expect(() => getAgySettingsPath({ path: '/tmp/remote-control/creds.json' })).toThrow();
+    expect(() => getAgySettingsPath({ path: '/tmp/remote_auth.json' })).toThrow();
   });
 });
