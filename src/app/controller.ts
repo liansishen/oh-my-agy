@@ -267,6 +267,7 @@ import {
 } from '../editor/paste';
 import {
   createOscWriter,
+  extractOsc7501PlainTextPreview,
   resolveOsc7501Brief,
   resolveOsc94Enabled,
   type OscWriter,
@@ -6000,7 +6001,8 @@ export class AppController {
     if (stillBusy || hasQueuedNext) {
       this.osc.setStatusWorking();
     } else {
-      this.osc.setStatusDone();
+      const donePreview = this.#extractTurnReplyPreview(finishedTurn);
+      this.osc.setStatusDone(donePreview);
       this.#scheduleDoneToIdle();
       void this.#maybeRefreshBackgroundUsageQuota();
     }
@@ -7493,6 +7495,7 @@ export class AppController {
       const mapped: PluginItem[] = res.plugins.map(p => ({
         name: p.name,
         enabled: p.enabled,
+        ...(p.needsReview ? { needsReview: true } : {}),
         ...(p.version ? { version: p.version } : {}),
         ...(p.description ? { description: p.description } : {}),
         ...(p.source ? { source: p.source } : {}),
@@ -7761,10 +7764,14 @@ export class AppController {
       execCommand: this.#ecosystemRunner,
       cwd: this.store.getState().cwd,
     });
+    const reviewHint =
+      !res.ok && target.needsReview && nextEnabled
+        ? ' — review hooks in native agy (/plugin) first'
+        : '';
     this.store.pushToast(
       res.ok
         ? `Plugin "${cliTarget}" ${nextEnabled ? 'enabled' : 'disabled'} — reconnect to apply`
-        : res.error ?? `Failed to toggle plugin "${cliTarget}"`,
+        : `${res.error ?? `Failed to toggle plugin "${cliTarget}"`}${reviewHint}`,
       res.ok ? 'success' : 'error'
     );
     if (res.ok && this.store.getState().picker?.kind === 'plugins') {
@@ -11240,7 +11247,12 @@ export class AppController {
         if (hasQueuedNext) {
           this.osc.setStatusWorking();
         } else if (!this.store.approvals.hasPending() && !state.activeQuestion) {
-          this.osc.setStatusDone();
+          const doneTurn =
+            finalizedTurn ??
+            (settleIdx !== null
+              ? this.store.transcript.turns.find(t => t.index === settleIdx)
+              : undefined);
+          this.osc.setStatusDone(this.#extractTurnReplyPreview(doneTurn));
           this.#scheduleDoneToIdle();
         }
         this.#syncToolWatchTimer();
@@ -11251,6 +11263,13 @@ export class AppController {
         }
       })();
     }, waitMs);
+  }
+
+  #extractTurnReplyPreview(turn: TranscriptTurn | undefined): string | undefined {
+    if (!turn || turn.assistantSegments.length === 0) return undefined;
+    const raw = turn.assistantSegments.map(s => s.text).join('\n');
+    const preview = extractOsc7501PlainTextPreview(raw);
+    return preview.length > 0 ? preview : undefined;
   }
 
   #clearBackgroundDoneTimer(): void {

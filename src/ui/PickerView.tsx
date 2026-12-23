@@ -1110,13 +1110,16 @@ export function computePickerData(
       items.push({
         id: itemId,
         label: plugin.name,
-        dot: plugin.enabled ? 'success' : 'muted',
+        dot: plugin.enabled ? 'success' : plugin.needsReview ? 'warning' : 'muted',
         detail: plugin.description || plugin.source,
         badges: [
           ...(itemId !== plugin.name && plugin.source
             ? [{ text: plugin.source, tone: 'info' as Tone }]
             : []),
           ...(plugin.version ? [{ text: `v${plugin.version}`, tone: 'muted' as Tone }] : []),
+          ...(plugin.needsReview
+            ? [{ text: isZh ? '待审核' : 'needs review', tone: 'warning' as Tone }]
+            : []),
           {
             text: plugin.enabled ? 'enabled' : 'disabled',
             tone: plugin.enabled ? 'success' : 'muted',
@@ -1814,8 +1817,12 @@ function renderPickerPreview(
               k: [{ t: 'Status', s: 'muted' }],
               v: [
                 {
-                  t: plugin.enabled ? 'Enabled' : 'Disabled',
-                  s: plugin.enabled ? 'success' : 'muted',
+                  t: plugin.enabled
+                    ? 'Enabled'
+                    : plugin.needsReview
+                      ? 'Disabled · needs review'
+                      : 'Disabled',
+                  s: plugin.enabled ? 'success' : plugin.needsReview ? 'warning' : 'muted',
                 },
               ],
             },
@@ -1830,6 +1837,18 @@ function renderPickerPreview(
               : []),
           ]}
         />
+        {plugin.needsReview ? (
+          <text
+            key="review-note"
+            wrap="word"
+            spans={[
+              {
+                t: 'This plugin has hooks awaiting review. Review them in native agy (/plugin) before enabling.',
+                s: 'warning',
+              },
+            ]}
+          />
+        ) : null}
         {plugin.description ? (
           <section key="desc" head="Description">
             <md key="md" text={plugin.description} />

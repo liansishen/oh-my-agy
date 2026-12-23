@@ -772,7 +772,7 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
       : `${jobsAria}  /jobs`;
 
   const modeId = controls.currentModeId ?? 'default';
-  const modeLabel = controls.currentModeName || (modeId === 'default' ? 'Default' : modeId);
+  const modeLabel = controls.currentModeName || (modeId === 'default' ? 'Request review' : modeId);
   const modeTone = resolveModeTone(modeId);
   const isOrchestratorActive = isOrchestratorModelId(controls.currentModelId);
   const isOrchestratorWorking = isOrchestratorActive && (state.isStreaming || isBackgroundBusy);

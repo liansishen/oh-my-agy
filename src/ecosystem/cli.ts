@@ -741,6 +741,7 @@ export interface PluginItem {
   readonly version?: string;
   readonly description?: string;
   readonly enabled: boolean;
+  readonly needsReview?: boolean;
   readonly source?: string;
   readonly path?: string;
 }
@@ -763,13 +764,18 @@ function normalizePluginEntry(entry: unknown, fallbackName = ''): PluginItem | n
     fallbackName;
   if (!name) return null;
 
-  let enabled = true;
+  const needsReview =
+    rec['needsReview'] === true ||
+    rec['needs_review'] === true ||
+    (typeof rec['status'] === 'string' && /\bneeds[\s_-]*review\b/i.test(rec['status']));
+
+  let enabled = !needsReview;
   if (typeof rec['enabled'] === 'boolean') {
     enabled = rec['enabled'];
   } else if (typeof rec['disabled'] === 'boolean') {
     enabled = !rec['disabled'];
   } else if (typeof rec['status'] === 'string') {
-    enabled = !/disabled|off|inactive/i.test(rec['status']);
+    enabled = !/disabled|off|inactive|needs[\s_-]*review/i.test(rec['status']);
   }
 
   const version = typeof rec['version'] === 'string' ? rec['version'].trim() || undefined : undefined;
@@ -788,7 +794,15 @@ function normalizePluginEntry(entry: unknown, fallbackName = ''): PluginItem | n
         ? rec['dir'].trim() || undefined
         : undefined;
 
-  return { name, version, description, enabled, source, path };
+  return {
+    name,
+    version,
+    description,
+    enabled,
+    ...(needsReview ? { needsReview: true } : {}),
+    source,
+    path,
+  };
 }
 
 export function parsePluginsJsonOutput(stdout: string): PluginItem[] {

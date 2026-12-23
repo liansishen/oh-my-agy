@@ -919,7 +919,7 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     );
 
     expect(host.osc7501).toContain('state=working');
-    expect(host.osc7501).toContain('state=done');
+    expect(host.osc7501.some(s => s === 'state=done' || s.startsWith('state=done:'))).toBe(true);
 
     // Verify 1:1 omp.working Spindle animation trigger rendered during streaming
     const workingRow = host.findWireNodes(n => n.k === 'row' && n.p?.['role'] === 'omp.working')[0];
@@ -4168,7 +4168,11 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
         },
       },
     });
-    await waitFor(() => host.osc7501.slice(oscLenBeforeSwarm).includes('state=done'));
+    await waitFor(() =>
+      host.osc7501
+        .slice(oscLenBeforeSwarm)
+        .some(s => s === 'state=done' || s.startsWith('state=done:')),
+    );
 
     current = replayCurrentWireNodes();
     // Orbiting bee FX stays hidden while static HUD bee stays and Stop switches back to Send
@@ -4776,7 +4780,11 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     expect(host.osc7501.slice(oscLenBeforeLate)).not.toContain('state=done');
 
     // Once quiet window after chunk completes, state=done fires STRICTLY AFTER the late summary is rendered
-    await waitFor(() => host.osc7501.slice(oscLenBeforeLate).includes('state=done'));
+    await waitFor(() =>
+      host.osc7501
+        .slice(oscLenBeforeLate)
+        .some(s => s === 'state=done' || s.startsWith('state=done:')),
+    );
     const lateStream = host.rawStream.slice(streamBeforeLateChunk);
     const lateTextIdx = lateStream.indexOf('Late coordinator summary rendered first!');
     const lateDoneIdx = lateStream.indexOf('\x1b]7501;state=done');
@@ -5863,7 +5871,11 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
 
     // 3. Complete background tool + deliver post-tool final reply -> appended to SAME turn-1, settled, THEN state=done fires!
     releaseToolFinish.resolve();
-    await waitFor(() => host.osc7501.slice(oscLenBefore).includes('state=done'));
+    await waitFor(() =>
+      host.osc7501
+        .slice(oscLenBefore)
+        .some(s => s === 'state=done' || s.startsWith('state=done:')),
+    );
 
     expect(controller.store.transcript.turns).toHaveLength(2);
     expect(controller.store.transcript.turns[1]?.assistantText).toContain('Migration finished cleanly!');
@@ -13021,7 +13033,7 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
 
     expect(serverReplies.find(r => r.id === 7002)?.result).toEqual({ outcome: { outcome: 'cancelled' } });
     expect(serverReplies.some(r => r.id === 7001)).toBe(false);
-    expect(host.osc7501[host.osc7501.length - 1]).toBe('state=blocked:kind=permission');
+    expect(host.osc7501[host.osc7501.length - 1]).toBe('state=blocked:kind=permission:title=Running session');
     expect(controller.store.transcript.getVisibleTurns()[0]?.user?.text).toBe('/plan build feature');
     expect(controller.store.transcript.todoPhases[0]?.tasks[0]?.content).toBe('First task');
 
@@ -16021,6 +16033,11 @@ describe('agy 1.5.29 adaptation & UX parity', () => {
     writeFileSync(
       join(tmp, 'static-report.html'),
       '<h1>Daily Report</h1><table><tr><th>Item</th><th>Status</th></tr><tr><td>Build</td><td>Green</td></tr></table>',
+      'utf8',
+    );
+    writeFileSync(
+      join(tmp, 'static-report.md'),
+      '# Daily Report\n\n| Item | Status |\n| --- | --- |\n| Build | Green |\n',
       'utf8',
     );
     writeFileSync(

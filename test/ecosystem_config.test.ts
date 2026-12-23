@@ -893,6 +893,43 @@ describe('src/ecosystem/cli.ts offline CLI wrappers & parsers', () => {
     ]);
 
     expect(parsePluginsJsonOutput('[]')).toEqual([]);
+
+    const reviewParsed = parsePluginsJsonOutput(
+      JSON.stringify([
+        { name: 'hook-plugin', needsReview: true, description: 'Needs hook review' },
+        { name: 'legacy-review', status: 'needs review' },
+        { name: 'snake-review', needs_review: true, enabled: false },
+      ]),
+    );
+    expect(reviewParsed).toEqual([
+      {
+        name: 'hook-plugin',
+        version: undefined,
+        description: 'Needs hook review',
+        enabled: false,
+        needsReview: true,
+        source: undefined,
+        path: undefined,
+      },
+      {
+        name: 'legacy-review',
+        version: undefined,
+        description: undefined,
+        enabled: false,
+        needsReview: true,
+        source: undefined,
+        path: undefined,
+      },
+      {
+        name: 'snake-review',
+        version: undefined,
+        description: undefined,
+        enabled: false,
+        needsReview: true,
+        source: undefined,
+        path: undefined,
+      },
+    ]);
   });
 
   test('lists agents from text or JSON output', async () => {

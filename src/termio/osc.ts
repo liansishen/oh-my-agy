@@ -86,14 +86,15 @@ export function resolveOsc7501Brief(
 export type OscBlockedKind = 'permission' | 'question' | 'auth' | (string & {});
 
 export type Osc7501Status =
-  | { readonly state: 'idle'; readonly title?: string }
-  | { readonly state: 'working'; readonly title?: string }
-  | { readonly state: 'blocked'; readonly kind: OscBlockedKind; readonly title?: string }
-  | { readonly state: 'done'; readonly title?: string }
-  | { readonly state: 'error'; readonly title?: string }
+  | { readonly state: 'idle'; readonly title?: string; readonly msg?: string }
+  | { readonly state: 'working'; readonly title?: string; readonly msg?: string }
+  | { readonly state: 'blocked'; readonly kind: OscBlockedKind; readonly title?: string; readonly msg?: string }
+  | { readonly state: 'done'; readonly title?: string; readonly msg?: string }
+  | { readonly state: 'error'; readonly title?: string; readonly msg?: string }
   | { readonly state: 'clear' };
 
 const OSC7501_MAX_TITLE_CHARS = 120;
+const OSC7501_MAX_MSG_CHARS = 120;
 const ANSI_OSC_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
 const ANSI_CSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
 const ANSI_ESC_TWO_BYTE_RE = /\x1b[@-Z\\-_]/g;
@@ -129,6 +130,79 @@ export function sanitizeOsc7501Title(title: string | null | undefined): string {
 }
 
 /**
+ * Extracts the first plain-text preview line of an agent reply for OSC 7501
+ * `msg=<value>` (aligned with `agy 1.6.2`): skips fenced code blocks and strips
+ * Markdown formatting, ANSI escape sequences, controls, and OSC delimiters.
+ */
+export function extractOsc7501PlainTextPreview(raw: string | null | undefined): string {
+  if (!raw) return '';
+  const stripped = raw
+    .replace(ANSI_OSC_RE, '')
+    .replace(ANSI_CSI_RE, '')
+    .replace(ANSI_ESC_TWO_BYTE_RE, '')
+    .replace(/\p{Cf}/gu, '');
+
+  const lines = stripped.split(/\r?\n/);
+  let fenceChar: string | null = null;
+  let fenceLen = 0;
+
+  for (const rawLine of lines) {
+    if (fenceChar === null) {
+      const openMatch = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(rawLine);
+      if (openMatch) {
+        const marker = openMatch[1]!;
+        const info = openMatch[2] ?? '';
+        if (marker[0] !== '`' || !info.includes('`')) {
+          fenceChar = marker[0]!;
+          fenceLen = marker.length;
+          continue;
+        }
+      }
+    } else {
+      const closeMatch = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(rawLine);
+      if (
+        closeMatch &&
+        closeMatch[1]![0] === fenceChar &&
+        closeMatch[1]!.length >= fenceLen
+      ) {
+        fenceChar = null;
+        fenceLen = 0;
+      }
+      continue;
+    }
+
+    let line = rawLine.replace(/[\x00-\x1f\x7f-\x9f]/g, '').trim();
+    if (!line) continue;
+    // Skip horizontal rules and table separator rows
+    if (/^([-*_])(?:\s*\1){2,}$/.test(line)) continue;
+    if (/^\|?[\s:|-]+\|?$/.test(line) && line.includes('-')) continue;
+
+    // Strip leading block markers
+    line = line.replace(/^(?:>\s*)+/, '');
+    line = line.replace(/^#{1,6}\s+/, '');
+    line = line.replace(/^(?:[-*+]|\d+[.)])\s+/, '');
+    line = line.replace(/^\[[ xX]\]\s+/, '');
+
+    // Strip inline Markdown syntax while keeping readable text
+    line = line.replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1');
+    line = line.replace(/\[([^\]]+)\]\([^)]*\)/g, '$1');
+    line = line.replace(/`([^`]+)`/g, '$1');
+    line = line.replace(/(\*\*|__|~~)(.*?)\1/g, '$2');
+    line = line.replace(/(\*|_)(.*?)\1/g, '$2');
+    line = line.replace(/[`*_~]/g, '');
+
+    line = line.replace(/[:;]/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!line) continue;
+    if (line.length <= OSC7501_MAX_MSG_CHARS) {
+      return line;
+    }
+    return line.slice(0, OSC7501_MAX_MSG_CHARS).trimEnd();
+  }
+
+  return '';
+}
+
+/**
  * Encodes an OSC 7501 agent status sequence terminated by ST (`ESC \`).
  *
  * Key-value pairs are strictly separated by colons (`:`), e.g.
@@ -140,19 +214,21 @@ export function encodeOsc7501(status: Osc7501Status): string {
   }
   const safeTitle = sanitizeOsc7501Title(status.title);
   const titleSuffix = safeTitle.length > 0 ? `:title=${safeTitle}` : '';
+  const safeMsg = extractOsc7501PlainTextPreview(status.msg);
+  const msgSuffix = safeMsg.length > 0 ? `:msg=${safeMsg}` : '';
   switch (status.state) {
     case 'idle':
-      return `${ESC}]7501;state=idle${titleSuffix}${ST}`;
+      return `${ESC}]7501;state=idle${titleSuffix}${msgSuffix}${ST}`;
     case 'working':
-      return `${ESC}]7501;state=working${titleSuffix}${ST}`;
+      return `${ESC}]7501;state=working${titleSuffix}${msgSuffix}${ST}`;
     case 'blocked': {
       const kind = sanitizeOscToken(status.kind) || 'permission';
-      return `${ESC}]7501;state=blocked:kind=${kind}${titleSuffix}${ST}`;
+      return `${ESC}]7501;state=blocked:kind=${kind}${titleSuffix}${msgSuffix}${ST}`;
     }
     case 'done':
-      return `${ESC}]7501;state=done${titleSuffix}${ST}`;
+      return `${ESC}]7501;state=done${titleSuffix}${msgSuffix}${ST}`;
     case 'error':
-      return `${ESC}]7501;state=error${titleSuffix}${ST}`;
+      return `${ESC}]7501;state=error${titleSuffix}${msgSuffix}${ST}`;
   }
 }
 
@@ -170,8 +246,12 @@ export function encodeOsc7501Blocked(kind: OscBlockedKind = 'permission', title?
   );
 }
 
-export function encodeOsc7501Done(title?: string): string {
-  return encodeOsc7501(title !== undefined ? { state: 'done', title } : { state: 'done' });
+export function encodeOsc7501Done(title?: string, msg?: string): string {
+  return encodeOsc7501({
+    state: 'done',
+    ...(title !== undefined ? { title } : {}),
+    ...(msg !== undefined ? { msg } : {}),
+  });
 }
 
 export function encodeOsc7501Error(title?: string): string {
@@ -338,13 +418,14 @@ export class OscWriter {
       return { state: status.state };
     }
     const effectiveTitle = status.title ?? this.#conversationTitle;
+    const msgPart = status.msg !== undefined ? { msg: status.msg } : {};
     if (effectiveTitle === undefined) {
       return status;
     }
     if (status.state === 'blocked') {
-      return { state: 'blocked', kind: status.kind, title: effectiveTitle };
+      return { state: 'blocked', kind: status.kind, title: effectiveTitle, ...msgPart };
     }
-    return { state: status.state, title: effectiveTitle };
+    return { state: status.state, title: effectiveTitle, ...msgPart };
   }
 
   setConversationTitle(title: string | null | undefined): boolean {
@@ -413,8 +494,8 @@ export class OscWriter {
     return this.setStatus({ state: 'blocked', kind });
   }
 
-  setStatusDone(): boolean {
-    return this.setStatus({ state: 'done' });
+  setStatusDone(msg?: string): boolean {
+    return this.setStatus(msg !== undefined ? { state: 'done', msg } : { state: 'done' });
   }
 
   setStatusError(): boolean {
