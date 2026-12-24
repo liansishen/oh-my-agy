@@ -17,6 +17,10 @@ import {
   formatFullLocalTime,
   formatTurnTime,
   type ActiveQuestionCard,
+  type AnsweredQuestionItem,
+  type FleetReceiptRecord,
+  type FleetSentRecord,
+  type IrcMessageRecord,
   type NoticeItem,
   type StepTelemetry,
   type SubagentEntry,
@@ -25,6 +29,7 @@ import {
   type TranscriptTurn,
   type TurnTimelineRef,
 } from '../state/transcript';
+import { TRAY_GLYPHS, trayTone } from '../state/tray';
 
 export interface TranscriptCallbacks {
   readonly onToggleThought: (thoughtId: string, open: boolean) => void;
@@ -58,6 +63,12 @@ export interface TranscriptCallbacks {
   readonly onCopyError?: (message: string) => void;
   /** Open the compact model switcher from an `omp.error` card. */
   readonly onSwitchModel?: () => void;
+  readonly onToggleAnsweredQuestion?: (id: string, collapsed: boolean) => void;
+  readonly onToggleIrcMessage?: (id: string, collapsed: boolean) => void;
+  readonly onTrayAction?: (act: string, ref: string) => void;
+  readonly onLinkAction?: (href: string) => void;
+  readonly onAddAnnotation?: (turnIndex: number, quote: string, at: number, note: string) => void;
+  readonly onRemoveAnnotation?: (turnIndex: number, commentId: string) => void;
 }
 
 export interface TranscriptViewProps {
@@ -401,13 +412,25 @@ function formatUnifiedDiff(diff: ToolDiffItem): string {
   if (diff.patchText && diff.patchText.trim().length > 0) {
     result = diff.patchText;
   } else {
+    const isCreation =
+      diff.oldText === null ||
+      ((diff.oldText === undefined || diff.oldText === '') && (diff.newText?.length ?? 0) > 0);
+    const isDeletion =
+      !isCreation &&
+      typeof diff.oldText === 'string' &&
+      diff.oldText.length > 0 &&
+      diff.newText === '';
     const oldLines = diff.oldText ? diff.oldText.split(/\r?\n/) : [];
     const newLines = diff.newText ? diff.newText.split(/\r?\n/) : [];
 
     const header = [
-      `--- a/${diff.path}`,
-      `+++ b/${diff.path}`,
-      `@@ -1,${oldLines.length} +1,${newLines.length} @@`,
+      isCreation ? '--- /dev/null' : `--- a/${diff.path}`,
+      isDeletion ? '+++ /dev/null' : `+++ b/${diff.path}`,
+      isCreation
+        ? `@@ -0,0 +1,${newLines.length} @@`
+        : isDeletion
+          ? `@@ -1,${oldLines.length} +0,0 @@`
+          : `@@ -1,${oldLines.length} +1,${newLines.length} @@`,
     ];
 
     let prefix = 0;
@@ -735,10 +758,27 @@ export function parseReadToolOutput(
   };
 }
 
+function buildCreationDiffFromWriteInput(tool: ToolCallItem): ToolDiffItem | null {
+  if (tool.displayName !== 'write' || !tool.target) return null;
+  const lowerTarget = tool.target.toLowerCase();
+  if (lowerTarget.endsWith('.mmd') || lowerTarget.endsWith('.mermaid')) return null;
+  const writeContent = extractWriteContentFromInput(tool.rawInput, tool.args);
+  if (writeContent === undefined || writeContent.length === 0) return null;
+  return {
+    path: tool.target,
+    oldText: null,
+    newText: writeContent,
+  };
+}
+
 export function resolveEffectiveToolDiffs(tool: ToolCallItem): readonly ToolDiffItem[] {
   if (tool.diffs.length > 0) return tool.diffs;
   if (tool.displayName === 'edit') {
     return buildSnippetDiffsFromEditInput(tool);
+  }
+  if (tool.displayName === 'write') {
+    const created = buildCreationDiffFromWriteInput(tool);
+    return created ? [created] : [];
   }
   return [];
 }
@@ -972,6 +1012,10 @@ function renderToolBody(
 
   const children: JSX.Element[] = [];
 
+  const isPendingOrRunning =
+    (tool.status === 'pending' || tool.status === 'running') &&
+    tool.endedAt === undefined &&
+    turnStatus === 'streaming';
   const effectiveDiffs = resolveEffectiveToolDiffs(tool);
   if (effectiveDiffs.length > 0) {
     effectiveDiffs.forEach((d, idx) => {
@@ -982,6 +1026,7 @@ function renderToolBody(
           path={d.path}
           text={formatUnifiedDiff(d)}
           mode="auto"
+          stream={isPendingOrRunning ? true : undefined}
         />
       );
     });
@@ -1012,6 +1057,37 @@ function renderToolBody(
       tool.displayName === 'agent_control'
     ) {
       children.push(<md key="out" text={tool.outputText} />);
+    } else if (tool.displayName === 'search' || tool.displayName === 'find') {
+      const hitLines = tool.outputText
+        .split(/\r?\n/)
+        .map(line => line.trim())
+        .filter(Boolean);
+      const previewHits = hitLines.slice(0, Math.max(4, toolPreviewLines));
+      const isFind = tool.displayName === 'find';
+      children.push(
+        <col key="search-hits" gap="xs">
+          <text
+            key="stats"
+            role="omp.tool.stats"
+            spans={[{ t: `${hitLines.length} match${hitLines.length === 1 ? '' : 'es'}`, s: 'muted mono' }]}
+          />
+          {previewHits.map((line, idx) => (
+            <col
+              key={`hit-${idx}`}
+              role={isFind ? 'omp.tool.find.hit' : 'omp.tool.search.file'}
+              gap="none"
+            >
+              <text
+                key="excerpt"
+                role="omp.tool.excerpt"
+                spans={[{ t: line, s: 'mono' }]}
+                wrap="none"
+                truncate="end"
+              />
+            </col>
+          ))}
+        </col>
+      );
     } else if (tool.displayName === 'read') {
       const parsed = parseReadToolOutput(tool.outputText, tool.rawInput ?? tool.args);
       const fileRow = renderToolFileRow(tool);
@@ -1058,6 +1134,17 @@ function renderToolBody(
         key="input"
         lang="json"
         text={safeFormatInput(tool.rawInput)}
+      />
+    );
+  }
+
+  if (tool.status === 'error' && tool.failureOutputText?.trim()) {
+    children.push(
+      <text
+        key="tool-err"
+        role="omp.tool.error"
+        spans={[{ t: tool.failureOutputText.trim(), s: 'error' }]}
+        wrap="word"
       />
     );
   }
@@ -1188,6 +1275,7 @@ function renderToolItem(
         role="omp.tool.task"
         name="task"
         title="Task"
+        at={tool.startedAt}
         target={resolveTaskToolTarget(tool, relatedAgents)}
         targetKind="text"
         intent={tool.intent}
@@ -1248,6 +1336,7 @@ function renderToolItem(
         role="omp.tool.todo"
         name="todo"
         title="Todo"
+        at={tool.startedAt}
         target={target}
         targetKind={target ? 'text' : undefined}
         status={status}
@@ -1317,6 +1406,7 @@ function renderToolItem(
         role="omp.tool.todo"
         name="todo"
         title="Todo"
+        at={tool.startedAt}
         target={tool.target}
         targetKind={tool.target ? 'text' : undefined}
         status={status}
@@ -1361,8 +1451,14 @@ function renderToolItem(
   const bodyNodes = renderToolBody(tool, toolPreviewLines, turnStatus, now);
   const hasBody = bodyNodes.length > 0;
   const frame = resolveToolFrame(tool, toolDisplayMode, isPendingOrRunning);
-  const toolRole = `omp.tool.${tool.displayName}`;
   const isEditOrWrite = tool.displayName === 'edit' || tool.displayName === 'write';
+  const rawLower = (tool.rawName ?? '').toLowerCase();
+  const isIrcTool = rawLower === 'send_message' || tool.displayName === 'irc';
+  const isWaitTool =
+    rawLower === 'wait' ||
+    rawLower === 'swarm_wait' ||
+    rawLower === 'schedule';
+  const toolRole = isIrcTool ? 'omp.tool.irc' : `omp.tool.${tool.displayName}`;
   const effectiveCollapsed = isAsk
     ? false
     : tool.userToggled
@@ -1387,12 +1483,13 @@ function renderToolItem(
             ? { lines: toolPreviewLines }
             : undefined;
 
-  return (
+  const toolNode = (
     <tool
       key={nodeKey}
       role={toolRole}
       name={tool.displayName}
       title={resolveToolVerbTitle(tool)}
+      at={tool.startedAt}
       target={tool.target}
       targetKind={tool.targetKind}
       intent={tool.intent}
@@ -1400,6 +1497,7 @@ function renderToolItem(
       meta={meta}
       exit={tool.exitCode !== 0 ? tool.exitCode : undefined}
       status={effectiveStatus}
+      expired={tool.timedOut && tool.outputText.trim().length === 0 ? true : undefined}
       age={toolAge}
       took={toolTook}
       frame={frame}
@@ -1417,6 +1515,18 @@ function renderToolItem(
       {bodyNodes}
     </tool>
   );
+
+  if (isWaitTool && isPendingOrRunning) {
+    return (
+      <col key={nodeKey} gap="xs">
+        {toolNode}
+        <row key="wait" role="omp.wait.job" gap="sm" align="center">
+          <progress key="prog" label={tool.intent || tool.target || tool.title} />
+        </row>
+      </col>
+    );
+  }
+  return toolNode;
 }
 
 function renderNotice(
@@ -1457,6 +1567,8 @@ function renderNotice(
     <row
       key={nodeKey}
       role={`omp.notice.${notice.level}`}
+      chatPart="notice"
+      at={notice.timestamp}
       tone={notice.level}
       gap="sm"
       align="start"
@@ -1642,12 +1754,145 @@ function renderQuestionCard(
   );
 }
 
+function renderAnsweredQuestionFold(
+  item: AnsweredQuestionItem,
+  onToggle: ((id: string, collapsed: boolean) => void) | undefined,
+  nodeKey: string,
+): JSX.Element {
+  return (
+    <col key={nodeKey} role="omp.ask.fold" at={item.at} gap="xs">
+      <row
+        key="head"
+        role="omp.ask.fold.head"
+        gap="xs"
+        align="center"
+        actions={{ click: 'toggle' }}
+        onClick={() => onToggle?.(item.id, !item.collapsed)}
+      >
+        <text key="mark" role="omp.ask.fold.mark" spans={[{ t: '?', s: 'accent strong' }]} wrap="none" />
+        <text
+          key="question"
+          role="omp.ask.fold.question"
+          spans={[{ t: item.prompt, s: 'muted' }]}
+          wrap="none"
+          truncate="end"
+          grow={1}
+        />
+        <text
+          key="answer"
+          role="omp.ask.fold.answer"
+          spans={[{ t: item.answer, s: 'strong' }]}
+          wrap="none"
+          truncate="end"
+        />
+      </row>
+      {!item.collapsed && item.note ? (
+        <text key="note" role="omp.ask.fold.note" spans={[{ t: item.note, s: 'dim' }]} wrap="word" />
+      ) : null}
+    </col>
+  );
+}
+
+function renderFleetReceiptBlock(
+  receipt: FleetReceiptRecord,
+  onTrayAction: ((act: string, ref: string) => void) | undefined,
+  nodeKey: string,
+): JSX.Element {
+  const tone = trayTone(receipt.status);
+  const glyph = TRAY_GLYPHS[receipt.status];
+  return (
+    <col key={nodeKey} role="omp.status-block" chatPart="notice" at={receipt.at} gap="xs">
+      <col key="receipt" role="omp.fleet.receipt" ref={receipt.ref} status={receipt.status} gap="xs">
+        <row key="head" role="omp.fleet.receipt.head" gap="xs" align="center">
+          <text key="glyph" role="omp.fleet.receipt.glyph" spans={[{ t: glyph, s: tone }]} wrap="none" />
+          <text key="name" role="omp.fleet.receipt.name" spans={[{ t: receipt.name, s: 'strong' }]} wrap="none" />
+          <text key="verb" role="omp.fleet.receipt.verb" spans={[{ t: receipt.verb, s: 'muted' }]} wrap="none" />
+          {receipt.meta ? (
+            <text key="meta" role="omp.fleet.receipt.meta" spans={[{ t: receipt.meta, s: 'dim mono' }]} wrap="none" />
+          ) : null}
+        </row>
+        {receipt.line ? (
+          <text key="line" role="omp.fleet.receipt.line" text={receipt.line} wrap="word" />
+        ) : null}
+        {receipt.openable || receipt.retryable ? (
+          <row key="acts" role="omp.fleet.receipt.acts" gap="xs" align="center">
+            {receipt.openable ? (
+              <button
+                key="show"
+                size="sm"
+                text="Show"
+                actions={{ click: `tray.open=${receipt.ref}` }}
+                onClick={() => onTrayAction?.('tray.open', receipt.ref)}
+              />
+            ) : null}
+            {receipt.retryable ? (
+              <button
+                key="retry"
+                size="sm"
+                text="Retry"
+                actions={{ click: `tray.retry=${receipt.ref}` }}
+                onClick={() => onTrayAction?.('tray.retry', receipt.ref)}
+              />
+            ) : null}
+          </row>
+        ) : null}
+      </col>
+    </col>
+  );
+}
+
+function renderFleetSentRow(sent: FleetSentRecord, nodeKey: string): JSX.Element {
+  return (
+    <row key={nodeKey} role="omp.fleet.sent" ref={sent.ref} at={sent.at} gap="xs" align="center">
+      <text
+        key="to"
+        role="omp.fleet.sent.to"
+        spans={[{ t: `You → ${sent.to}:`, s: 'accent strong' }]}
+        wrap="none"
+      />
+      <text key="text" text={sent.text} wrap="word" grow={1} />
+    </row>
+  );
+}
+
+function renderIrcCard(
+  msg: IrcMessageRecord,
+  now: number,
+  onToggle: ((id: string, collapsed: boolean) => void) | undefined,
+  nodeKey: string,
+): JSX.Element {
+  const role = msg.direction === 'relay' ? 'omp.irc.relay' : 'omp.irc.incoming';
+  const head = msg.to ? `IRC ${msg.from} → ${msg.to}` : `IRC ← ${msg.from}`;
+  return (
+    <card
+      key={nodeKey}
+      role={role}
+      at={msg.at}
+      head={head}
+      icon="message"
+      collapsible
+      collapsed={msg.collapsed}
+      onToggle={ev => onToggle?.(msg.id, ev.collapsed ?? !msg.collapsed)}
+    >
+      <row key="age" gap="xs" align="center">
+        <elapsed key="elapsed" age={Math.max(0, now - msg.at)} format="short" />
+        <text key="ago" text="ago" />
+      </row>
+      <md key="body" text={msg.text} />
+    </card>
+  );
+}
+
 type TimelineGroup =
   | { readonly kind: 'assistant'; readonly key: string; readonly refs: TurnTimelineRef[] }
   | { readonly kind: 'read-group'; readonly key: string; readonly tools: ToolCallItem[] }
   | { readonly kind: 'hidden-tools'; readonly key: string; readonly tools: ToolCallItem[] }
   | { readonly kind: 'tool'; readonly tool: ToolCallItem }
-  | { readonly kind: 'notice'; readonly notice: NoticeItem };
+  | { readonly kind: 'notice'; readonly notice: NoticeItem }
+  | { readonly kind: 'receipt'; readonly receipt: FleetReceiptRecord }
+  | { readonly kind: 'sent'; readonly sent: FleetSentRecord }
+  | { readonly kind: 'irc'; readonly irc: IrcMessageRecord }
+  | { readonly kind: 'ask-fold'; readonly askFold: AnsweredQuestionItem };
 
 function isRoutineCollapsibleTool(
   tool: ToolCallItem,
@@ -1817,6 +2062,30 @@ function groupTurnTimeline(
       const notice = turn.notices.find(n => n.id === ref.id);
       if (!notice) continue;
       groups.push({ kind: 'notice', notice });
+      continue;
+    }
+
+    if (ref.kind === 'receipt') {
+      const receipt = turn.fleetReceipts?.find(r => r.id === ref.id);
+      if (receipt) groups.push({ kind: 'receipt', receipt });
+      continue;
+    }
+
+    if (ref.kind === 'sent') {
+      const sent = turn.fleetSent?.find(s => s.id === ref.id);
+      if (sent) groups.push({ kind: 'sent', sent });
+      continue;
+    }
+
+    if (ref.kind === 'irc') {
+      const irc = turn.ircMessages?.find(m => m.id === ref.id);
+      if (irc) groups.push({ kind: 'irc', irc });
+      continue;
+    }
+
+    if (ref.kind === 'ask-fold') {
+      const askFold = turn.answeredQuestions?.find(q => q.id === ref.id);
+      if (askFold) groups.push({ kind: 'ask-fold', askFold });
     }
   }
 
@@ -1983,7 +2252,7 @@ export function TranscriptView(props: TranscriptViewProps): JSX.Element {
   return (
     <col role="omp.transcript">
       {turns.length === 0 && !hasCompactedHistory && !readOnlySubagent ? (
-        <card key="welcome" role="omp.welcome">
+        <card key="welcome" role="omp.welcome" chatPart="welcome">
           <row key="lockup" align="center" gap="md" role="omp.welcome.lockup">
             {state.welcomeLogoBlobId ? (
               <image
@@ -2124,6 +2393,15 @@ export function TranscriptView(props: TranscriptViewProps): JSX.Element {
 
         const turnNodes: JSX.Element[] = [];
 
+        if (turn.branched) {
+          const branchKey = `${turnPrefix}branch`;
+          if (!isEvicted(branchKey)) {
+            turnNodes.push(
+              <rule key={branchKey} role="omp.branch" variant="pin" label="Branch" icon="branch" />
+            );
+          }
+        }
+
         if (turn.user) {
           const userKey = `${turnPrefix}user`;
           if (!isEvicted(userKey)) {
@@ -2131,6 +2409,8 @@ export function TranscriptView(props: TranscriptViewProps): JSX.Element {
               <card
                 key={userKey}
                 role="omp.user"
+                chatPart="prompt"
+                at={userTs > 0 ? userTs : undefined}
                 tone="user"
                 actions={{
                   menu: [
@@ -2222,10 +2502,20 @@ export function TranscriptView(props: TranscriptViewProps): JSX.Element {
                 turn.forkMessageId &&
                 callbacks.onForkTurn
             );
+            const firstRef = group.refs[0];
+            const replyAt =
+              firstRef?.kind === 'thought'
+                ? (turn.thoughts.find(t => t.id === firstRef.id)?.startedAt ?? turn.startedAt)
+                : firstRef?.kind === 'assistant'
+                  ? (turn.assistantSegments.find(s => s.id === firstRef.id)?.startedAt ??
+                    turn.startedAt)
+                  : turn.startedAt;
             turnNodes.push(
               <col
                 key={nodeKey}
-                role="omp.assistant"
+                role={turn.rewound ? 'omp.assistant.rewound' : 'omp.assistant'}
+                chatPart="reply"
+                at={replyAt}
                 {...(canForkAssistant
                   ? {
                       actions: {
@@ -2243,6 +2533,27 @@ export function TranscriptView(props: TranscriptViewProps): JSX.Element {
                     }
                   : {})}
               >
+                {turn.rewound ? (
+                  <badge key="rewound-tag" role="omp.assistant.rewound-tag" text={isZh ? '已回退' : 'rewound'} tone="muted" />
+                ) : null}
+                {turn.recovered ? (
+                  <section key="recovered" role="omp.assistant.recovered" head={isZh ? '已恢复' : 'Recovered'} collapsible collapsed={true} />
+                ) : null}
+                {turn.status === 'streaming' &&
+                isLastTurn &&
+                group.refs.length === 0 &&
+                !turn.assistantText ? (
+                  <section
+                    key="request"
+                    role="omp.assistant.request"
+                    head={
+                      <row gap="xs" align="center">
+                        <spinner key="spin" style="starburst" role="omp.assistant.request.spin" />
+                        <text key="lbl" spans={[{ t: isZh ? '请求中…' : 'Requesting…', s: 'muted' }]} />
+                      </row>
+                    }
+                  />
+                ) : null}
                 {group.refs.map(ref => {
                   if (ref.kind === 'thought') {
                     const thought = turn.thoughts.find(t => t.id === ref.id);
@@ -2283,6 +2594,9 @@ export function TranscriptView(props: TranscriptViewProps): JSX.Element {
                       <section
                         key={thought.id}
                         role={isLive ? 'omp.thinking.live' : 'omp.thinking'}
+                        chatPart="thought"
+                        live={isLive}
+                        at={thought.startedAt}
                         title={isLive ? undefined : thoughtTokenTitle}
                         took={isLive ? undefined : elapsedMs}
                         collapsible
@@ -2337,13 +2651,45 @@ export function TranscriptView(props: TranscriptViewProps): JSX.Element {
                       locale,
                     });
 
-                    return (
+                    return state.supportsAnnotate && turn.status !== 'streaming' && callbacks.onAddAnnotation ? (
+                      <doc
+                        key={seg.id}
+                        text={renderedText}
+                        comment={true}
+                        comments={(turn.annotations ?? []).map(a => ({
+                          id: a.id,
+                          quote: a.quote,
+                          at: a.at,
+                          note: a.note,
+                        }))}
+                        onComment={ev => {
+                          if (ev.quote) {
+                            callbacks.onAddAnnotation?.(turn.index, ev.quote, ev.at ?? 0, ev.note);
+                          }
+                        }}
+                        onUncomment={ev => {
+                          callbacks.onRemoveAnnotation?.(turn.index, ev.comment);
+                        }}
+                      />
+                    ) : (
                       <md
                         key={seg.id}
                         text={renderedText}
                         stream={isStreamingSeg}
                         cwd={state.displayCwd}
                         icons
+                        links={state.supportsLinks ? ['conversation', 'oma'] : undefined}
+                        onAction={
+                          state.supportsLinks && callbacks.onLinkAction
+                            ? {
+                                link: ev => {
+                                  if (typeof ev.value === 'string') {
+                                    callbacks.onLinkAction?.(ev.value);
+                                  }
+                                },
+                              }
+                            : undefined
+                        }
                       />
                     );
                   }
@@ -2403,12 +2749,37 @@ export function TranscriptView(props: TranscriptViewProps): JSX.Element {
             const meta: readonly (readonly SpanData[])[] | undefined = previewNames
               ? [[{ t: previewNames, s: 'muted' }]]
               : undefined;
+            const earliestStartedAt = group.tools.reduce(
+              (min, t) => Math.min(min, t.startedAt),
+              group.tools[0]!.startedAt
+            );
+            const readImages = group.tools.filter(t => Boolean(t.imageBlobId));
+            if (readImages.length > 0) {
+              const galleryKey = `${turnPrefix}reads-${group.tools[0]!.toolCallId}`;
+              if (!isEvicted(galleryKey)) {
+                turnNodes.push(
+                  <col key={galleryKey} role="omp.reads" at={earliestStartedAt} gap="xs">
+                    <row key="images" role="omp.reads.images" gap="sm" wrap align="start">
+                      {readImages.map(imgTool => (
+                        <image
+                          key={imgTool.toolCallId}
+                          role="omp.reads.image"
+                          blob={imgTool.imageBlobId}
+                          alt={imgTool.target ?? 'Image'}
+                        />
+                      ))}
+                    </row>
+                  </col>
+                );
+              }
+            }
             turnNodes.push(
               <tool
                 key={nodeKey}
                 role="omp.tool.read"
                 name="read"
                 title="Read"
+                at={earliestStartedAt}
                 target={`${group.tools.length} ${group.tools.length === 1 ? 'file' : 'files'}`}
                 targetKind="text"
                 meta={meta}
@@ -2494,6 +2865,40 @@ export function TranscriptView(props: TranscriptViewProps): JSX.Element {
             return;
           }
 
+          if (group.kind === 'receipt') {
+            const receiptKey = `${turnPrefix}${group.receipt.id}`;
+            if (!isEvicted(receiptKey)) {
+              turnNodes.push(renderFleetReceiptBlock(group.receipt, callbacks.onTrayAction, receiptKey));
+            }
+            return;
+          }
+
+          if (group.kind === 'sent') {
+            const sentKey = `${turnPrefix}${group.sent.id}`;
+            if (!isEvicted(sentKey)) {
+              turnNodes.push(renderFleetSentRow(group.sent, sentKey));
+            }
+            return;
+          }
+
+          if (group.kind === 'irc') {
+            const ircKey = `${turnPrefix}${group.irc.id}`;
+            if (!isEvicted(ircKey)) {
+              turnNodes.push(renderIrcCard(group.irc, now, callbacks.onToggleIrcMessage, ircKey));
+            }
+            return;
+          }
+
+          if (group.kind === 'ask-fold') {
+            const askKey = `${turnPrefix}${group.askFold.id}`;
+            if (!isEvicted(askKey)) {
+              turnNodes.push(
+                renderAnsweredQuestionFold(group.askFold, callbacks.onToggleAnsweredQuestion, askKey)
+              );
+            }
+            return;
+          }
+
           const noticeKey = `${turnPrefix}${group.notice.id}`;
           if (isEvicted(noticeKey)) return;
           turnNodes.push(renderNotice(group.notice, callbacks.onToggleNotice, noticeKey));
@@ -2503,7 +2908,7 @@ export function TranscriptView(props: TranscriptViewProps): JSX.Element {
           const endKey = `${turnPrefix}assistant-end`;
           if (!isEvicted(endKey)) {
             turnNodes.push(
-              <col key={endKey} role="omp.assistant">
+              <col key={endKey} role={turn.rewound ? 'omp.assistant.rewound' : 'omp.assistant'} chatPart="reply" at={turn.startedAt}>
                 {footerNodes}
               </col>
             );
