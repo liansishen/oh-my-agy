@@ -143,9 +143,12 @@ export const TERMINAL_FEATURES = [
    'flow',
    'font',
    'pace',
+   'annotate',
    'window',
    'picker-tap',
    'inline',
+   'hold',
+   'links',
 ] as const;
 
 /** A terminal feature of the `hello` reply, or a newer one. */
@@ -222,6 +225,8 @@ export interface OpenMessage {
    readonly adopt?: boolean;
    readonly closable?: boolean;
    readonly chat?: boolean;
+   /** `true` on a `screen` surface: draw it in place of the live inline one (terminal feature `inline`). */
+   readonly inline?: boolean;
    /** The base face of the surface's regions; Tern's default is `"mono"`. */
    readonly font?: SurfaceFont;
 }
@@ -505,6 +510,14 @@ export interface VisibleEvent {
    readonly raw: JsonObject;
 }
 
+/** The window reads and shows the pane's checkout (its branch, changes and pull request) itself. */
+export interface CheckoutEvent {
+   readonly ev: 'checkout';
+   readonly sf?: string;
+   readonly shown: boolean;
+   readonly raw: JsonObject;
+}
+
 /**
  * A node was folded or unfolded (`collapsed`), or a menu, a select or a
  * trace step opened or closed (`open`, with the menu or step as `item`).
@@ -537,6 +550,16 @@ export interface ActivateEvent {
    readonly id: string;
    readonly item: string;
    readonly values?: FormValues;
+   readonly raw: JsonObject;
+}
+
+/** A windowed `picker` asks for entries `from` (inclusive) to `to` (exclusive) of its list. */
+export interface RangeEvent {
+   readonly ev: 'range';
+   readonly sf: string;
+   readonly id: string;
+   readonly from: number;
+   readonly to: number;
    readonly raw: JsonObject;
 }
 
@@ -702,9 +725,11 @@ export type TspEvent =
    | LocaleEvent
    | FeaturesEvent
    | VisibleEvent
+   | CheckoutEvent
    | ToggleEvent
    | SelectEvent
    | ActivateEvent
+   | RangeEvent
    | ActionEvent
    | ChangeEvent
    | InputEvent
@@ -833,6 +858,12 @@ export function decodeEvent(raw: JsonObject): TspEvent {
             ? defined<VisibleEvent>({ ev, visible, raw }, { sf })
             : unknown();
       }
+      case 'checkout': {
+         const shown = bool(raw, 'shown');
+         return shown !== undefined
+            ? defined<CheckoutEvent>({ ev, shown, raw }, { sf })
+            : unknown();
+      }
       case 'toggle': {
          const collapsed = bool(raw, 'collapsed');
          const open = bool(raw, 'open');
@@ -852,6 +883,14 @@ export function decodeEvent(raw: JsonObject): TspEvent {
             { ev, sf, id, item, raw },
             { values: formValues(raw) }
          );
+      }
+      case 'range': {
+         const from = num(raw, 'from');
+         const to = num(raw, 'to');
+         if (sf === undefined || id === undefined || from === undefined || to === undefined) {
+            return unknown();
+         }
+         return { ev, sf, id, from, to, raw };
       }
       case 'action': {
          const act = str(raw, 'act');
