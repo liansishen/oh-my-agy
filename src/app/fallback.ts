@@ -47,11 +47,16 @@ export interface CliOptions {
   continue: boolean;
   resume?: string;
   resumeKind?: ResumeKind;
+  openResumePicker: boolean;
   sessions: boolean;
   model?: string;
   thought?: string;
   mode?: string;
   addDirs: string[];
+  agent?: string;
+  dangerouslySkipPermissions: boolean;
+  sandbox: boolean;
+  logFile?: string;
   agyBin?: string;
   locale?: LocalePreference;
   plain: boolean;
@@ -102,8 +107,11 @@ export function stripOuterQuotes(raw: string): string {
 export function parseCliArgs(argv: readonly string[]): CliOptions {
   const options: CliOptions = {
     continue: false,
+    openResumePicker: false,
     sessions: false,
     addDirs: [],
+    dangerouslySkipPermissions: false,
+    sandbox: false,
     plain: false,
     noFallback: false,
     version: false,
@@ -112,6 +120,27 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
   };
 
   let positionalOnly = false;
+
+  const parseGoBool = (raw: string): boolean | null => {
+    switch (raw) {
+      case '1':
+      case 't':
+      case 'T':
+      case 'true':
+      case 'TRUE':
+      case 'True':
+        return true;
+      case '0':
+      case 'f':
+      case 'F':
+      case 'false':
+      case 'FALSE':
+      case 'False':
+        return false;
+      default:
+        return null;
+    }
+  };
 
   const takeValue = (flag: string, inlineValue: string | undefined, index: number): [string, number] => {
     if (inlineValue !== undefined) {
@@ -145,29 +174,70 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
 
     let flag = arg;
     let inlineValue: string | undefined;
-    if (arg.startsWith('--') || arg.startsWith('-r=')) {
-      const eq = arg.indexOf('=');
-      if (eq > 0) {
-        flag = arg.slice(0, eq);
-        inlineValue = arg.slice(eq + 1);
-      }
+    const eq = arg.indexOf('=');
+    if (eq > 0 && (arg.startsWith('--') || arg.startsWith('-'))) {
+      const candidate = arg.slice(0, eq);
+      // Preserve strict error for `--plain=true` etc. while supporting Go-style `-flag=val`
+      flag = candidate;
+      inlineValue = arg.slice(eq + 1);
     }
 
-    switch (flag) {
+    // Normalize Go-style single-dash long flags for agy compatibility
+    const normalizedFlag =
+      flag.startsWith('--') || flag.length === 2
+        ? flag
+        : (() => {
+            const bare = flag.slice(1);
+            switch (bare) {
+              case 'continue':
+              case 'resume':
+              case 'conversation':
+              case 'model':
+              case 'effort':
+              case 'thought':
+              case 'mode':
+              case 'prompt-interactive':
+              case 'add-dir':
+              case 'agent':
+              case 'dangerously-skip-permissions':
+              case 'sandbox':
+              case 'log-file':
+                return `--${bare}`;
+              default:
+                return flag;
+            }
+          })();
+
+    switch (normalizedFlag) {
       case '-c':
-      case '--continue':
+      case '--continue': {
         if (inlineValue !== undefined) {
-          throw new CliParseError(`Option ${flag} does not accept a value`);
+          const parsed = parseGoBool(inlineValue);
+          if (parsed === null) {
+            throw new CliParseError(`Option ${flag} does not accept a value`);
+          }
+          options.continue = parsed;
+        } else {
+          options.continue = true;
         }
-        options.continue = true;
         break;
+      }
       case '-r':
       case '--resume':
       case '--conversation': {
-        const [val, nextIdx] = takeValue(flag, inlineValue, i);
-        options.resume = val;
-        options.resumeKind = 'resume';
-        i = nextIdx;
+        if (inlineValue !== undefined) {
+          options.resume = inlineValue;
+          options.resumeKind = 'resume';
+        } else {
+          const next = argv[i + 1];
+          if (next !== undefined && !next.startsWith('-')) {
+            options.resume = next;
+            options.resumeKind = 'resume';
+            i += 1;
+          } else {
+            options.openResumePicker = true;
+          }
+        }
         break;
       }
       case '--restore': {
@@ -190,6 +260,13 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
         }
         options.sessions = true;
         break;
+      case '-i':
+      case '--prompt-interactive': {
+        const [val, nextIdx] = takeValue(flag, inlineValue, i);
+        options.promptParts.push(val);
+        i = nextIdx;
+        break;
+      }
       case '--model': {
         const [val, nextIdx] = takeValue(flag, inlineValue, i);
         options.model = val;
@@ -212,6 +289,42 @@ export function parseCliArgs(argv: readonly string[]): CliOptions {
       case '--add-dir': {
         const [val, nextIdx] = takeValue(flag, inlineValue, i);
         options.addDirs.push(val);
+        i = nextIdx;
+        break;
+      }
+      case '--agent': {
+        const [val, nextIdx] = takeValue(flag, inlineValue, i);
+        options.agent = val;
+        i = nextIdx;
+        break;
+      }
+      case '--dangerously-skip-permissions': {
+        if (inlineValue !== undefined) {
+          const parsed = parseGoBool(inlineValue);
+          if (parsed === null) {
+            throw new CliParseError(`Option ${flag} expects a boolean value`);
+          }
+          options.dangerouslySkipPermissions = parsed;
+        } else {
+          options.dangerouslySkipPermissions = true;
+        }
+        break;
+      }
+      case '--sandbox': {
+        if (inlineValue !== undefined) {
+          const parsed = parseGoBool(inlineValue);
+          if (parsed === null) {
+            throw new CliParseError(`Option ${flag} expects a boolean value`);
+          }
+          options.sandbox = parsed;
+        } else {
+          options.sandbox = true;
+        }
+        break;
+      }
+      case '--log-file': {
+        const [val, nextIdx] = takeValue(flag, inlineValue, i);
+        options.logFile = val;
         i = nextIdx;
         break;
       }
@@ -405,6 +518,22 @@ export function translateFallbackArgs(
     }
   }
 
+  if (options.agent !== undefined && options.agent.trim() !== '') {
+    args.push('--agent', options.agent.trim());
+  }
+
+  if (options.dangerouslySkipPermissions) {
+    args.push('--dangerously-skip-permissions');
+  }
+
+  if (options.sandbox) {
+    args.push('--sandbox');
+  }
+
+  if (options.logFile !== undefined && options.logFile.trim() !== '') {
+    args.push('--log-file', options.logFile.trim());
+  }
+
   if (options.initialPrompt !== undefined && options.initialPrompt.trim() !== '') {
     args.push('-i', options.initialPrompt);
   }
@@ -428,14 +557,19 @@ export function formatHelpText(locale: SupportedLocale = 'en'): string {
       '',
       '参数:',
       '  -c, --continue              继续当前目录下的最近一次会话',
-      '  -r, --resume <id|file>      通过会话 ID 或 oma 锚点 JSON 文件恢复会话（别名: --conversation）',
+      '  -r, --resume [id|file]      通过会话 ID 或锚点文件恢复会话（无参数时打开 /resume 选择器）',
       '      --restore <id|file>     --resume 的别名（兼容 Tern 会话恢复插件）',
       '      --fork <id|file>        通过 ACP session/fork 分叉会话（旧版 agy 回退加载原会话）',
       '      --sessions              启动后立即打开 /resume 会话选择器',
+      '  -i, --prompt-interactive <p> 启动后发送初始提示词并保持交互模式',
       '      --model <model>         初始模型（基础名或带思考深度后缀的完整 ID）',
-      '      --thought <level>       初始思考深度（low|medium|high|xhigh|max；别名: --effort）',
+      '      --thought <level>       初始思考深度（minimal|low|medium|high|xhigh|max；别名: --effort）',
       '      --mode <mode>           初始权限模式（default|accept-edits|auto|plan）',
       '      --add-dir <dir>         添加额外的工作区目录（可重复指定）',
+      '      --agent <name>          透传给 agy acp 的自定义 Agent 名称',
+      '      --dangerously-skip-permissions 透传给 agy acp 跳过权限确认',
+      '      --sandbox               透传给 agy acp 启用终端沙箱（可用 -sandbox=false 关闭）',
+      '      --log-file <path>       透传给 agy acp 的日志文件路径',
       '      --agy-bin <path>        指定 agy 可执行文件路径（默认从 PATH 查找）',
       '      --locale <tag>          设置界面语言（auto|en|zh-CN）',
       '      --plain                 强制使用纯文本交互 REPL 模式（不启用 TSP）',
@@ -453,14 +587,19 @@ export function formatHelpText(locale: SupportedLocale = 'en'): string {
     '',
     'Flags:',
     '  -c, --continue              Continue the most recent session in current directory',
-    '  -r, --resume <id|file>      Resume a session by ID or oma anchor JSON file (alias: --conversation)',
+    '  -r, --resume [id|file]      Resume a session by ID or anchor JSON (omit value to open picker)',
     '      --restore <id|file>     Alias for --resume (Tern reopen plugin compatibility)',
     '      --fork <id|file>        Fork a session via ACP session/fork (falls back to loading original on older agy)',
     '      --sessions              Open /resume session picker immediately on startup',
+    '  -i, --prompt-interactive <p> Send initial prompt and stay interactive',
     '      --model <model>         Initial model (base name or full ID with thought suffix)',
-    '      --thought <level>       Initial thought level (low|medium|high|xhigh|max; alias: --effort)',
+    '      --thought <level>       Initial thought level (minimal|low|medium|high|xhigh|max; alias: --effort)',
     '      --mode <mode>           Initial permission mode (default|accept-edits|auto|plan)',
     '      --add-dir <dir>         Add extra workspace directory (repeatable)',
+    '      --agent <name>          Forward custom agent name to agy acp',
+    '      --dangerously-skip-permissions Forward flag to agy acp',
+    '      --sandbox               Forward terminal sandbox flag to agy acp (disable with -sandbox=false)',
+    '      --log-file <path>       Forward log file path to agy acp',
     '      --agy-bin <path>        Override agy executable path (default: agy from PATH)',
     '      --locale <tag>          Override interface language (auto|en|zh-CN)',
     '      --plain                 Force plain text line-based REPL mode (no TSP)',

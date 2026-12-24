@@ -34,6 +34,7 @@ export type CommandAction =
   | { readonly type: 'open_swarm_board'; readonly query?: string }
   | { readonly type: 'open_settings'; readonly page?: SettingsPageId }
   | { readonly type: 'open_status' }
+  | { readonly type: 'open_session_info' }
   | { readonly type: 'open_context' }
   | { readonly type: 'open_usage' }
   | { readonly type: 'open_jobs' }
@@ -54,6 +55,10 @@ export type CommandAction =
   | { readonly type: 'set_mode'; readonly mode: string }
   | { readonly type: 'todo'; readonly argsText: string }
   | { readonly type: 'rename_session'; readonly title: string }
+  | { readonly type: 'fork_session'; readonly turnNumber?: number }
+  | { readonly type: 'rewind_session'; readonly turnNumber?: number }
+  | { readonly type: 'move_cwd'; readonly path: string }
+  | { readonly type: 'show_changelog' }
   | { readonly type: 'open_help' }
   | { readonly type: 'quit' }
   | {
@@ -83,6 +88,7 @@ export interface CommandActionExecutor {
   openSwarmBoard?(query: string): void | Promise<void>;
   openSettings?(page?: SettingsPageId): void | Promise<void>;
   openStatus?(): void | Promise<void>;
+  openSessionInfo?(): void | Promise<void>;
   openContext?(): void | Promise<void>;
   openUsage?(): void | Promise<void>;
   openJobs?(): void | Promise<void>;
@@ -106,6 +112,10 @@ export interface CommandActionExecutor {
   setMode(mode: string): void | Promise<void>;
   handleTodo?(argsText: string): void | Promise<void>;
   renameSession?(title: string): void | Promise<void>;
+  forkSession?(turnNumber?: number): void | Promise<void>;
+  rewindSession?(turnNumber?: number): void | Promise<void>;
+  moveCwd?(path: string): void | Promise<void>;
+  showChangelog?(): void | Promise<void>;
   openHelp(): void | Promise<void>;
   quit(): void | Promise<void>;
   passthroughPrompt(text: string, commandName: string, source: 'oma' | 'agy'): void | Promise<void>;
@@ -394,6 +404,8 @@ function buildBuiltinAction(
       return { type: 'open_settings', page: 'permissions' };
     case 'status':
       return { type: 'open_status' };
+    case 'info':
+      return { type: 'open_session_info' };
     case 'context':
       return { type: 'open_context' };
     case 'usage':
@@ -441,6 +453,24 @@ function buildBuiltinAction(
       return { type: 'todo', argsText: parsed.argsText };
     case 'rename':
       return { type: 'rename_session', title: parsed.argsText };
+    case 'fork': {
+      const trimmed = parsed.argsText.trim();
+      const num = /^\d+$/.test(trimmed) ? Number.parseInt(trimmed, 10) : undefined;
+      return num !== undefined && num >= 1
+        ? { type: 'fork_session', turnNumber: num }
+        : { type: 'fork_session' };
+    }
+    case 'rewind': {
+      const trimmed = parsed.argsText.trim();
+      const num = /^\d+$/.test(trimmed) ? Number.parseInt(trimmed, 10) : undefined;
+      return num !== undefined && num >= 1
+        ? { type: 'rewind_session', turnNumber: num }
+        : { type: 'rewind_session' };
+    }
+    case 'cd':
+      return { type: 'move_cwd', path: parsed.argsText };
+    case 'changelog':
+      return { type: 'show_changelog' };
   }
 }
 
@@ -463,6 +493,9 @@ export async function executeCommandAction(
       return;
     case 'open_status':
       await executor.openStatus?.();
+      return;
+    case 'open_session_info':
+      await executor.openSessionInfo?.();
       return;
     case 'open_context':
       await executor.openContext?.();
@@ -538,6 +571,18 @@ export async function executeCommandAction(
       return;
     case 'rename_session':
       await executor.renameSession?.(action.title);
+      return;
+    case 'fork_session':
+      await executor.forkSession?.(action.turnNumber);
+      return;
+    case 'rewind_session':
+      await executor.rewindSession?.(action.turnNumber);
+      return;
+    case 'move_cwd':
+      await executor.moveCwd?.(action.path);
+      return;
+    case 'show_changelog':
+      await executor.showChangelog?.();
       return;
     case 'open_help':
       await executor.openHelp();

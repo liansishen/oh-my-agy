@@ -133,6 +133,11 @@ export interface ComposerCallbacks {
   readonly onOpenJobs?: (jobId?: string) => void;
   readonly onOpenGit?: () => void;
   readonly onTrayAction?: (act: string, ref: string) => void;
+  readonly onMoveSession?: (dir: string) => void;
+  readonly onFocusSubagent?: (nameOrRef: string) => void;
+  readonly onExitSubagentFocus?: () => void;
+  readonly onClearComposerTarget?: () => void;
+  readonly onConfirmSecretPaste?: (mode: 'redacted' | 'raw' | 'cancel') => void;
   readonly onEditQueuedMessage?: (id: string) => void;
   readonly onSteerQueuedMessage?: (id: string) => void;
   readonly onCancelQueuedCompaction?: (id: string) => void;
@@ -201,6 +206,7 @@ export interface StreamingWorkingPhaseOptions {
   readonly jobLines?: readonly JobLineItem[];
   readonly isSwarmWorking?: boolean;
   readonly swarmWorkingCount?: number;
+  readonly activePlanStep?: string;
   readonly now?: number;
 }
 
@@ -314,7 +320,7 @@ export function resolveStreamingWorkingPhase(
   }
 
   return {
-    label: 'Working…',
+    label: options?.activePlanStep?.trim() || 'Working…',
     startedAt: latestEndedAt ?? workingStartedAt ?? activeTurn.startedAt,
   };
 }
@@ -552,6 +558,11 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
   const swarmWorkingNames = state.swarmWorkingNames ?? [];
   const swarmWorkingCount =
     state.swarmSnapshot?.counts.workingMembers ?? swarmWorkingNames.length;
+  const activePlanStep =
+    plan?.phases
+      ?.flatMap(p => p.items)
+      .find(item => item.status === 'active')?.text ??
+    plan?.entries.find(item => item.status === 'active')?.text;
   const streamingPhase =
     !hasPendingApproval && state.isStreaming
       ? resolveStreamingWorkingPhase(activeTurn, workingStartedAt, {
@@ -559,6 +570,7 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
           jobLines: state.jobLines,
           isSwarmWorking,
           swarmWorkingCount,
+          activePlanStep,
           now,
         })
       : undefined;
@@ -780,6 +792,18 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
   const effortLevel = normalizeEffortLevel(controls.currentThoughtLevel);
   const effortDisplay =
     controls.currentThoughtLevelName || controls.currentThoughtLevel || effortLevel;
+  const availableEffortLevels =
+    controls.availableThoughtLevels.length > 0
+      ? controls.availableThoughtLevels.map(c => normalizeEffortLevel(c.value))
+      : undefined;
+  const isBtwDraft = /^\/btw(?:\s|$)/i.test(draft.text.trimStart());
+  const rateTpsText = formatTpsText(state.sessionMetrics?.currentTps);
+  const isStreamingRateTps = Boolean(state.sessionMetrics?.isStreamingTps);
+  const composerHostChips: readonly ('place' | 'git' | 'pull')[] = state.hostCheckoutShown
+    ? ['place', 'git', 'pull']
+    : state.gitStatus !== null
+      ? ['place', 'pull']
+      : ['place', 'git', 'pull'];
 
   const decor = computeEditorDecor(draft.text);
   const ghost = computeEditorGhost(draft, commands, state.completion.open);
@@ -808,9 +832,9 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
   return (
     <col>
       {supportsTray ? (
-        <row key="hud" role="omp.hud" justify="end" hidden={true} />
+        <row key="hud" role="omp.hud" chatPart="hud" justify="end" hidden={true} />
       ) : showHudRow ? (
-        <row key="hud" role="omp.hud" justify="end">
+        <row key="hud" role="omp.hud" chatPart="hud" justify="end">
           <row key="running" role="omp.hud.pill" align="center">
             {showSwarmBeeSeg ? (
               <row
@@ -910,7 +934,7 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
         <row key="activity" role="omp.hud.activity" align="center" gap="sm">
           {showWorkingBar ? (
             <col key="status" role="omp.hud.status" grow={1}>
-              <row key="working" role="omp.working" align="center" gap="sm">
+              <row key="working" role="omp.working" chatPart="working" align="center" gap="sm">
                 <spinner
                   key="spinner"
                   style="starburst"
@@ -1010,7 +1034,7 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
       ) : null}
 
       {state.queuedMessages.length > 0 ? (
-        <col key="queue" role="omp.queue" gap="xs">
+        <col key="queue" role="omp.queue" chatPart="queue" gap="xs">
           {state.queuedMessages.map((item, index) => {
             const kind = item.mode === 'steer' ? 'steering' : 'follow-up';
             const lead = index === 0 && state.queuedMessages.length > 1;
@@ -1082,12 +1106,124 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
         </col>
       ) : null}
 
+      {state.pendingSecretPaste ? (
+        <row key="secret-paste" role="omp.secret-paste" gap="sm" align="center" wrap>
+          <text
+            key="censor"
+            role="omp.secret-paste.censor"
+            spans={[{ t: state.pendingSecretPaste.censorPreview, s: 'warning mono' }]}
+            wrap="none"
+            truncate="end"
+          />
+          <text
+            key="facts"
+            role="omp.secret-paste.facts"
+            spans={[{ t: state.pendingSecretPaste.summary, s: 'muted' }]}
+            wrap="word"
+            grow={1}
+          />
+          <row key="actions" role="omp.actions" composerPart="actions" gap="xs" align="center">
+            <button
+              key="redacted"
+              role="omp.btn"
+              size="sm"
+              variant="primary"
+              text={locale === 'zh-CN' ? '粘贴脱敏版' : 'Paste redacted'}
+              onClick={() => callbacks.onConfirmSecretPaste?.('redacted')}
+            />
+            <button
+              key="raw"
+              role="omp.btn"
+              size="sm"
+              text={locale === 'zh-CN' ? '粘贴原文' : 'Paste raw'}
+              onClick={() => callbacks.onConfirmSecretPaste?.('raw')}
+            />
+            <button
+              key="cancel"
+              role="omp.btn"
+              size="sm"
+              variant="quiet"
+              text={locale === 'zh-CN' ? '取消' : 'Cancel'}
+              onClick={() => callbacks.onConfirmSecretPaste?.('cancel')}
+            />
+          </row>
+        </row>
+      ) : null}
+
       <col
         key="composer"
-        role="omp.editor"
+        role={isBtwDraft ? 'omp.editor.btw' : hasActiveQuestion ? 'omp.editor.ask' : 'omp.editor'}
+        chatPart="composer"
+        composerPart="composer"
+        markdown={true}
+        foldUnfocused={true}
+        ask={hasActiveQuestion ? true : undefined}
+        stay={isBtwDraft ? true : undefined}
         folded={hasActiveQuestion ? true : undefined}
         tone={state.isStreaming || hasActiveBgTasks ? 'pending' : undefined}
+        onAction={{
+          'session.move': ev => {
+            const dir = typeof ev.value === 'string' ? ev.value : '';
+            callbacks.onMoveSession?.(dir);
+          },
+          'focus:Main': () => callbacks.onExitSubagentFocus?.(),
+          ...Object.fromEntries(
+            (tray?.items ?? [])
+              .filter(item => item.item === 'agent')
+              .map(item => [`focus:${item.name}`, () => callbacks.onFocusSubagent?.(item.ref)]),
+          ),
+        }}
       >
+        {state.focusedSubagent ? (
+          <row key="focus" role="omp.composer.focus" composerPart="fold-row" gap="xs" align="center">
+            <icon key="eye" name="eye" />
+            <row
+              key="main"
+              role="omp.composer.crumb"
+              composerPart="crumb"
+              gap="xs"
+              align="center"
+              actions={{ click: 'focus:Main' }}
+              onClick={() => callbacks.onExitSubagentFocus?.()}
+            >
+              <text key="label" text="Main" wrap="none" />
+              <icon key="arrow" name="chevron-right" tone="muted" />
+            </row>
+            <text
+              key="agent"
+              role="omp.composer.agent"
+              text={state.focusedSubagent.name}
+              wrap="none"
+              truncate="end"
+              grow={1}
+            />
+            {state.focusedSubagent.model ? (
+              <badge key="model" text={state.focusedSubagent.model} tone="muted" />
+            ) : null}
+            <badge
+              key="status"
+              text={state.focusedSubagent.status}
+              tone={
+                state.focusedSubagent.status === 'failed'
+                  ? 'error'
+                  : state.focusedSubagent.status === 'running'
+                    ? 'warning'
+                    : 'muted'
+              }
+            />
+            <button
+              key="back"
+              role="omp.composer.exit"
+              composerPart="exit"
+              text="Back"
+              size="sm"
+              keys={['escape']}
+              actions={{ click: 'focus:Main' }}
+              onClick={() => callbacks.onExitSubagentFocus?.()}
+            />
+          </row>
+        ) : (
+        <>
         <meter
           key="context"
           role="omp.composer.context"
@@ -1112,7 +1248,7 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
         />
 
         {state.pendingAttachments.length > 0 ? (
-          <row key="chips" gap="sm" wrap role="omp.composer.chips">
+          <row key="chips" gap="sm" wrap role="omp.composer.chips" composerPart="attachments">
             {state.pendingAttachments.map(att => {
               const iconName =
                 att.kind === 'image' ? 'image' : att.kind === 'paste' ? 'clipboard' : 'file';
@@ -1184,7 +1320,46 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
           </row>
         ) : null}
 
-        <row key="line" role="omp.composer.line" align="start" gap="sm">
+        {state.composerTargetAgent ? (
+          <row
+            key="to"
+            role="omp.composer.to"
+            composerPart="fold-row"
+            ref={state.composerTargetAgent.ref}
+            status={state.composerTargetAgent.status}
+            gap="xs"
+            align="center"
+          >
+            <text
+              key="name"
+              role="omp.composer.to.name"
+              spans={[{ t: `→ ${state.composerTargetAgent.name}`, s: 'strong accent' }]}
+              wrap="none"
+            />
+            {state.composerTargetAgent.doing ? (
+              <text
+                key="doing"
+                role="omp.composer.to.doing"
+                spans={[{ t: state.composerTargetAgent.doing, s: 'muted' }]}
+                wrap="none"
+                truncate="end"
+                grow={1}
+              />
+            ) : (
+              <spacer key="fill" grow={1} />
+            )}
+            <button
+              key="clear"
+              icon="x"
+              size="sm"
+              variant="quiet"
+              aria={locale === 'zh-CN' ? '取消定向发送' : 'Clear addressed agent'}
+              onClick={() => callbacks.onClearComposerTarget?.()}
+            />
+          </row>
+        ) : null}
+
+        <row key="line" role="omp.composer.line" composerPart="fold-row" align="start" gap="sm">
           <row
             key="mode"
             role="omp.composer.mode"
@@ -1221,10 +1396,19 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
           />
         </row>
 
-        <row key="bar" role="omp.composer.bar" gap="sm" align="center">
+        <row
+          key="bar"
+          role="omp.composer.bar"
+          composerPart="bar"
+          responsive={true}
+          hostChips={composerHostChips}
+          gap="sm"
+          align="center"
+        >
           <row
             key="model"
             role={isOrchestratorActive ? 'oma.composer.model.orchestrator' : 'omp.composer.model'}
+            composerPart="model"
             mark={orchestratorMark}
             gap="xs"
             align="center"
@@ -1236,7 +1420,9 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
               <effort
                 key="effort"
                 level={effortLevel}
+                levels={availableEffortLevels}
                 role="omp.composer.model.effort"
+                composerPart="effort"
                 title={
                   locale === 'zh-CN'
                     ? `思考深度：${effortDisplay}（点击切换）`
@@ -1299,6 +1485,7 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
               <effort
                 key="effort"
                 level={plannerCapsule.thoughtLevel}
+                levels={availableEffortLevels}
                 role="oma.composer.planner.effort"
                 title={plannerCapsule.effortTitle}
                 actions={{ click: 'planner.thinking.cycle' }}
@@ -1339,6 +1526,7 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
               <effort
                 key="effort"
                 level={executorCapsule.thoughtLevel}
+                levels={availableEffortLevels}
                 role="oma.composer.executor.effort"
                 title={executorCapsule.effortTitle}
                 actions={{ click: 'executor.thinking.cycle' }}
@@ -1353,9 +1541,29 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
             </row>
           ) : null}
 
+          {rateTpsText !== null ? (
+            <text
+              key="rate"
+              role="omp.composer.rate"
+              composerPart="rate"
+              tone={isStreamingRateTps ? 'info' : 'muted'}
+              spans={[{ t: rateTpsText, s: isStreamingRateTps ? 'info' : 'muted' }]}
+              wrap="none"
+              title={
+                isStreamingRateTps
+                  ? locale === 'zh-CN'
+                    ? `流式输出速率：${rateTpsText}`
+                    : `Streaming output speed: ${rateTpsText}`
+                  : locale === 'zh-CN'
+                    ? `上一轮输出速率：${rateTpsText}`
+                    : `Last turn output speed: ${rateTpsText}`
+              }
+            />
+          ) : null}
+
           {renderComposerExtras({
             locale,
-            gitStatus: state.gitStatus,
+            gitStatus: state.hostCheckoutShown ? null : state.gitStatus,
             sessionMetrics: state.sessionMetrics,
             usage: state.usage,
             autoCompactOverrideRaw: state.autoCompactOverrideRaw,
@@ -1374,6 +1582,7 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
             <text
               key="usage"
               role="omp.composer.usage"
+              composerPart="usage"
               text={costText}
               wrap="none"
             />
@@ -1427,6 +1636,8 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
             ))}
           </html.div>
         ) : null}
+        </>
+        )}
       </col>
     </col>
   );
@@ -1663,7 +1874,7 @@ function selectActiveQuotaGroup(
     const byThirdParty = metered.find(g => /claude|gpt/i.test(g.name));
     if (byThirdParty) return byThirdParty;
   }
-  if (/(gemini|orchestrator|neon|carbon|argon|hydrogen|flash)/.test(combined)) {
+  if (/(gemini|orchestrator|neon|carbon|argon|hydrogen|helium|flash)/.test(combined)) {
     const byGemini = metered.find(g => /gemini/i.test(g.name));
     if (byGemini) return byGemini;
   }
@@ -1713,6 +1924,40 @@ function buildQuotaStatusSegment(params: {
     params.currentModelName,
   );
   if (!group) return null;
+  const bucket5h = group.buckets.find(
+    b => b.window === '5h' && typeof b.remainingPercent === 'number',
+  );
+  const bucket7d = group.buckets.find(
+    b => (b.window === '7d' || b.window === 'weekly') && typeof b.remainingPercent === 'number',
+  );
+  if (params.showQuota && bucket5h && bucket7d) {
+    const minFrac = Math.min(
+      bucket5h.remainingFraction ?? 1,
+      bucket7d.remainingFraction ?? 1,
+    );
+    const tone: ModeSemanticTone = minFrac <= 0.3 ? 'warning' : 'success';
+    const parts: string[] = [
+      `5h ${Math.round(bucket5h.remainingPercent!)}%`,
+      `7d ${Math.round(bucket7d.remainingPercent!)}%`,
+    ];
+    const r5 =
+      bucket5h.resetAtMs !== undefined || bucket5h.resetTime
+        ? formatQuotaResetCountdown(bucket5h)
+        : undefined;
+    const r7 =
+      bucket7d.resetAtMs !== undefined || bucket7d.resetTime
+        ? formatQuotaResetCountdown(bucket7d)
+        : undefined;
+    const titleParts = [`${group.name}:`];
+    if (r5 && r5 !== '—') titleParts.push(`5h resets ${r5}`);
+    if (r7 && r7 !== '—') titleParts.push(`7d resets ${r7}`);
+    return {
+      text: parts.join(' · '),
+      tone,
+      title: `${titleParts.join(' ')} — `,
+    };
+  }
+
   const bucket = selectPrimaryQuotaBucket(group);
   if (!bucket) return null;
 
@@ -1796,15 +2041,13 @@ function renderComposerExtras(params: ComposerExtrasParams): JSX.Element {
     currentModelName,
   });
 
-  const tpsText = formatTpsText(sessionMetrics?.currentTps);
-  const isStreamingTps = Boolean(sessionMetrics?.isStreamingTps);
   const hasTokenMetrics = Boolean(
     sessionMetrics &&
       (sessionMetrics.totalInputTokens > 0 || sessionMetrics.totalOutputTokens > 0)
   );
 
   return (
-    <status key="extras" role="omp.composer.extras" transparent grow={1}>
+    <status key="extras" role="omp.composer.extras" composerPart="extras" transparent grow={1}>
       {gitStatus !== null ? (
         <seg
           key="git"
@@ -1822,26 +2065,6 @@ function renderComposerExtras(params: ComposerExtrasParams): JSX.Element {
           hovercard={buildGitHovercard(gitStatus, locale)}
           actions={{ click: 'status.git' }}
           onClick={() => onOpenGit?.()}
-        />
-      ) : null}
-      {tpsText !== null ? (
-        <seg
-          key="tps"
-          role="omp.composer.fact"
-          side="right"
-          priority={5}
-          tone={isStreamingTps ? 'info' : 'muted'}
-          icon="bolt"
-          spans={[{ t: tpsText, s: isStreamingTps ? 'info' : 'muted' }]}
-          title={
-            isStreamingTps
-              ? isZh
-                ? `流式输出速率：${tpsText}`
-                : `Streaming output speed: ${tpsText}`
-              : isZh
-                ? `上一轮输出速率：${tpsText}`
-                : `Last turn output speed: ${tpsText}`
-          }
         />
       ) : null}
       {hasTokenMetrics && sessionMetrics ? (

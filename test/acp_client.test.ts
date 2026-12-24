@@ -658,6 +658,7 @@ describe("src/acp/model.ts 双轨模型 ID 与动态 configOptions", () => {
       configOptions: makeStandardConfigOptions("gemini-4-neon", "high"),
     });
     expect(resolveThoughtLevelsForModel(customUrl, activeNeon).map((c) => c.value)).toEqual([
+      "minimal",
       "low",
       "medium",
       "high",
@@ -1831,11 +1832,13 @@ describe("src/acp/client.ts Mock ACP 端到端协议测试", () => {
       mcpServers: [{ name: "oma_todo", type: "http", url: "http://127.0.0.1:9999/mcp" }],
     });
 
-    // agy 1.5.28 per-turn fork with messageId -> _meta.jetbrains.air.fork.messageId
+    // agy 1.5.28 / AIR v1 per-turn fork with messageId, messageFingerprint, and messageOccurrence
     const perTurnForked = await client.forkSession({
       sessionId: "sess-orig",
       cwd: "/work/repo",
       messageId: "step-42-msg",
+      messageFingerprint: "sha256:abcd",
+      messageOccurrence: 2,
     });
     expect(perTurnForked.sessionId).toBe("sess-forked-1523");
     const forkRequests = harness.sentToServer.filter(
@@ -1850,7 +1853,10 @@ describe("src/acp/client.ts Mock ACP 端到端协议测试", () => {
         jetbrains: {
           air: {
             fork: {
+              version: 1,
               messageId: "step-42-msg",
+              messageFingerprint: "sha256:abcd",
+              messageOccurrence: 2,
             },
           },
         },

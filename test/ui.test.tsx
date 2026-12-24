@@ -918,7 +918,7 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
       host.allOps.some(op => op[0] === 'settle' && typeof op[1] === 'string' && op[1].startsWith('main.t0-'))
     );
 
-    expect(host.osc7501).toContain('state=working');
+    expect(host.osc7501.some(s => s.startsWith('state=working'))).toBe(true);
     expect(host.osc7501.some(s => s === 'state=done' || s.startsWith('state=done:'))).toBe(true);
 
     // Verify 1:1 omp.working Spindle animation trigger rendered during streaming
@@ -953,7 +953,7 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     expect(bashTool?.p?.['title']).toBe('Bash');
     expect(bashTool?.p?.['target']).toBe('bun test');
     expect(bashTool?.p?.['targetKind']).toBe('command');
-    expect(bashTool?.p?.['exit']).toBe(0);
+    expect(bashTool?.p?.['exit']).toBeUndefined();
     expect(host.findWireNodes(n => n.p?.['role'] === 'omp.run').length).toBeGreaterThan(0);
     expect(host.findWireNodes(n => n.p?.['role'] === 'omp.tool.bash.command').length).toBeGreaterThan(0);
     expect(host.findWireNodes(n => n.p?.['role'] === 'omp.tool.bash.output').length).toBeGreaterThan(0);
@@ -987,18 +987,18 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     expect(host.findWireNodes(n => n.k === 'section' && n.p?.['role'] === 'omp.compaction').length).toBeGreaterThan(0);
     expect(host.findWireNodes(n => n.k === 'row' && n.p?.['role'] === 'omp.notice.warning').length).toBeGreaterThan(0);
 
-    // Verify persistent context meter in Composer bar & 1:1 omp tooltip / compaction count suffix (clamped to 512k)
+    // Verify persistent context meter in Composer bar & 1:1 omp tooltip / compaction count suffix (unclamped 1M)
     const contextMeter = host.findWireNodes(n => n.id === 'dock.composer.context' && n.k === 'meter')[0];
     expect(contextMeter?.p?.['role']).toBe('omp.composer.context');
     const contextSetOps = host.allOps.filter(
       (op): op is Extract<Op, readonly ['set', ...unknown[]]> =>
         op[0] === 'set' &&
         op[1] === 'dock.composer.context' &&
-        op[2]['title'] === 'Context 3% used\n14k of 512k tokens\nCompacted once'
+        op[2]['title'] === 'Context 1% used\n14k of 1M tokens\nCompacted once'
     );
     expect(contextSetOps.length).toBeGreaterThan(0);
-    expect(contextSetOps[0]![2]['total']).toEqual([{ t: '512k' }, { t: ' ×1', s: 'dim' }]);
-    expect(contextSetOps[0]![2]['label']).toBe('3%');
+    expect(contextSetOps[0]![2]['total']).toEqual([{ t: '1M' }, { t: ' ×1', s: 'dim' }]);
+    expect(contextSetOps[0]![2]['label']).toBe('1%');
 
     // Verify flat omp-aligned main children (`main.t0-user`, `main.t0-assistant-*`, `main.t0-<tool>`) with NO wrapper turn-0 col
     expect(host.findWireNodes(n => n.id === 'main.turn-0').length).toBe(0);
@@ -1098,7 +1098,7 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     // Turn 1: trigger permission card
     void controller.submitInput('run dangerous command');
     await waitFor(() => controller.store.approvals.hasPending());
-    expect(host.osc7501).toContain('state=blocked:kind=permission');
+    expect(host.osc7501.some(s => s.startsWith('state=blocked:kind=permission'))).toBe(true);
 
     const askTool = host.findWireNodes(n => n.k === 'tool' && n.p?.['status'] === 'ask')[0];
     expect(askTool).toBeDefined();
@@ -1504,7 +1504,7 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     // 3. Elicitation <questions> with <input key="reason.other" />
     void controller.submitInput('ask me something');
     await waitFor(() => controller.store.getState().activeQuestion !== null);
-    expect(host.osc7501).toContain('state=blocked:kind=question');
+    expect(host.osc7501.some(s => s.startsWith('state=blocked:kind=question'))).toBe(true);
 
     const qNodes = host.findWireNodes(n => n.id === 'main.questions' && n.k === 'questions');
     expect(qNodes.length).toBeGreaterThan(0);
@@ -1526,7 +1526,7 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     const spawnsBefore = acp.spawnCount.value;
     acp.crash(1);
     await waitFor(() => controller.store.getState().crashError !== null);
-    expect(host.osc7501).toContain('state=error');
+    expect(host.osc7501.some(s => s.startsWith('state=error'))).toBe(true);
 
     host.input.emitTspEvent({
       ev: 'action',
@@ -4017,8 +4017,8 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     expect(controller.store.hasActiveBackgroundTasks()).toBe(true);
     expect(controller.store.isBusy).toBe(true);
     const oscAfterBgPrompt = host.osc7501.slice(oscLenBeforeBg);
-    expect(oscAfterBgPrompt).toContain('state=working');
-    expect(oscAfterBgPrompt).not.toContain('state=done');
+    expect(oscAfterBgPrompt.some(s => s.startsWith('state=working'))).toBe(true);
+    expect(oscAfterBgPrompt.some(s => s.startsWith('state=done'))).toBe(false);
 
     // Empty draft -> bottom action button is Stop (`interrupt`), editor placeholder shows muted bg hint
     let current = replayCurrentWireNodes();
@@ -4037,7 +4037,7 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     await waitFor(() => promptCount === 2 && !controller.store.getState().isStreaming);
     expect(receivedPrompts[1]).toBe('Please stop the server now');
     expect(controller.store.hasActiveBackgroundTasks()).toBe(false);
-    expect(host.osc7501.slice(oscLenBeforeBg)).toContain('state=done');
+    expect(host.osc7501.slice(oscLenBeforeBg).some(s => s.startsWith('state=done'))).toBe(true);
     current = replayCurrentWireNodes();
     expect(current.has('dock.composer.bar.send')).toBe(true);
     expect(current.has('dock.composer.bar.stop')).toBe(false);
@@ -4523,14 +4523,13 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
         (controller.store.getState().sessionMetrics?.currentTps ?? 0) > 0
     );
     await waitFor(() => {
-      const tps = replayCurrentWireNodes().get('dock.composer.bar.extras.tps');
+      const tps = replayCurrentWireNodes().get('dock.composer.bar.rate');
       return Boolean(tps && tps.p['tone'] === 'info');
     });
     current = replayCurrentWireNodes();
-    const liveTpsSeg = current.get('dock.composer.bar.extras.tps');
-    expect(liveTpsSeg?.p['side']).toBe('right');
-    expect(liveTpsSeg?.p['priority']).toBe(5);
-    expect(liveTpsSeg?.p['icon']).toBe('bolt');
+    const liveTpsSeg = current.get('dock.composer.bar.rate');
+    expect(liveTpsSeg?.p['role']).toBe('omp.composer.rate');
+    expect(liveTpsSeg?.p['composerPart']).toBe('rate');
     expect(liveTpsSeg?.p['tone']).toBe('info');
     expect(JSON.stringify(liveTpsSeg?.p['spans'])).toContain('"s":"info"');
     expect(JSON.stringify(liveTpsSeg?.p['spans'])).toContain(' tok/s');
@@ -4548,7 +4547,7 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     );
     await waitFor(() => {
       const nodes = replayCurrentWireNodes();
-      const tps = nodes.get('dock.composer.bar.extras.tps');
+      const tps = nodes.get('dock.composer.bar.rate');
       const tok = nodes.get('dock.composer.bar.extras.tokens');
       return (
         !nodes.has('dock.composer.bar.extras.git') &&
@@ -4559,7 +4558,7 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     });
     current = replayCurrentWireNodes();
     expect(current.has('dock.composer.bar.extras.git')).toBe(false);
-    expect(current.get('dock.composer.bar.extras.tps')?.p['spans']).toEqual([
+    expect(current.get('dock.composer.bar.rate')?.p['spans']).toEqual([
       { t: '250 tok/s', s: 'muted' },
     ]);
     expect(current.get('dock.composer.bar.extras.tokens')?.p['spans']).toEqual([
@@ -4581,7 +4580,7 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     await waitFor(() => {
       const nodes = replayCurrentWireNodes();
       return (
-        !nodes.has('dock.composer.bar.extras.tps') &&
+        !nodes.has('dock.composer.bar.rate') &&
         !nodes.has('dock.composer.bar.extras.tokens')
       );
     });
@@ -12869,7 +12868,7 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
       cli: parseCliArgs([]),
       config: DEFAULT_CONFIG,
       cwd: tmp,
-      env: { AGY_CLI_AUTO_COMPACT_OVERRIDE: '800K' },
+      env: { AGY_CLI_AUTO_COMPACT_OVERRIDE: '1200K' },
       session,
       output: host.safeOutput,
       acpSpawn: acp.createSpawnFn(),
@@ -12920,7 +12919,7 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
         .toasts.some(
           t =>
             t.tone === 'warning' &&
-            t.text.includes('AGY_CLI_AUTO_COMPACT_OVERRIDE=800K') &&
+            t.text.includes('AGY_CLI_AUTO_COMPACT_OVERRIDE=1200K') &&
             t.text.includes('agy acp'),
         ),
     ).toBe(true);
@@ -12967,14 +12966,14 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     await controller.submitInput('/context');
     await waitFor(() => controller.store.getState().infoOverlay?.kind === 'context');
     const ctxNodes = replayCurrentWireNodes();
-    expect(ctxNodes.get('layer.info.context-body.meter')?.p['total']).toBe('512k');
-    expect(ctxNodes.get('layer.info.context-body.meter')?.p['label']).toBe('200k (39%)');
+    expect(ctxNodes.get('layer.info.context-body.meter')?.p['total']).toBe('1M');
+    expect(ctxNodes.get('layer.info.context-body.meter')?.p['label']).toBe('200k (20%)');
     expect(ctxNodes.get('layer.info.context-body.compaction')?.p['items']).toEqual([
       {
         k: [{ t: 'Auto-compact', s: 'muted' }],
         v: [
           {
-            t: 'Default (managed by agy acp; AGY_CLI_AUTO_COMPACT_OVERRIDE=800K ignored)',
+            t: 'Default (managed by agy acp; AGY_CLI_AUTO_COMPACT_OVERRIDE=1200K ignored)',
             s: 'warning mono',
           },
         ],
@@ -12985,8 +12984,8 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     const warningCardText = JSON.stringify(
       ctxNodes.get('layer.info.context-body.compaction-warning.inner.lbl')?.p ?? {},
     );
-    expect(warningCardText).toContain('AGY_CLI_AUTO_COMPACT_OVERRIDE=800K');
-    expect(warningCardText).toContain('512k (100%), clamped');
+    expect(warningCardText).toContain('AGY_CLI_AUTO_COMPACT_OVERRIDE=1200K');
+    expect(warningCardText).toContain('1M (100%), clamped');
     expect(warningCardText).toContain('agy acp');
     expect(warningCardText).toContain('/compact');
     controller.store.closeInfoOverlay();
@@ -12995,7 +12994,7 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     await waitFor(() => controller.store.getState().picker?.kind === 'model');
     const modelNodes = replayCurrentWireNodes();
     expect(modelNodes.get('layer.modal')?.p['subtitle']).toBe(
-      'Auto-compact: Default (AGY_CLI_AUTO_COMPACT_OVERRIDE=800K ignored by agy acp)',
+      'Auto-compact: Default (AGY_CLI_AUTO_COMPACT_OVERRIDE=1200K ignored by agy acp)',
     );
     controller.store.closePicker();
 
@@ -13033,7 +13032,9 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
 
     expect(serverReplies.find(r => r.id === 7002)?.result).toEqual({ outcome: { outcome: 'cancelled' } });
     expect(serverReplies.some(r => r.id === 7001)).toBe(false);
-    expect(host.osc7501[host.osc7501.length - 1]).toBe('state=blocked:kind=permission:title=Running session');
+    expect(host.osc7501[host.osc7501.length - 1]).toBe(
+      'state=blocked:kind=permission:title=Running session:model=Gemini-4-Neon:tokens=200000',
+    );
     expect(controller.store.transcript.getVisibleTurns()[0]?.user?.text).toBe('/plan build feature');
     expect(controller.store.transcript.todoPhases[0]?.tasks[0]?.content).toBe('First task');
 
@@ -13200,18 +13201,9 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     promptResolver!({ stopReason: 'end_turn' });
     promptResolver = null;
     await waitFor(() => !ctx.controller.store.getState().isStreaming);
-    await waitFor(() => ctx.replayWire().has('dock.activity.todo') && ctx.replayWire().get('main.t0-tc-native-steps')?.p['target'] === '1/2');
+    await waitFor(() => ctx.replayWire().has('dock.activity.todo'));
     expect(ctx.replayWire().has('main.plan')).toBe(false);
-    const nativeStepsNode = ctx.replayWire().get('main.t0-tc-native-steps');
-    expect(nativeStepsNode?.p['role']).toBe('omp.tool.todo');
-    expect(nativeStepsNode?.p['status']).toBe('done');
-    expect(nativeStepsNode?.p['collapsed']).toBe(true);
-    expect(nativeStepsNode?.p['frame']).toBe('inline');
-
-    ctx.testHost!.input.emitTspEvent({ ev: 'toggle', sf: 'oma', id: 'main.t0-tc-native-steps', collapsed: false });
-    await waitFor(() => ctx.replayWire().get('main.t0-tc-native-steps')?.p['collapsed'] === false);
-    expect(ctx.replayWire().get('main.t0-tc-native-steps')?.p['frame']).toBe('card');
-    expect(ctx.replayWire().get('main.t0-tc-native-steps.checklist')?.p['mode']).toBe('full');
+    expect(ctx.replayWire().has('main.t0-tc-native-steps')).toBe(false);
 
     await ctx.controller.submitInput('/todo');
     const latestNotice = ctx.controller.store.transcript.turns.flatMap(t => t.notices).at(-1);
@@ -13303,8 +13295,9 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     promptResolver!({ stopReason: 'end_turn' });
     promptResolver = null;
     await waitFor(() => !ctx.controller.store.getState().isStreaming);
-    await waitFor(() => ctx.replayWire().get('main.t1-tc-resumed-native-steps')?.p['target'] === '1/2');
+    await waitFor(() => ctx.replayWire().has('dock.activity.todo'));
     expect(ctx.replayWire().has('main.plan')).toBe(false);
+    expect(ctx.replayWire().has('main.t1-tc-resumed-native-steps')).toBe(false);
 
     const hudPhases = ctx.replayWire().get('dock.activity.todo')?.p['phases'] as Array<{ title: string; items: Array<{ text: string; status: string }> }>;
     expect(hudPhases).toHaveLength(1);
@@ -13880,8 +13873,8 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     const firstOverlayJson = overlayWireJson();
     expect(firstOverlayJson).toContain('"k":"meter"');
     expect(firstOverlayJson).toContain('"k":"card"');
-    expect(firstOverlayJson).toContain('"role":"oma.usage.group"');
-    expect(firstOverlayJson).toContain('"role":"oma.usage.bucket"');
+    expect(firstOverlayJson).toContain('"role":"omp.usage.provider"');
+    expect(firstOverlayJson).toContain('"role":"omp.usage.window"');
     expect(firstOverlayJson).toContain('Model quota');
     expect(firstOverlayJson).toContain('Gemini Models');
     expect(firstOverlayJson).toContain('Gemini 4 Neon · Gemini 4 Carbon');
@@ -14085,6 +14078,7 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
       lineCount: 3,
       totalLines: 100,
       hasLineNumbers: true,
+      truncationNotice: 'Showing lines 42-44 of 100',
     });
 
     const parsedPlain = parseReadToolOutput('alpha\nbeta\n');
@@ -14233,6 +14227,7 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
       []
     );
     expect(pickerData.level?.steps.map(s => s.id)).toEqual([
+      'minimal',
       'low',
       'medium',
       'high',
@@ -14254,6 +14249,7 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     if (defaultThoughtRow?.control?.k === 'choice') {
       expect(defaultThoughtRow.control.options?.map(o => o.value)).toEqual([
         '',
+        'minimal',
         'low',
         'medium',
         'high',
@@ -15478,14 +15474,14 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     const segTexts = statusSegs.map(n =>
       ((n.p['spans'] as Array<{ t?: string }> | undefined) ?? []).map(s => s.t ?? '').join(''),
     );
-    expect(segTexts.some(t => t === 'ctx 82%')).toBe(true);
+    expect(segTexts.some(t => t === 'ctx 42%')).toBe(true);
     expect(segTexts.some(t => /^64% · in /.test(t))).toBe(true);
 
     // 3. Open /usage and confirm unavailable bucket renders without error
     await ctx.controller.submitInput('/usage');
     await waitFor(() => ctx.controller.store.getState().infoOverlay?.kind === 'usage');
     const unavailableNodes = Array.from(replayWire(host).values()).filter(
-      n => n.p['role'] === 'oma.usage.unavailable',
+      n => n.p['role'] === 'omp.usage.empty.body',
     );
     expect(unavailableNodes.length).toBe(1);
     await ctx.controller.handleKey({
@@ -16216,10 +16212,10 @@ describe('agy 1.5.29 adaptation & UX parity', () => {
     await ctx.controller.submitInput('/usage');
     await waitFor(() => ctx.controller.store.getState().infoOverlay?.kind === 'usage');
     const usageAmountNodes = Array.from(replayWire(host).values()).filter(
-      n => n.p['role'] === 'oma.usage.amount',
+      n => n.p['role'] === 'omp.usage.pct' && JSON.stringify(n.p).includes('remaining'),
     );
     const usageUnavailableNodes = Array.from(replayWire(host).values()).filter(
-      n => n.p['role'] === 'oma.usage.unavailable',
+      n => n.p['role'] === 'omp.usage.empty.body',
     );
     expect(usageAmountNodes.length).toBe(1);
     expect(JSON.stringify(usageAmountNodes[0]?.p)).toContain('12 remaining');
@@ -16466,7 +16462,7 @@ describe('agy 1.5.30 adaptation', () => {
     await waitFor(() => ctx.controller.store.getState().infoOverlay?.kind === 'usage');
     const usageWireNodes = Array.from(replayWire(host).values());
     const infoNodes = usageWireNodes.filter(
-      n => n.p['role'] === 'oma.usage.info',
+      n => n.p['role'] === 'omp.usage.footnote',
     );
     expect(infoNodes.length).toBe(1);
     expect(JSON.stringify(infoNodes[0]?.p)).toContain('Shared pool across workspace users.');

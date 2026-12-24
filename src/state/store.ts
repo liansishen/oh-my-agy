@@ -13,7 +13,6 @@
  */
 
 import {
-  AGY_MAX_CONTEXT_WINDOW_TOKENS,
   clampThoughtLevelForChoices,
   extractSessionControlState,
   filterOrchestratorRoleModels,
@@ -52,7 +51,7 @@ import {
   type AgyOrchestratorSettings,
   type AgyUsageIndicator,
 } from '../config/agy_settings';
-import type { QueuedMessageBehavior, ToolDisplayMode } from '../config/config';
+import type { QueuedMessageBehavior, TodoProvider, ToolDisplayMode } from '../config/config';
 import {
   normalizeLocalePreference,
   resolveLocale,
@@ -92,6 +91,7 @@ import {
   type AttachmentItem,
   type ContextBreakdown,
   type PreviewMessageSummary,
+  type TranscriptTurn,
   type TranscriptUpdateOutcome,
 } from './transcript';
 import { sameJobLines, type JobLineItem } from './job_lines';
@@ -257,7 +257,54 @@ export interface SettingsPanelState {
   dirtyCount: number;
 }
 
-export type InfoOverlayKind = 'status' | 'context' | 'usage' | 'logout_confirm' | 'jobs' | 'subagent';
+export type InfoOverlayKind =
+  | 'status'
+  | 'context'
+  | 'usage'
+  | 'logout_confirm'
+  | 'jobs'
+  | 'subagent'
+  | 'login'
+  | 'mcp_add'
+  | 'session_info';
+
+export interface McpAddDraftState {
+  readonly name: string;
+  readonly transport: 'stdio' | 'http';
+  readonly command: string;
+  readonly url: string;
+  readonly args: string;
+  readonly error?: string;
+}
+
+export interface ComposerTargetAgentState {
+  readonly ref: string;
+  readonly name: string;
+  readonly status: 'failed' | 'queued' | 'running' | 'done' | 'stopped';
+  readonly doing?: string;
+}
+
+export interface PendingSecretPasteState {
+  readonly rawText: string;
+  readonly redactedText: string;
+  readonly summary: string;
+  readonly censorPreview: string;
+  readonly count: number;
+}
+
+export interface RewindOverlayState {
+  readonly cursor: number;
+  readonly filterOpen: boolean;
+  readonly query: string;
+  readonly branchIndex: number;
+}
+
+export interface UndoRewindSnapshot {
+  readonly sessionId: string | null;
+  readonly draftText: string;
+  readonly createdAt: number;
+  readonly label: string;
+}
 
 export type { UsageQuotaBucket, UsageQuotaGroup, UsageQuotaSnapshot } from '../ecosystem/cli';
 
@@ -286,6 +333,9 @@ export interface InfoOverlayState {
   readonly quotaLoading?: boolean;
   readonly quotaError?: string;
   readonly quota?: UsageQuotaSnapshot | null;
+  readonly mcpAddDraft?: McpAddDraftState;
+  readonly loginUrl?: string;
+  readonly loginStatus?: string;
 }
 
 export interface TierInfo {
@@ -386,6 +436,8 @@ export interface PickerModalState {
   plugins?: PluginItem[];
   skills?: SkillItem[];
   agents?: AgentItem[];
+  windowStart?: number;
+  windowSize?: number;
 }
 
 export interface CompletionPopupItem {
@@ -459,6 +511,8 @@ export interface ToastItem {
   readonly sub?: string;
   readonly tone: ToastTone;
   readonly ttl?: number;
+  readonly action?: string;
+  readonly label?: string;
   readonly createdAt: number;
 }
 
@@ -507,6 +561,17 @@ export interface SessionSnapshotInput {
   readonly models?: SessionModelState;
   readonly modes?: SessionModeState;
   readonly tier?: TierInfo;
+}
+
+export interface FocusedSubagentState {
+  readonly ref: string;
+  readonly name: string;
+  readonly conversationId: string;
+  readonly status: SubagentViewerDetail['status'];
+  readonly model?: string;
+  readonly agentType?: string;
+  readonly task?: string;
+  readonly turns: readonly TranscriptTurn[];
 }
 
 export interface AppState {
@@ -561,10 +626,22 @@ export interface AppState {
   readonly supportsPrefs: boolean;
   readonly supportsTray: boolean;
   readonly supportsJobs: boolean;
+  readonly supportsInlineSurface: boolean;
+  readonly supportsWindowedPicker: boolean;
+  readonly supportsPickerTap: boolean;
+  readonly supportsAnnotate: boolean;
+  readonly supportsLinks: boolean;
+  readonly hostCheckoutShown: boolean;
   readonly traySnapshot: TrayViewSnapshot | null;
   readonly jobLines: readonly JobLineItem[];
   readonly tapeOpen: boolean;
   readonly tapeView: TapeView | null;
+  readonly focusedSubagent: FocusedSubagentState | null;
+  readonly composerTargetAgent: ComposerTargetAgentState | null;
+  readonly pendingSecretPaste: PendingSecretPasteState | null;
+  readonly rewindOverlay: RewindOverlayState | null;
+  readonly undoRewindSnapshot: UndoRewindSnapshot | null;
+  readonly activeTodoProvider?: TodoProvider;
   readonly welcomeLogoBlobId?: string;
   /** Pixel bee SVG blob IDs for HUD pill, swarm animation, and member cards. */
   readonly beeHudBlobId?: string;
@@ -634,6 +711,11 @@ export interface AppStoreOptions {
   readonly supportsPrefs?: boolean;
   readonly supportsTray?: boolean;
   readonly supportsJobs?: boolean;
+  readonly supportsInlineSurface?: boolean;
+  readonly supportsWindowedPicker?: boolean;
+  readonly supportsPickerTap?: boolean;
+  readonly supportsAnnotate?: boolean;
+  readonly supportsLinks?: boolean;
   readonly welcomeLogoBlobId?: string;
   readonly showThinking?: boolean;
   readonly expandAllTools?: boolean;
@@ -756,10 +838,22 @@ export class AppStore {
   private _supportsPrefs: boolean;
   private _supportsTray: boolean;
   private _supportsJobs: boolean;
+  private _supportsInlineSurface: boolean;
+  private _supportsWindowedPicker: boolean;
+  private _supportsPickerTap: boolean;
+  private _supportsAnnotate: boolean;
+  private _supportsLinks: boolean;
+  private _hostCheckoutShown = false;
   private _traySnapshot: TrayViewSnapshot | null = null;
   private _jobLines: readonly JobLineItem[] = [];
   private _tapeOpen = false;
   private _tapeView: TapeView | null = null;
+  private _focusedSubagent: FocusedSubagentState | null = null;
+  private _composerTargetAgent: ComposerTargetAgentState | null = null;
+  private _pendingSecretPaste: PendingSecretPasteState | null = null;
+  private _rewindOverlay: RewindOverlayState | null = null;
+  private _undoRewindSnapshot: UndoRewindSnapshot | null = null;
+  private _activeTodoProvider: TodoProvider | undefined;
   private _welcomeLogoBlobId: string | undefined;
   private _beeHudBlobId: string | undefined;
   private _beeActiveBlobId: string | undefined;
@@ -830,6 +924,11 @@ export class AppStore {
     this._supportsPrefs = options.supportsPrefs ?? true;
     this._supportsTray = options.supportsTray ?? false;
     this._supportsJobs = options.supportsJobs ?? false;
+    this._supportsInlineSurface = options.supportsInlineSurface ?? false;
+    this._supportsWindowedPicker = options.supportsWindowedPicker ?? false;
+    this._supportsPickerTap = options.supportsPickerTap ?? false;
+    this._supportsAnnotate = options.supportsAnnotate ?? false;
+    this._supportsLinks = options.supportsLinks ?? false;
     this._welcomeLogoBlobId = options.welcomeLogoBlobId;
     this._showThinking = options.showThinking ?? true;
     this._expandAllTools = options.expandAllTools ?? false;
@@ -1053,6 +1152,90 @@ export class AppStore {
       return;
     }
     this._traySnapshot = snapshot;
+    this.emit();
+  }
+
+  setFocusedSubagent(focused: FocusedSubagentState | null): void {
+    this._focusedSubagent = focused;
+    this.emit();
+  }
+
+  setTernHostFeatures(flags: {
+    readonly inline?: boolean;
+    readonly window?: boolean;
+    readonly pickerTap?: boolean;
+    readonly annotate?: boolean;
+    readonly links?: boolean;
+  }): void {
+    let changed = false;
+    if (flags.inline !== undefined && this._supportsInlineSurface !== flags.inline) {
+      this._supportsInlineSurface = flags.inline;
+      changed = true;
+    }
+    if (flags.window !== undefined && this._supportsWindowedPicker !== flags.window) {
+      this._supportsWindowedPicker = flags.window;
+      changed = true;
+    }
+    if (flags.pickerTap !== undefined && this._supportsPickerTap !== flags.pickerTap) {
+      this._supportsPickerTap = flags.pickerTap;
+      changed = true;
+    }
+    if (flags.annotate !== undefined && this._supportsAnnotate !== flags.annotate) {
+      this._supportsAnnotate = flags.annotate;
+      changed = true;
+    }
+    if (flags.links !== undefined && this._supportsLinks !== flags.links) {
+      this._supportsLinks = flags.links;
+      changed = true;
+    }
+    if (changed) this.emit();
+  }
+
+  setHostCheckoutShown(shown: boolean): void {
+    if (this._hostCheckoutShown === shown) return;
+    this._hostCheckoutShown = shown;
+    this.emit();
+  }
+
+  setComposerTargetAgent(target: ComposerTargetAgentState | null): void {
+    this._composerTargetAgent = target;
+    this.emit();
+  }
+
+  setPendingSecretPaste(pending: PendingSecretPasteState | null): void {
+    this._pendingSecretPaste = pending;
+    this.emit();
+  }
+
+  setRewindOverlay(rewind: RewindOverlayState | null): void {
+    this._rewindOverlay = rewind;
+    this.emit();
+  }
+
+  setUndoRewindSnapshot(snapshot: UndoRewindSnapshot | null): void {
+    this._undoRewindSnapshot = snapshot;
+    this.emit();
+  }
+
+  updateInfoOverlayMcpAddDraft(patch: Partial<McpAddDraftState>): void {
+    if (!this._infoOverlay || this._infoOverlay.kind !== 'mcp_add') return;
+    const prev: McpAddDraftState = this._infoOverlay.mcpAddDraft ?? {
+      name: '',
+      transport: 'stdio',
+      command: '',
+      url: '',
+      args: '',
+    };
+    this._infoOverlay = {
+      ...this._infoOverlay,
+      mcpAddDraft: { ...prev, ...patch },
+    };
+    this.emit();
+  }
+
+  setActiveTodoProvider(provider: TodoProvider): void {
+    if (this._activeTodoProvider === provider) return;
+    this._activeTodoProvider = provider;
     this.emit();
   }
 
@@ -1442,10 +1625,22 @@ export class AppStore {
       supportsPrefs: this._supportsPrefs,
       supportsTray: this._supportsTray,
       supportsJobs: this._supportsJobs,
+      supportsInlineSurface: this._supportsInlineSurface,
+      supportsWindowedPicker: this._supportsWindowedPicker,
+      supportsPickerTap: this._supportsPickerTap,
+      supportsAnnotate: this._supportsAnnotate,
+      supportsLinks: this._supportsLinks,
+      hostCheckoutShown: this._hostCheckoutShown,
       traySnapshot: this._traySnapshot,
       jobLines: this._jobLines,
       tapeOpen: this._tapeOpen,
       tapeView: this._tapeView,
+      focusedSubagent: this._focusedSubagent,
+      composerTargetAgent: this._composerTargetAgent,
+      pendingSecretPaste: this._pendingSecretPaste,
+      rewindOverlay: this._rewindOverlay,
+      undoRewindSnapshot: this._undoRewindSnapshot,
+      ...(this._activeTodoProvider !== undefined ? { activeTodoProvider: this._activeTodoProvider } : {}),
       ...(this._welcomeLogoBlobId ? { welcomeLogoBlobId: this._welcomeLogoBlobId } : {}),
       ...(this._beeHudBlobId ? { beeHudBlobId: this._beeHudBlobId } : {}),
       ...(this._beeActiveBlobId ? { beeActiveBlobId: this._beeActiveBlobId } : {}),
@@ -1635,6 +1830,7 @@ export class AppStore {
     this._sessionId = snapshot.sessionId;
     if (switchedSession) {
       this._planReview = null;
+      this._focusedSubagent = null;
     }
     if (this._sessionPhase === 'none') {
       this._sessionPhase = 'ready';
@@ -1703,7 +1899,7 @@ export class AppStore {
 
   updateUsage(used: number, size: number, cost?: { amount: number; currency: string }): void {
     const safeUsed = Math.max(0, used);
-    const safeSize = Math.min(Math.max(0, size), AGY_MAX_CONTEXT_WINDOW_TOKENS);
+    const safeSize = Math.max(0, size);
     const percent = safeSize > 0 ? Math.min(100, (safeUsed / safeSize) * 100) : 0;
     this._usage = {
       used: safeUsed,
@@ -2198,6 +2394,21 @@ export class AppStore {
   setPickerScope(scope: string): void {
     if (!this._picker) return;
     this._picker.scope = scope;
+    this.emit();
+  }
+
+  setPickerWindow(windowStart: number, windowSize?: number): void {
+    if (!this._picker) return;
+    const safeStart = Math.max(0, Math.floor(windowStart));
+    const safeSize =
+      windowSize !== undefined && Number.isFinite(windowSize) && windowSize > 0
+        ? Math.floor(windowSize)
+        : (this._picker.windowSize ?? 80);
+    if (this._picker.windowStart === safeStart && this._picker.windowSize === safeSize) {
+      return;
+    }
+    this._picker.windowStart = safeStart;
+    this._picker.windowSize = safeSize;
     this.emit();
   }
 
@@ -3812,7 +4023,7 @@ export class AppStore {
   pushToast(
     text: string,
     tone: ToastTone = 'info',
-    options: { sub?: string; ttl?: number } = {},
+    options: { sub?: string; ttl?: number; action?: string; label?: string } = {},
   ): ToastItem {
     const toast: ToastItem = {
       seq: ++this._toastSeq,
@@ -3820,6 +4031,8 @@ export class AppStore {
       tone,
       ...(options.sub !== undefined ? { sub: options.sub } : {}),
       ...(options.ttl !== undefined ? { ttl: options.ttl } : {}),
+      ...(options.action !== undefined ? { action: options.action } : {}),
+      ...(options.label !== undefined ? { label: options.label } : {}),
       createdAt: this._now(),
     };
     this._toasts = [...this._toasts, toast].slice(-MAX_TOAST_QUEUE);

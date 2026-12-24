@@ -20,6 +20,7 @@ import {
 export interface TrayViewProps {
   readonly snapshot: TrayViewSnapshot | null;
   readonly now?: number;
+  readonly readonly?: boolean;
   readonly onAction: (act: string, ref: string) => void;
 }
 
@@ -135,7 +136,18 @@ interface CardActSpec {
   readonly ref: string;
 }
 
-function resolveCardActs(item: TrayAgentItem): readonly CardActSpec[] {
+function resolveCardActs(item: TrayAgentItem, readonly?: boolean): readonly CardActSpec[] {
+  if (readonly) return [];
+  if (item.status === 'failed') {
+    return [
+      {
+        key: 'retry',
+        text: 'Retry',
+        actName: 'tray.retry',
+        ref: item.ref,
+      },
+    ];
+  }
   if (item.status === 'done') {
     return [
       {
@@ -151,10 +163,11 @@ function resolveCardActs(item: TrayAgentItem): readonly CardActSpec[] {
 
 function FleetLines(props: {
   readonly item: TrayAgentItem;
+  readonly readonly?: boolean;
   readonly onAction: (act: string, ref: string) => void;
 }): JSX.Element[] {
   const out: JSX.Element[] = [];
-  const { item, onAction } = props;
+  const { item, readonly, onAction } = props;
   if (item.status === 'failed' && item.why !== '') {
     out.push(
       <text
@@ -167,7 +180,7 @@ function FleetLines(props: {
       />,
     );
   }
-  const acts = resolveCardActs(item);
+  const acts = resolveCardActs(item, readonly);
   if (acts.length > 0) {
     out.push(
       <row key="acts" role="omp.tray.acts" gap="xs" align="center">
@@ -187,9 +200,28 @@ function FleetLines(props: {
   return out;
 }
 
+const TRAY_ACTION_NAMES = [
+  'tray.open',
+  'tray.peek',
+  'tray.thread',
+  'tray.stop',
+  'tray.kill',
+  'tray.model',
+  'tray.batch.stop',
+  'tray.batch.kill',
+  'tray.batch.model',
+  'tray.dismiss',
+  'tray.dismiss_all',
+  'tray.retry',
+  'fleet.tape',
+  'agents.open',
+  'jobs.open',
+] as const;
+
 function buildAgentCardNode(
   item: TrayAgentItem,
   now: number,
+  readonly: boolean,
   onAction: (act: string, ref: string) => void,
 ): Node {
   const children: JSX.Element[] = [
@@ -224,7 +256,7 @@ function buildAgentCardNode(
         <text key="stats" role="omp.tray.stats" text={item.stats} wrap="none" />
       ) : null}
     </row>,
-    ...FleetLines({ item, onAction }),
+    ...FleetLines({ item, readonly, onAction }),
   ];
 
   return node(
@@ -240,7 +272,10 @@ function buildAgentCardNode(
       ...(item.waiting ? { waiting: true } : {}),
       ...(item.look ? {} : { look: false }),
       aria: item.aria,
-      onAction: makeActionMap(['tray.open', 'tray.peek', 'tray.thread', 'tray.dismiss'], onAction),
+      onAction: makeActionMap(
+        ['tray.open', 'tray.peek', 'tray.thread', 'tray.stop', 'tray.kill', 'tray.model', 'tray.dismiss', 'tray.retry'],
+        onAction,
+      ),
     },
     children,
   );
@@ -298,6 +333,7 @@ function PeekButton(props: {
 
 function buildPeekButtons(
   item: TrayItem,
+  readonly: boolean,
   onAction: (act: string, ref: string) => void,
 ): JSX.Element[] {
   const closeBtn = (
@@ -318,7 +354,7 @@ function buildPeekButtons(
     buttons.push(
       <PeekButton
         nodeKey="open"
-        text="Open"
+        text="Open transcript"
         actName="tray.open"
         refValue={item.ref}
         keys={['enter']}
@@ -326,7 +362,29 @@ function buildPeekButtons(
       />,
     );
   }
-  if (!isTrayItemActive(item.status)) {
+  if (!readonly && isTrayItemActive(item.status)) {
+    buttons.push(
+      <PeekButton
+        nodeKey="stop"
+        text="Stop"
+        actName="tray.stop"
+        refValue={item.ref}
+        onAction={onAction}
+      />,
+    );
+  }
+  if (!readonly && item.status === 'failed') {
+    buttons.push(
+      <PeekButton
+        nodeKey="retry"
+        text="Retry"
+        actName="tray.retry"
+        refValue={item.ref}
+        onAction={onAction}
+      />,
+    );
+  }
+  if (!readonly && !isTrayItemActive(item.status)) {
     buttons.push(
       <PeekButton
         nodeKey="dismiss"
@@ -399,6 +457,7 @@ function buildPeekNode(
   item: TrayItem,
   detail: TrayAgentDetail | undefined,
   now: number,
+  readonly: boolean,
   onAction: (act: string, ref: string) => void,
 ): Node {
   const meta = peekMeta(item);
@@ -479,7 +538,7 @@ function buildPeekNode(
         {item.item !== 'done' ? (
           <Clock start={item.start} duration={item.duration} now={now} />
         ) : null}
-        {buildPeekButtons(item, onAction)}
+        {buildPeekButtons(item, readonly, onAction)}
       </row>,
       ...bodyChildren,
     ],
@@ -491,7 +550,7 @@ function buildPeekNode(
  * tracks the tray seat cleanly without stale frames.
  */
 export function TrayView(props: TrayViewProps): JSX.Element {
-  const { snapshot, onAction } = props;
+  const { snapshot, onAction, readonly = false } = props;
   const now = props.now ?? Date.now();
   const items = snapshot?.items ?? [];
   const peeked =
@@ -502,11 +561,11 @@ export function TrayView(props: TrayViewProps): JSX.Element {
 
   const cardNodes = items.map(item =>
     item.item === 'agent'
-      ? buildAgentCardNode(item, now, onAction)
+      ? buildAgentCardNode(item, now, readonly, onAction)
       : buildDoneCardNode(item, onAction),
   );
   const peekNode = peeked
-    ? buildPeekNode(peeked, snapshot?.peekDetail, now, onAction)
+    ? buildPeekNode(peeked, snapshot?.peekDetail, now, readonly, onAction)
     : null;
 
   return node(
@@ -514,40 +573,46 @@ export function TrayView(props: TrayViewProps): JSX.Element {
     {
       key: 'tray',
       role: 'omp.tray',
+      chatPart: 'hud',
       hub: true,
+      ...(readonly ? { readonly: true } : {}),
       ...(isEmpty ? { hidden: true } : {}),
       ...(!isEmpty && snapshot?.quiet ? { quiet: true } : {}),
       ...(!isEmpty && snapshot?.main ? { main: snapshot.main } : {}),
       ...(snapshot && snapshot.focusSeq > 0 ? { focus: snapshot.focusSeq } : {}),
       ...(peeked ? { peek: peeked.ref } : {}),
-      onAction: makeActionMap(
-        [
-          'tray.open',
-          'tray.peek',
-          'tray.thread',
-          'tray.dismiss',
-          'fleet.tape',
-          'agents.open',
-          'jobs.open',
-        ],
-        onAction,
-      ),
+      onAction: makeActionMap(TRAY_ACTION_NAMES, onAction),
     },
     peekNode ? [...cardNodes, peekNode] : cardNodes,
   );
 }
 
 function buildTapeSpanNode(span: TapeSpan, index: number): Node {
-  return node('row', {
-    key: `${span.t0}:${index}`,
-    role: 'omp.tape.span',
-    t0: span.t0,
-    ...(span.t1 !== undefined ? { t1: span.t1 } : {}),
-    state: span.state,
-    label: span.label,
-    ...(span.target ? { target: span.target } : {}),
-    ...(span.tool ? { tool: span.tool } : {}),
-  });
+  const cmdNodes = (span.cmds ?? []).map((cmd, cmdIdx) =>
+    node('row', {
+      key: `cmd:${cmdIdx}`,
+      role: 'omp.tape.cmd',
+      t0: cmd.t0,
+      ...(cmd.t1 !== undefined ? { t1: cmd.t1 } : {}),
+      state: cmd.state,
+      label: cmd.label,
+      ...(cmd.runs !== undefined && cmd.runs > 1 ? { runs: cmd.runs } : {}),
+    }),
+  );
+  return node(
+    'row',
+    {
+      key: `${span.t0}:${index}`,
+      role: 'omp.tape.span',
+      t0: span.t0,
+      ...(span.t1 !== undefined ? { t1: span.t1 } : {}),
+      state: span.state,
+      label: span.label,
+      ...(span.target ? { target: span.target } : {}),
+      ...(span.tool ? { tool: span.tool } : {}),
+    },
+    cmdNodes.length > 0 ? cmdNodes : undefined,
+  );
 }
 
 function buildTapeLaneNode(lane: TapeLane): Node {
@@ -580,7 +645,7 @@ export function TapeOverlayView(props: TapeOverlayViewProps): JSX.Element {
       now: view.now,
       follow: true,
       onAction: makeActionMap(
-        ['fleet.tape', 'tray.thread', 'tray.open', 'tray.peek'],
+        ['fleet.tape', 'tray.thread', 'tray.open', 'tray.peek', 'tray.retry'],
         onAction,
       ),
     },

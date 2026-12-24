@@ -4,10 +4,10 @@
  */
 
 import { mkdir, readdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
-import { homedir as osHomedir } from 'node:os';
 import path from 'node:path';
 import type { DocComment, DocJump } from '@stencil-hq/tern';
 import type { ConfigOptionChoice } from '../acp/protocol';
+import { resolveAgyBrainDir } from '../config/agy_settings';
 
 const HEADING_RE = /^(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$/;
 const FENCE_RE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
@@ -763,7 +763,7 @@ export function resolveSessionBrainDir(
 ): string {
   const root = opts?.baseBrainDir
     ? path.resolve(opts.baseBrainDir)
-    : path.join(osHomedir(), '.gemini', 'antigravity-cli', 'brain');
+    : resolveAgyBrainDir();
   return path.join(root, sessionId);
 }
 

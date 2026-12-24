@@ -1001,7 +1001,7 @@ describe('ComposerView working phase intent & AppController Fleet Tray integrati
       const peekEvNodes = [...wire.values()].filter(n => n.p['role'] === 'omp.tray.ev.text');
       expect(peekEvNodes.some(n => String(n.p['text']).includes('router.ts:1-20'))).toBe(true);
 
-      // Opening the Swarm card (`tray.open`) opens the read-only subagent detail overlay rather than Swarm Board
+      // Opening the Swarm card (`tray.open`) enters in-place read-only subagent focus view when transcript exists
       host.input.emitTspEvent({
         ev: 'action',
         sf: 'oma',
@@ -1009,18 +1009,15 @@ describe('ComposerView working phase intent & AppController Fleet Tray integrati
         act: 'tray.open',
         value: 'swarm:alpha',
       });
-      await waitFor(() => harness.controller.store.getState().infoOverlay?.kind === 'subagent');
+      await waitFor(() => harness.controller.store.getState().focusedSubagent?.name === 'alpha');
       expect(harness.controller.store.getState().swarmBoardOpen).toBe(false);
-      const alphaDetail = harness.controller.store.getState().infoOverlay?.subagentDetail;
-      expect(alphaDetail?.ref).toBe('swarm:alpha');
-      expect(alphaDetail?.name).toBe('alpha');
-      expect(alphaDetail?.agentType).toBe('worker');
-      expect(alphaDetail?.task).toContain('Go!');
-      expect(alphaDetail?.tail.some(ev => ev.text.includes('router.ts:1-20'))).toBe(true);
+      wire = harness.replayWire();
+      expect(wire.get('dock.composer.focus')?.p['role']).toBe('omp.composer.focus');
+      expect(wire.get('dock.composer.focus.agent')?.p['text']).toBe('alpha');
 
-      // Close detail overlay via Esc, verify flat `act=ref` fallback (`tray.peek=swarm:beta`) also expands Peek inline
+      // Close focused view via Esc, verify flat `act=ref` fallback (`tray.peek=swarm:beta`) also expands Peek inline
       host.input.emit('\x1b');
-      await waitFor(() => harness.controller.store.getState().infoOverlay === null);
+      await waitFor(() => harness.controller.store.getState().focusedSubagent === null);
       host.input.emitTspEvent({
         ev: 'action',
         sf: 'oma',
@@ -1954,13 +1951,13 @@ describe('ComposerView working phase intent & AppController Fleet Tray integrati
     ]);
   });
 
-  test('formatTrayAgentStats uses 512k window for Gemini models and preserves 200k for Claude', () => {
+  test('formatTrayAgentStats uses 1M window for Gemini/Claude 5.5 and 131k for GPT-OSS', () => {
     const geminiStats = formatTrayAgentStats(
       {
         conversationId: 'conv-gemini',
         model: 'gemini-4-neon',
-        contextTokens: 256_000,
-        totalTokens: 256_000,
+        contextTokens: 500_000,
+        totalTokens: 500_000,
         toolCount: 0,
         recentTools: [],
         spans: [],
@@ -1972,10 +1969,44 @@ describe('ComposerView working phase intent & AppController Fleet Tray integrati
     );
     expect(geminiStats).toBe('50%');
 
+    const claude55Stats = formatTrayAgentStats(
+      {
+        conversationId: 'conv-claude-55',
+        model: 'claude-opus-5-5',
+        contextTokens: 250_000,
+        totalTokens: 250_000,
+        toolCount: 0,
+        recentTools: [],
+        spans: [],
+        isWaitingOnOwnWork: false,
+        revision: 1,
+      },
+      undefined,
+      undefined,
+    );
+    expect(claude55Stats).toBe('25%');
+
+    const gptOssStats = formatTrayAgentStats(
+      {
+        conversationId: 'conv-gpt-oss',
+        model: 'gpt-oss-120b-medium',
+        contextTokens: 65_536,
+        totalTokens: 65_536,
+        toolCount: 0,
+        recentTools: [],
+        spans: [],
+        isWaitingOnOwnWork: false,
+        revision: 1,
+      },
+      undefined,
+      undefined,
+    );
+    expect(gptOssStats).toBe('50%');
+
     const claudeStats = formatTrayAgentStats(
       {
         conversationId: 'conv-claude',
-        model: 'claude-sonnet-4-6',
+        model: 'claude-sonnet-4-5',
         contextTokens: 100_000,
         totalTokens: 100_000,
         toolCount: 0,

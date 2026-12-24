@@ -377,14 +377,24 @@ describe('Controller dynamic OSC terminal title & local /rename', () => {
       sessionUpdate: 'session_info_update',
       title: 'Fix Auth Flow',
     });
-    await waitFor(() => capture.base.osc7501.includes('state=idle:title=Fix Auth Flow'));
+    await waitFor(() =>
+      capture.base.osc7501.some(
+        s => s === 'state=idle:title=Fix Auth Flow' || s.startsWith('state=idle:title=Fix Auth Flow:'),
+      ),
+    );
 
     await ctx.controller.submitInput('/rename Custom Focus');
-    await waitFor(() => capture.base.osc7501.includes('state=idle:title=Custom Focus'));
+    await waitFor(() =>
+      capture.base.osc7501.some(
+        s => s === 'state=idle:title=Custom Focus' || s.startsWith('state=idle:title=Custom Focus:'),
+      ),
+    );
 
     await ctx.controller.submitInput('/new');
     await waitFor(() => ctx.controller.store.getState().sessionId === 'sess-osc7501-2');
-    expect(capture.base.osc7501[capture.base.osc7501.length - 1]).toBe('state=idle');
+    const lastOsc = capture.base.osc7501[capture.base.osc7501.length - 1] ?? '';
+    expect(lastOsc === 'state=idle' || lastOsc.startsWith('state=idle:')).toBe(true);
+    expect(lastOsc.includes('title=')).toBe(false);
     await ctx.shutdown();
 
     const briefCapture = createTitleCaptureHost();

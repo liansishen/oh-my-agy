@@ -12,7 +12,7 @@
  *   cards so Tern collapses the tray into `[✓ N]` inside `omp.hud.activity`.
  */
 
-import { AGY_MAX_CONTEXT_WINDOW_TOKENS, splitModelThoughtSuffix } from '../acp/model';
+import { splitModelThoughtSuffix } from '../acp/model';
 import type { SwarmBoardMessage, SwarmBoardSnapshot } from '../swarm/board';
 import {
   collapseSingleLine,
@@ -151,6 +151,14 @@ export interface TrayAgentDetail {
   readonly tail: readonly TrayEvent[];
 }
 
+export interface TapeCmd {
+  readonly t0: number;
+  readonly t1: number | undefined;
+  readonly state: TspTapeState;
+  readonly label: string;
+  readonly runs?: number;
+}
+
 export interface TapeSpan {
   readonly t0: number;
   readonly t1: number | undefined;
@@ -158,6 +166,48 @@ export interface TapeSpan {
   readonly label: string;
   readonly target: FleetTarget | undefined;
   readonly tool: string | undefined;
+  readonly cmds?: readonly TapeCmd[];
+}
+
+function parseTapeCmds(
+  command: string,
+  t0: number,
+  t1: number | undefined,
+  state: TspTapeState,
+): readonly TapeCmd[] | undefined {
+  const parts = command
+    .split(/\s*(?:&&|\|\||;)\s*/)
+    .map(p => p.trim())
+    .filter(p => p.length > 0);
+  if (parts.length < 2) return undefined;
+  const grouped = new Map<string, { label: string; count: number; order: number }>();
+  parts.forEach((part, idx) => {
+    const label = collapseSingleLine(part, 80);
+    const existing = grouped.get(label);
+    if (existing) existing.count += 1;
+    else grouped.set(label, { label, count: 1, order: idx });
+  });
+  const total = Math.max(1, grouped.size);
+  const spanEnd = t1 ?? t0;
+  const stepMs = spanEnd > t0 ? (spanEnd - t0) / total : 0;
+  return [...grouped.values()]
+    .sort((a, b) => a.order - b.order)
+    .map((entry, idx) => {
+      const cmdStart = Math.round(t0 + stepMs * idx);
+      const cmdEnd =
+        t1 === undefined
+          ? undefined
+          : idx === total - 1
+            ? t1
+            : Math.round(t0 + stepMs * (idx + 1));
+      return {
+        t0: cmdStart,
+        t1: cmdEnd,
+        state: idx === total - 1 ? state : state === 'run' ? 'ok' : state,
+        label: entry.label,
+        ...(entry.count > 1 ? { runs: entry.count } : {}),
+      };
+    });
 }
 
 export interface TapeLane {
@@ -356,11 +406,17 @@ function inferKnownContextWindow(modelId: string | undefined): number | undefine
   const trimmed = modelId.trim();
   if (!trimmed) return undefined;
   const base = splitModelThoughtSuffix(trimmed)?.baseModelId ?? trimmed;
-  if (/^gemini-(?:2\.5|4|[0-9]+)|^gemini-pro/i.test(base)) {
-    return AGY_MAX_CONTEXT_WINDOW_TOKENS;
+  if (/^gemini-(?:2\.5|3|4|helium|[0-9]+)|^gemini-pro|^orchestrator/i.test(base)) {
+    return 1_000_000;
+  }
+  if (/^claude-(?:opus|sonnet)-(?:5|4-6)|^claude-.*-5-5/i.test(base)) {
+    return 1_000_000;
   }
   if (/^claude-/i.test(base)) {
     return 200_000;
+  }
+  if (/^gpt-oss/i.test(base)) {
+    return 131_072;
   }
   if (/^(?:gpt-|o[134](?:-|$))/i.test(base)) {
     return 200_000;
@@ -1416,6 +1472,10 @@ export function buildTapeView(
       (job.tookMs !== undefined ? job.startedAt + job.tookMs : undefined);
     const shortId = formatTrayJobShortId(job.taskId ?? job.id);
     const meta = [shortId, job.type || 'job'].filter(Boolean).join(' · ');
+    const target: FleetTarget = logPath
+      ? { kind: 'file', value: logPath }
+      : { kind: 'job', value: ref };
+    const cmds = command ? parseTapeCmds(command, job.startedAt, state === 'run' ? undefined : (end ?? now), state) : undefined;
     start = Math.min(start, job.startedAt);
     lanes.push({
       ref,
@@ -1432,8 +1492,9 @@ export function buildTapeView(
             status === 'failed' && why
               ? `${command || name}: ${why}`
               : command || name,
-          target: undefined,
+          target,
           tool: undefined,
+          ...(cmds ? { cmds } : {}),
         },
       ],
     });

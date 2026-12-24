@@ -1,8 +1,10 @@
+import { existsSync, lstatSync, readdirSync, statSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import {
   connect,
+  node,
   type ActionEvent,
   type EditEvent,
   type ErrorEvent,
@@ -32,15 +34,18 @@ import {
   isOrchestratorModelId,
   ORCHESTRATOR_PICKER_ID,
   resolveAcpOrchestratorModelIdForPlanner,
+  resolveAgyModelValue,
   resolveModeSelection,
   resolveModelSelection,
   resolveOrchestratorDefaultRoleModel,
   resolveOrchestratorRoleThoughtLevels,
   resolveOrchestratorSingleAgentSelection,
+  resolveSavedAgyModel,
   resolveThoughtLevel,
   resolveThoughtLevelsForModel,
 } from '../acp/model';
 import { normalizeDisplayPath, sameDir, toFileUri } from '../acp/path';
+import { classifyAgyNotice } from '../acp/notices';
 import {
   AcpRpcError,
   JSON_RPC_ERROR,
@@ -48,6 +53,7 @@ import {
   extractSessionTier,
   isElicitationCreateRequest,
   isRequestPermissionRequest,
+  parseAcpQuotaStatus,
   type AcpIncomingRequest,
   type AuthMethod,
   type ContentBlock,
@@ -72,6 +78,8 @@ import {
   normalizeUsageIndicators,
   parseAutoCompactOverride,
   parseOrchestratorModelSpec,
+  resolveAgyAppDataDir,
+  resolveAgyBrainDir,
   saveAgySettings,
   type AgyUsageIndicator,
 } from '../config/agy_settings';
@@ -93,7 +101,9 @@ import {
 } from '../config/config';
 import { createTranslator, normalizeLocalePreference } from '../i18n';
 import {
+  addMcpServer,
   checkAgyAuthStatus,
+  convertAcpQuotaStatusToSnapshot,
   exportTranscriptMarkdown,
   fetchUsageQuota,
   listAgents,
@@ -105,8 +115,21 @@ import {
   scanLocalSkills,
   setMcpServerEnabled,
   setPluginEnabled,
+  supportsAgyUsageJson,
   type ExecCommandFn,
 } from '../ecosystem/cli';
+import {
+  checkUnseenAgyNews,
+  formatAgyReleaseNotesMarkdown,
+  loadAgyReleaseNotes,
+  recordAgySeenVersion,
+  type AgyNewsFetchImpl,
+} from '../ecosystem/agy_news';
+import {
+  isTrajectoryHidden,
+  querySessionVisibilityIndex,
+  readAnnotationTitle,
+} from '../state/agy_subagent_db';
 import { nextCodePointOffset, prevCodePointOffset } from '../editor/draft';
 import { extractFileMentions } from '../editor/trigger';
 import { WorkspaceFileIndexer } from '../filesearch/indexer';
@@ -186,6 +209,7 @@ import {
   type SubagentViewerDetail,
 } from '../state/store';
 import {
+  loadSubagentTranscriptTurns,
   SubagentActivityWatcher,
   type WatchedConversationTarget,
   type WatchedJobLogTarget,
@@ -259,6 +283,8 @@ import {
   type Osc5522InputSplitter,
 } from '../termio/enhanced_paste';
 import {
+  buildSecretPasteSummary,
+  detectSecretsInPaste,
   extractCandidateFilePathsFromText,
   extractImagePastePathsFromText,
   isImageFilePath,
@@ -287,8 +313,10 @@ import {
   resolveStreamingWorkingPhase,
 } from '../ui/ComposerView';
 import { computePickerData } from '../ui/PickerView';
+import { buildRewindView } from '../ui/RewindView';
 import { RenderScheduler } from '../ui/scheduler';
 import { computeSettingsData, SETTINGS_PAGES } from '../ui/SettingsView';
+import { TranscriptView } from '../ui/TranscriptView';
 import {
   OMA_VERSION,
   resolveResumeTarget,
@@ -411,6 +439,10 @@ export interface AppControllerOptions {
   readonly agySettingsPath?: string;
   /** Optional override for local workspace skills dir (for offline deterministic tests). */
   readonly workspaceSkillsDir?: string;
+  /** Optional injected fetcher for `agy` official release notes (for offline tests). */
+  readonly newsFetcher?: AgyNewsFetchImpl;
+  /** Optional override base dir for `cache/news` and `state/versions/agy` (for offline tests). */
+  readonly newsBaseDir?: string;
   /** Optional override for global skills dir (for offline deterministic tests). */
   readonly globalSkillsDir?: string;
   /** Optional override for `~/.agents/skills` global skills dir (for offline deterministic tests). */
@@ -821,6 +853,9 @@ export class AppController {
   readonly #globalSkillsDir?: string;
   readonly #agentsGlobalSkillsDir?: string;
   readonly #dataDir?: string;
+  readonly #newsFetcher?: AgyNewsFetchImpl;
+  readonly #newsBaseDir?: string;
+  #agyNewsChecked = false;
   readonly #gitExec?: GitExecFn;
   readonly #backgroundDoneGraceMs: number;
   readonly #backgroundWakeupGraceMs: number;
@@ -838,6 +873,8 @@ export class AppController {
   #todoHudDismissed = false;
   #todoAutoClearTimer: ReturnType<typeof setTimeout> | undefined = undefined;
   #pendingTodoSyncReminder: string | null = null;
+  #pendingRewindContext: string | null = null;
+  #lastRetryNoticeKey: string | null = null;
   #hasRestoredUserAnchor = false;
   #preservedAnchorTodoState: {
     readonly sessionId: string;
@@ -917,6 +954,10 @@ export class AppController {
   #trayMemory = new TrayMemory();
   #subagentWatcher: SubagentActivityWatcher;
   #tapeTimer: ReturnType<typeof setInterval> | undefined = undefined;
+  #inPlaceSurface: Surface | null = null;
+  #inPlaceKind: 'subagent' | 'rewind' | null = null;
+  #lastIdleEscapeAt = 0;
+  #pendingTrayModelRefs: string[] = [];
   #replayDrainActive = false;
   #replayDrainResolve: (() => void) | null = null;
   #replayDrainReject: ((err: Error) => void) | null = null;
@@ -958,6 +999,8 @@ export class AppController {
     this.#globalSkillsDir = options.globalSkillsDir;
     this.#agentsGlobalSkillsDir = options.agentsGlobalSkillsDir;
     this.#dataDir = options.dataDir;
+    this.#newsFetcher = options.newsFetcher;
+    this.#newsBaseDir = options.newsBaseDir;
     this.#gitExec = options.gitExec;
     this.#backgroundDoneGraceMs = Math.max(
       0,
@@ -989,6 +1032,16 @@ export class AppController {
     this.#subagentWatcher = new SubagentActivityWatcher({
       ...(this.#baseBrainDir ? { pathOpts: { baseBrainDir: this.#baseBrainDir } } : {}),
       now: this.#now,
+      onAuthoritativeChild: ({ childSessionId, toolCallId }) => {
+        if (this.#shuttingDown) return;
+        for (const turn of this.store.transcript.turns) {
+          const matching = turn.agents.find(a => a.toolCallId === toolCallId);
+          if (matching && matching.name && matching.name.toLowerCase() !== 'subagent') {
+            this.store.transcript.setAgentLabel(childSessionId, matching.name);
+            break;
+          }
+        }
+      },
       onChange: () => {
         if (!this.#shuttingDown) {
           this.#refreshTray(true);
@@ -1030,6 +1083,11 @@ export class AppController {
       supportsAside: this.session.caps.features.includes('aside'),
       supportsTray: this.session.caps.features.includes('tray'),
       supportsJobs: this.session.caps.features.includes('jobs'),
+      supportsInlineSurface: this.session.caps.features.includes('inline'),
+      supportsWindowedPicker: this.session.caps.features.includes('window'),
+      supportsPickerTap: this.session.caps.features.includes('picker-tap'),
+      supportsAnnotate: this.session.caps.features.includes('annotate'),
+      supportsLinks: this.session.caps.features.includes('links'),
       supportsPrefs:
         this.session.caps.kinds.length === 0 || this.session.caps.kinds.includes('prefs'),
       welcomeLogoBlobId: initialWelcomeLogoBlobId,
@@ -1049,6 +1107,7 @@ export class AppController {
       this.store.setBeeBlobs(initialBeeBlobs);
     }
     this.store.transcript.setPreferNativeSteps(this.#getEffectiveTodoProvider() === 'native');
+    this.store.setActiveTodoProvider(this.#getEffectiveTodoProvider());
 
     this.#enhancedPaste = new EnhancedPasteController({
       write: data => {
@@ -1287,7 +1346,7 @@ export class AppController {
         if (this.#shuttingDown) break;
         if (input.type === 'key') {
           await this.handleKey(input.key);
-        } else {
+        } else if (input.type === 'event') {
           await this.handleTspEvent(input.event);
         }
       }
@@ -1358,9 +1417,10 @@ export class AppController {
         }
         this.store.cancelAllQuestions();
 
-        // 2. Clean user-initiated exit clears reopen anchor and OSC 7501 status
+        // 2. Clean user-initiated exit clears reopen anchor, OSC 7577 resume, and OSC 7501 status
         if (options.cleanExit) {
           this.osc.clearReopenAnchor();
+          this.osc.clearOsc7577Resume(this.#env?.OSC7577_TOKEN ?? process.env.OSC7577_TOKEN);
           this.osc.setStatusClear();
         }
 
@@ -1389,7 +1449,8 @@ export class AppController {
         this.scheduler.dispose();
         this.#fileIndexer.dispose();
 
-        // 5. Close TSP session (flushes final frame, restores raw mode & terminal modes)
+        // 5. Close in-place surface & TSP session (flushes final frame, restores raw mode & terminal modes)
+        await this.#closeInPlaceSurface();
         await this.session.close().catch(() => {});
       } finally {
         // 6. Always restore native terminal cursor before guarding output against late writes
@@ -1410,12 +1471,45 @@ export class AppController {
     return this.#cli.agyBin?.trim() || this.#config.agy_bin?.trim() || 'agy';
   }
 
+  #resolveUsableAdditionalDirs(cwd: string): string[] {
+    const base = path.resolve(cwd);
+    const seen = new Set<string>([base]);
+    const out: string[] = [];
+    for (const raw of this.#cli.addDirs) {
+      const trimmed = raw.trim();
+      if (!trimmed) continue;
+      const resolved = path.resolve(cwd, trimmed);
+      if (seen.has(resolved)) continue;
+      try {
+        if (statSync(resolved).isDirectory()) {
+          seen.add(resolved);
+          out.push(resolved);
+        }
+      } catch {
+        // skip missing or unreadable directories
+      }
+    }
+    return out;
+  }
+
   #createAcpClient(): AcpClient {
     const extraArgs: string[] = [];
     for (const dir of this.#cli.addDirs) {
       if (dir.trim().length > 0) {
         extraArgs.push('--add-dir', dir);
       }
+    }
+    if (this.#cli.agent?.trim()) {
+      extraArgs.push('--agent', this.#cli.agent.trim());
+    }
+    if (this.#cli.dangerouslySkipPermissions) {
+      extraArgs.push('--dangerously-skip-permissions');
+    }
+    if (this.#cli.sandbox) {
+      extraArgs.push('--sandbox');
+    }
+    if (this.#cli.logFile?.trim()) {
+      extraArgs.push('--log-file', this.#cli.logFile.trim());
     }
 
     const client = new AcpClient({
@@ -1428,6 +1522,20 @@ export class AppController {
       onUpdate: params => {
         if (this.#acpClient !== client) return;
         this.#handleAcpUpdate(params);
+      },
+      onNotification: notification => {
+        if (this.#acpClient !== client) return;
+        if (notification.method === 'quota/status_update') {
+          const parsed = parseAcpQuotaStatus(notification.params);
+          if (parsed) {
+            const snap = convertAcpQuotaStatusToSnapshot(parsed, this.#now());
+            if (snap) {
+              this.#backgroundQuotaFetchedAt = this.#now();
+              this.store.setUsageQuota(snap);
+              this.scheduler.renderNow();
+            }
+          }
+        }
       },
       onServerRequest: req => {
         if (this.#acpClient !== client) return;
@@ -1680,6 +1788,7 @@ export class AppController {
         this.scheduler.renderNow();
       }
       this.store.transcript.setPreferNativeSteps(this.#getEffectiveTodoProvider() === 'native');
+    this.store.setActiveTodoProvider(this.#getEffectiveTodoProvider());
 
       const initialOutcome = await this.#openInitialSession(
         client,
@@ -1750,10 +1859,12 @@ export class AppController {
       this.syncFocus();
 
       if (!retrySessionId) {
-        if (this.#cli.sessions) {
+        if (this.#cli.sessions || this.#cli.openResumePicker) {
           await this.#openPicker('resume', '');
         } else if (this.#cli.initialPrompt) {
           await this.submitInput(this.#cli.initialPrompt);
+        } else if (initialOutcome.kind === 'new') {
+          void this.#maybeCheckAgyWhatsNew();
         }
       }
     } catch (err) {
@@ -1846,6 +1957,7 @@ export class AppController {
               this.#lifecycle.provider = sessionTodoProvider;
             }
             this.store.transcript.setPreferNativeSteps(sessionTodoProvider === 'native');
+            this.store.setActiveTodoProvider(sessionTodoProvider);
             try {
               this.#lastAutoSessionTitle = null;
               const forked = await client.forkSession({
@@ -2015,6 +2127,7 @@ export class AppController {
       this.#lifecycle.provider = sessionTodoProvider;
     }
     this.store.transcript.setPreferNativeSteps(sessionTodoProvider === 'native');
+    this.store.setActiveTodoProvider(sessionTodoProvider);
     try {
       this.#lastAutoSessionTitle = null;
       const created = await client.newSession({
@@ -2143,6 +2256,7 @@ export class AppController {
       this.#lifecycle.provider = sessionTodoProvider;
     }
     this.store.transcript.setPreferNativeSteps(sessionTodoProvider === 'native');
+    this.store.setActiveTodoProvider(sessionTodoProvider);
     const isLoadAborted = (): boolean =>
       this.#shuttingDown ||
       loadEpoch !== this.#lifecycle.epoch ||
@@ -2369,16 +2483,46 @@ export class AppController {
     if (!sessionId) return;
 
     if (outcome.kind === 'new') {
+      const explicitModel = this.#cli.model?.trim() || this.#config.default_model?.trim() || '';
+      const explicitThought = this.#cli.thought?.trim() || this.#config.default_thought?.trim() || '';
+      let targetModelId: string | null = explicitModel || null;
+      let targetThoughtLevel: string | null = explicitThought || null;
+      let allowFuzzyModel = true;
+
+      if (!explicitModel) {
+        const loadedAgy = await loadAgySettings({ path: this.#agySettingsPath });
+        if (loadedAgy.savedModel) {
+          const controls = this.store.getState().controls;
+          const resolvedSaved = resolveSavedAgyModel(
+            loadedAgy.savedModel,
+            controls.availableModels,
+            controls.availableThoughtLevels,
+          );
+          if (resolvedSaved?.modelId) {
+            targetModelId =
+              resolvedSaved.modelId !== controls.currentModelId ? resolvedSaved.modelId : null;
+            allowFuzzyModel = false;
+          }
+          if (!explicitThought && resolvedSaved?.thoughtLevel) {
+            targetThoughtLevel = resolvedSaved.thoughtLevel;
+          }
+        }
+      }
+
       await this.#applySessionControls(
         client,
         sessionId,
         {
-          modelId: this.#cli.model?.trim() || this.#config.default_model?.trim() || null,
-          thoughtLevel: this.#cli.thought?.trim() || this.#config.default_thought?.trim() || null,
+          modelId: targetModelId,
+          thoughtLevel: targetThoughtLevel,
           modeId: this.#cli.mode?.trim() || this.#config.default_mode?.trim() || null,
         },
         outcome.epoch,
-        { allowFuzzyModel: true, toastFailurePrefix: 'Failed to apply initial' }
+        {
+          allowFuzzyModel,
+          clampInvalidThought: !allowFuzzyModel,
+          toastFailurePrefix: 'Failed to apply initial',
+        }
       );
       return;
     }
@@ -2612,7 +2756,12 @@ export class AppController {
         this.#todoHudDismissed = false;
       }
       if (update.sessionUpdate === 'usage_update') {
-        const nextUsageUsed = this.store.getState().usage?.used ?? 0;
+        const curState = this.store.getState();
+        const nextUsageUsed = curState.usage?.used ?? 0;
+        this.osc.setStatusMeta({
+          model: curState.controls.currentModelName ?? curState.controls.currentModelId ?? undefined,
+          tokens: nextUsageUsed,
+        });
         if (prevUsageUsed >= 1_000 && nextUsageUsed > 0 && nextUsageUsed <= prevUsageUsed * 0.7) {
           void this.#syncSessionMetricsFromTranscript();
         }
@@ -2669,6 +2818,21 @@ export class AppController {
           toolFinishedInThisUpdate = true;
           void this.#syncSessionMetricsFromTranscript();
           void this.#refreshGitStatus();
+          if (
+            upd.status === 'completed' &&
+            (rawName === 'generate_image' ||
+              rawName === 'default_api:generate_image' ||
+              rawName === 'image_generator')
+          ) {
+            const imgCallId =
+              typeof (update as { toolCallId?: unknown }).toolCallId === 'string'
+                ? (update as { toolCallId: string }).toolCallId
+                : undefined;
+            const activeSidForImg = this.store.getState().sessionId;
+            if (imgCallId && activeSidForImg) {
+              void this.#attachGeneratedImageBlob(activeSidForImg, imgCallId);
+            }
+          }
         }
         const activeSidForArtifact = this.store.getState().sessionId;
         if (activeSidForArtifact) {
@@ -2710,6 +2874,38 @@ export class AppController {
         this.#syncToolWatchTimer();
       } else if (update.sessionUpdate === 'notice') {
         const noticeText = extractNoticeText(update);
+        const classified = classifyAgyNotice(noticeText);
+        if (classified?.kind === 'retry') {
+          const retryKey = `retry:${classified.attempt}:${classified.detail}`;
+          if (this.#lastRetryNoticeKey !== retryKey) {
+            this.#lastRetryNoticeKey = retryKey;
+            this.store.pushToast(
+              classified.isQuotaExhausted
+                ? `Retrying (${classified.attempt}): quota limited${classified.resetHint ? ` · resets in ${classified.resetHint}` : ''}`
+                : `Retrying (attempt ${classified.attempt}): ${classified.detail}`,
+              'warning',
+              { ttl: 4000 },
+            );
+          }
+        } else if (classified?.kind === 'quota_exhausted') {
+          this.#lastRetryNoticeKey = null;
+          this.store.pushToast(
+            `Quota exhausted${classified.resetHint ? ` (resets in ${classified.resetHint})` : ''} — run /usage for details`,
+            'error',
+            { ttl: 6000 },
+          );
+          void this.#maybeRefreshBackgroundUsageQuota(true);
+        } else if (classified?.kind === 'unknown_model') {
+          this.#lastRetryNoticeKey = null;
+          this.store.pushToast(
+            `Unknown model ID "${classified.modelId}" — switch with /model`,
+            'error',
+            { ttl: 6000 },
+          );
+        } else if (classified?.kind === 'final_error') {
+          this.#lastRetryNoticeKey = null;
+          this.store.pushToast(classified.detail, 'error', { ttl: 5000 });
+        }
         if (
           /\bAll\s+your\s+subagents\s+and\s+background\s+tasks\s+have\s+been\s+stopped\b/i.test(
             noticeText
@@ -3125,6 +3321,13 @@ export class AppController {
       this.store.setSupportsAside(event.features.includes('aside'));
       this.store.setSupportsTray(nextSupportsTray);
       this.store.setSupportsJobs(nextSupportsJobs);
+      this.store.setTernHostFeatures({
+        inline: event.features.includes('inline'),
+        window: event.features.includes('window'),
+        pickerTap: event.features.includes('picker-tap'),
+        annotate: event.features.includes('annotate'),
+        links: event.features.includes('links'),
+      });
       if (!nextSupportsTray && !nextSupportsJobs) {
         this.#subagentWatcher.reset();
       }
@@ -3172,6 +3375,11 @@ export class AppController {
       this.scheduler.renderNow();
       return;
     }
+    if (event.ev === 'checkout') {
+      this.store.setHostCheckoutShown(event.shown);
+      this.scheduler.renderNow();
+      return;
+    }
     if (event.ev === 'action') {
       const actionEv = event as ActionEvent;
       let act = actionEv.act;
@@ -3183,11 +3391,27 @@ export class AppController {
           act = act.slice(0, eq);
         }
       }
+      if (act === 'link') {
+        this.#handleLinkAction(ref);
+        return;
+      }
+      if (act === 'rewind.undo') {
+        this.#handleUndoRewind();
+        return;
+      }
       if (
         act === 'tray.open' ||
         act === 'tray.peek' ||
         act === 'tray.thread' ||
         act === 'tray.dismiss' ||
+        act === 'tray.stop' ||
+        act === 'tray.kill' ||
+        act === 'tray.model' ||
+        act === 'tray.batch.stop' ||
+        act === 'tray.batch.kill' ||
+        act === 'tray.batch.model' ||
+        act === 'tray.dismiss_all' ||
+        act === 'tray.retry' ||
         act === 'fleet.tape' ||
         act === 'agents.open' ||
         act === 'jobs.open'
@@ -3268,6 +3492,7 @@ export class AppController {
       !state.isBusy &&
       !state.picker &&
       !state.planReview &&
+      !state.rewindOverlay &&
       !state.tapeOpen &&
       !state.swarmBoardOpen &&
       !state.gitOverlay &&
@@ -3301,6 +3526,12 @@ export class AppController {
       return;
     }
 
+    // Priority 2a++: Rewind inline/screen surface (`omp.rewind`)
+    if (state.rewindOverlay) {
+      await this.#handleRewindKey(key);
+      return;
+    }
+
     // Priority 2b: Dedicated native `agy`-style Swarm Board overlay
     if (state.swarmBoardOpen) {
       await this.#handleSwarmBoardKey(key);
@@ -3315,7 +3546,7 @@ export class AppController {
 
     // Priority 2c: Modal info overlay (`/status`, `/context`, `/usage`, `/jobs`, `/logout`)
     if (state.infoOverlay) {
-      if (name === 'escape' || name === 'q') {
+      if (name === 'escape' || (name === 'q' && state.infoOverlay.kind !== 'mcp_add')) {
         this.#closeInfoOverlay();
         return;
       }
@@ -3391,6 +3622,11 @@ export class AppController {
           } else {
             this.#closeInfoOverlay();
           }
+        } else if (state.infoOverlay.kind === 'mcp_add') {
+          await this.#submitMcpAddOverlay();
+        } else if (state.infoOverlay.kind === 'login') {
+          this.#closeInfoOverlay();
+          await this.#handleAuthLogin();
         } else {
           this.#closeInfoOverlay();
         }
@@ -3446,6 +3682,18 @@ export class AppController {
         await this.#acceptCompletion('enter');
         return;
       }
+    }
+
+    // Priority 4b: Escape exits in-place read-only subagent focus view
+    if (
+      state.focusedSubagent &&
+      name === 'escape' &&
+      !key.ctrl &&
+      !key.alt &&
+      !key.meta
+    ) {
+      this.#exitSubagentFocus();
+      return;
     }
 
     // Priority 5: Permission approval shortcuts ONLY when draft is empty (DESIGN.md 4.3.2 #5)
@@ -3625,6 +3873,21 @@ export class AppController {
         this.store.pushToast('Cancelled attachment upload', 'info', { ttl: 1500 });
         this.scheduler.renderNow();
         return;
+      }
+      if (
+        !state.isBusy &&
+        !this.store.approvals.hasPending() &&
+        !state.activeQuestion &&
+        this.store.draft.isEmpty() &&
+        this.store.transcript.turns.some(t => Boolean(t.user))
+      ) {
+        const now = this.#now();
+        if (now - this.#lastIdleEscapeAt <= 450) {
+          this.#lastIdleEscapeAt = 0;
+          this.#openRewindSurface();
+          return;
+        }
+        this.#lastIdleEscapeAt = now;
       }
       await this.cancelPendingAndTurn();
       return;
@@ -4509,6 +4772,25 @@ export class AppController {
       | { action: 'decline' }
       | { action: 'cancel' }
   ): void {
+    const card = this.store.getState().activeQuestion;
+    if (result.action === 'accept' && card) {
+      for (const item of card.items) {
+        const raw = result.content[item.id];
+        const answer = Array.isArray(raw)
+          ? raw.map(String).join(', ')
+          : raw === undefined
+            ? ''
+            : String(raw);
+        const note = card.otherDrafts[item.id]?.trim();
+        this.store.transcript.recordAnsweredQuestion({
+          id: `${String(card.requestId)}:${item.id}`,
+          prompt: item.prompt || item.id,
+          answer: answer || note || '(skipped)',
+          ...(note && answer && note !== answer ? { note } : {}),
+          at: this.#now(),
+        });
+      }
+    }
     const resolved = this.store.resolveActiveQuestion(result);
     if (!resolved) return;
     if (this.store.getState().activeQuestion) {
@@ -4935,6 +5217,17 @@ export class AppController {
       }
     }
 
+    const secretMatches = detectSecretsInPaste(rawText);
+    if (secretMatches.length > 0) {
+      const summary = buildSecretPasteSummary(rawText, secretMatches);
+      this.store.setPendingSecretPaste({
+        rawText,
+        ...summary,
+      });
+      this.scheduler.renderNow();
+      return true;
+    }
+
     if (shouldCollapsePaste(rawText)) {
       const att = this.#collapseLargePaste(rawText);
       const label =
@@ -5185,7 +5478,23 @@ export class AppController {
       return;
     }
 
-    await this.#sendPromptToAcp(text, pendingAttachments, {
+    const targetAgent = isolated ? null : this.store.getState().composerTargetAgent;
+    const finalText =
+      targetAgent && text.length > 0 && !text.startsWith('@')
+        ? `@${targetAgent.name} ${text}`
+        : text;
+    if (targetAgent) {
+      this.store.transcript.appendFleetSent({
+        id: `sent-${this.#now()}-${targetAgent.name}`,
+        ref: targetAgent.ref,
+        to: targetAgent.name,
+        text,
+        at: this.#now(),
+      });
+      this.store.setComposerTargetAgent(null);
+    }
+
+    await this.#sendPromptToAcp(finalText, pendingAttachments, {
       preserveDraft: isolated,
       mode: deliveryMode,
     });
@@ -5240,6 +5549,9 @@ export class AppController {
       },
       openStatus: () => {
         this.#openInfoOverlay('status');
+      },
+      openSessionInfo: () => {
+        this.#openInfoOverlay('session_info');
       },
       openContext: () => {
         this.#openInfoOverlay('context');
@@ -5306,6 +5618,36 @@ export class AppController {
       },
       renameSession: async (title: string) => {
         await this.#handleRenameSession(title);
+      },
+      forkSession: async (turnNumber?: number) => {
+        const forkPoint = this.store.transcript.computeForkPointMeta(turnNumber);
+        if (!forkPoint) {
+          this.store.pushToast(
+            turnNumber !== undefined
+              ? `Turn ${turnNumber} cannot be forked (no messageId found)`
+              : 'No forkable completed turn found',
+            'warning',
+          );
+          this.scheduler.renderNow();
+          return;
+        }
+        await this.#forkSessionFromTurn(forkPoint.turnIndex, forkPoint.messageId, {
+          messageFingerprint: forkPoint.messageFingerprint,
+          messageOccurrence: forkPoint.messageOccurrence,
+        });
+      },
+      rewindSession: async (turnNumber?: number) => {
+        if (turnNumber === undefined) {
+          this.#openRewindSurface();
+          return;
+        }
+        await this.#handleRewindCommand(turnNumber);
+      },
+      moveCwd: async (rawPath: string) => {
+        await this.#moveSessionToDir(rawPath);
+      },
+      showChangelog: async () => {
+        await this.#handleChangelogCommand();
       },
       openHelp: () => {
         this.#pickerLoadToken += 1;
@@ -5598,11 +5940,14 @@ export class AppController {
           }
 
           const reminderToSend = !isCompactPrompt ? this.#pendingTodoSyncReminder : null;
-          const outboundPrompt = reminderToSend
-            ? isLeadingSlashPrompt
-              ? [...promptBlocks, { type: 'text' as const, text: `\n\n${reminderToSend}` }]
-              : [{ type: 'text' as const, text: `${reminderToSend}\n\n` }, ...promptBlocks]
-            : promptBlocks;
+          const rewindToSend = !isCompactPrompt ? this.#pendingRewindContext : null;
+          const prefixParts = [rewindToSend, reminderToSend].filter((p): p is string => Boolean(p));
+          const outboundPrompt =
+            prefixParts.length > 0
+              ? isLeadingSlashPrompt
+                ? [...promptBlocks, { type: 'text' as const, text: `\n\n${prefixParts.join('\n\n')}` }]
+                : [{ type: 'text' as const, text: `${prefixParts.join('\n\n')}\n\n` }, ...promptBlocks]
+              : promptBlocks;
 
           this.#metricsTracker.markRequestDispatched();
           const promptPromise = client.prompt({
@@ -5624,6 +5969,9 @@ export class AppController {
             this.#hasRestoredUserAnchor = false;
             if (reminderToSend && this.#pendingTodoSyncReminder === reminderToSend) {
               this.#pendingTodoSyncReminder = null;
+            }
+            if (rewindToSend && this.#pendingRewindContext === rewindToSend) {
+              this.#pendingRewindContext = null;
             }
           }
           this.#inFlightPrompts.delete(promptId);
@@ -5757,6 +6105,11 @@ export class AppController {
           : promptBlocks;
 
         this.#metricsTracker.markRequestDispatched();
+        if (client.supportsSteering) {
+          await client.steerSession(sessionId, outboundPrompt);
+          this.#inFlightPrompts.delete(promptId);
+          return;
+        }
         const result = await client.prompt({
           sessionId,
           prompt: outboundPrompt,
@@ -6987,6 +7340,17 @@ export class AppController {
         });
         this.store.updateTapeView(tapeView);
       }
+      if (state.focusedSubagent) {
+        const refreshedTurns = loadSubagentTranscriptTurns(state.focusedSubagent.conversationId, {
+          baseBrainDir: this.#baseBrainDir,
+        });
+        if (refreshedTurns.length > 0 && refreshedTurns.length !== state.focusedSubagent.turns.length) {
+          this.store.setFocusedSubagent({
+            ...state.focusedSubagent,
+            turns: refreshedTurns,
+          });
+        }
+      }
     } else {
       if (state.traySnapshot !== null) {
         this.store.setTraySnapshot(null);
@@ -7116,6 +7480,87 @@ export class AppController {
       return;
     }
 
+    if (act === 'tray.dismiss_all') {
+      for (const item of this.store.getState().traySnapshot?.items ?? []) {
+        if (item.item === 'done') {
+          this.#trayMemory.dismissed.add('done');
+          for (const entry of item.entries) {
+            this.#trayMemory.dismissed.add(entry.id);
+          }
+        } else if (item.status === 'done' || item.status === 'failed' || item.status === 'stopped') {
+          this.#trayMemory.dismissed.add(item.ref);
+        }
+      }
+      this.#trayMemory.peekRef = undefined;
+      this.#refreshTray(false);
+      this.scheduler.renderNow();
+      return;
+    }
+
+    if (act === 'tray.stop' || act === 'tray.kill') {
+      if (this.store.getState().isStreaming || this.store.getState().isBusy) {
+        void this.cancelPendingAndTurn();
+      }
+      if (act === 'tray.kill' && ref) {
+        this.#trayMemory.dismissed.add(ref);
+      }
+      this.#refreshTray(false);
+      this.store.pushToast(
+        act === 'tray.kill' ? `Killed ${ref || 'job'}` : `Stopped ${ref || 'job'}`,
+        'info',
+        { ttl: 2000 },
+      );
+      this.scheduler.renderNow();
+      return;
+    }
+
+    if (act === 'tray.batch.stop' || act === 'tray.batch.kill') {
+      const refs = ref.split(',').map(s => s.trim()).filter(Boolean);
+      if (this.store.getState().isStreaming || this.store.getState().isBusy) {
+        void this.cancelPendingAndTurn();
+      }
+      if (act === 'tray.batch.kill') {
+        for (const r of refs) {
+          this.#trayMemory.dismissed.add(r);
+        }
+      }
+      this.#refreshTray(false);
+      this.store.pushToast(
+        `${act === 'tray.batch.kill' ? 'Killed' : 'Stopped'} ${refs.length || 1} item${refs.length === 1 ? '' : 's'}`,
+        'info',
+        { ttl: 2000 },
+      );
+      this.scheduler.renderNow();
+      return;
+    }
+
+    if (act === 'tray.model') {
+      this.#pendingTrayModelRefs = ref ? [ref] : [];
+      void this.#openPicker('model', '');
+      return;
+    }
+
+    if (act === 'tray.batch.model') {
+      this.#pendingTrayModelRefs = ref.split(',').map(s => s.trim()).filter(Boolean);
+      void this.#openPicker('model', '');
+      return;
+    }
+
+    if (act === 'tray.retry') {
+      if (ref) {
+        this.#trayMemory.dismissed.delete(ref);
+      }
+      const turns = this.store.transcript.turns;
+      if (!this.store.getState().isStreaming && turns.length > 0) {
+        this.store.pushToast(`Retrying ${ref || 'last turn'}…`, 'info', { ttl: 2000 });
+        void this.#retryTurn(turns.length - 1);
+      } else {
+        this.store.pushToast('Retry unavailable while busy', 'info', { ttl: 1800 });
+        this.scheduler.renderNow();
+      }
+      return;
+    }
+
     if (act === 'tray.peek') {
       if (ref && this.store.getState().tapeOpen) {
         this.#closeTape(false);
@@ -7127,6 +7572,24 @@ export class AppController {
       return;
     }
 
+    if (act === 'focus:Main') {
+      this.#exitSubagentFocus();
+      return;
+    }
+
+    if (act.startsWith('focus:')) {
+      const targetName = act.slice('focus:'.length);
+      if (targetName) {
+        const match = this.store.getState().traySnapshot?.items.find(
+          i => i.item === 'agent' && (i.name === targetName || i.ref === targetName),
+        );
+        if (match && !this.#focusSubagentTranscript(match.ref)) {
+          this.#openSubagentOverlay(match.ref);
+        }
+      }
+      return;
+    }
+
     if (act === 'tray.open' || act === 'tray.thread') {
       this.#closeTape(false);
       this.#trayMemory.peekRef = undefined;
@@ -7134,7 +7597,9 @@ export class AppController {
       if (ref.startsWith('job:')) {
         this.#openInfoOverlay('jobs', { selectedJobId: ref.slice('job:'.length) });
       } else if (ref.startsWith('subagent:') || ref.startsWith('swarm:')) {
-        this.#openSubagentOverlay(ref);
+        if (!this.#focusSubagentTranscript(ref)) {
+          this.#openSubagentOverlay(ref);
+        }
       } else if (ref === 'done') {
         this.#trayMemory.peekRef = 'done';
         this.#refreshTray(false);
@@ -7315,29 +7780,45 @@ export class AppController {
     }
 
     try {
+      const appDataDir = this.#baseBrainDir
+        ? path.dirname(this.#baseBrainDir)
+        : resolveAgyAppDataDir({ env: this.#env });
+      const visibilityIndex = querySessionVisibilityIndex(appDataDir);
+      const isHiddenSession = (sessionId: string): boolean => {
+        const indexed = visibilityIndex.get(sessionId);
+        if (indexed !== undefined) return indexed.hidden;
+        return isTrajectoryHidden(appDataDir, sessionId);
+      };
+      const resolveFallbackTitle = (sessionId: string): string =>
+        visibilityIndex.get(sessionId)?.title ??
+        readAnnotationTitle(appDataDir, sessionId) ??
+        '';
+
       const mergeWithPreviews = (
         remote: readonly SessionSummary[],
         previewMap: ReadonlyMap<string, SessionAnchorRecord>,
       ): ResumeSessionEntry[] =>
-        remote.map(s => {
-          const cached: SessionAnchorRecord | undefined = previewMap.get(s.sessionId);
-          const rawCwd = s.cwd || cached?.cwd || '';
-          return {
-            sessionId: s.sessionId,
-            cwd: rawCwd,
-            displayCwd: normalizeDisplayPath(rawCwd),
-            title:
-              cached?.titleSource === 'user' && cached.title.trim().length > 0
-                ? cached.title.trim()
-                : (s.title ?? '').trim() || cached?.title || '',
-            updatedAt: s.updatedAt || cached?.updatedAt || '',
-            ...(cached?.model ? { model: cached.model } : {}),
-            ...(cached?.thoughtLevel ? { thoughtLevel: cached.thoughtLevel } : {}),
-            ...(cached?.mode ? { mode: cached.mode } : {}),
-            ...(cached?.turnCount !== undefined ? { turnCount: cached.turnCount } : {}),
-            ...(cached?.preview && cached.preview.length > 0 ? { preview: cached.preview } : {}),
-          };
-        });
+        remote
+          .filter(s => !isHiddenSession(s.sessionId))
+          .map(s => {
+            const cached: SessionAnchorRecord | undefined = previewMap.get(s.sessionId);
+            const rawCwd = s.cwd || cached?.cwd || '';
+            return {
+              sessionId: s.sessionId,
+              cwd: rawCwd,
+              displayCwd: normalizeDisplayPath(rawCwd),
+              title:
+                cached?.titleSource === 'user' && cached.title.trim().length > 0
+                  ? cached.title.trim()
+                  : (s.title ?? '').trim() || cached?.title || resolveFallbackTitle(s.sessionId),
+              updatedAt: s.updatedAt || cached?.updatedAt || '',
+              ...(cached?.model ? { model: cached.model } : {}),
+              ...(cached?.thoughtLevel ? { thoughtLevel: cached.thoughtLevel } : {}),
+              ...(cached?.mode ? { mode: cached.mode } : {}),
+              ...(cached?.turnCount !== undefined ? { turnCount: cached.turnCount } : {}),
+              ...(cached?.preview && cached.preview.length > 0 ? { preview: cached.preview } : {}),
+            };
+          });
 
       let previewMapReady: Map<string, SessionAnchorRecord> | null = null;
 
@@ -7375,12 +7856,13 @@ export class AppController {
       if (previewMap.size > 0) {
         const cachedEntries: ResumeSessionEntry[] = [];
         for (const cached of previewMap.values()) {
+          if (isHiddenSession(cached.sessionId)) continue;
           const rawCwd = cached.cwd || '';
           cachedEntries.push({
             sessionId: cached.sessionId,
             cwd: rawCwd,
             displayCwd: normalizeDisplayPath(rawCwd),
-            title: (cached.title ?? '').trim(),
+            title: (cached.title ?? '').trim() || resolveFallbackTitle(cached.sessionId),
             updatedAt: cached.updatedAt || '',
             ...(cached.model ? { model: cached.model } : {}),
             ...(cached.thoughtLevel ? { thoughtLevel: cached.thoughtLevel } : {}),
@@ -7677,6 +8159,10 @@ export class AppController {
 
   async #handleMcpCommand(args?: string): Promise<void> {
     const trimmed = args?.trim() ?? '';
+    if (/^add$/i.test(trimmed)) {
+      this.#openInfoOverlay('mcp_add');
+      return;
+    }
     const subMatch = /^(enable|disable|remove)\s+(\S+)$/i.exec(trimmed);
     if (subMatch) {
       const verb = subMatch[1]!.toLowerCase();
@@ -7849,6 +8335,16 @@ export class AppController {
       } else {
         await this.#applyModelQuery(itemId, desiredModelThinking);
       }
+      if (this.#pendingTrayModelRefs.length > 0) {
+        const refs = this.#pendingTrayModelRefs;
+        this.#pendingTrayModelRefs = [];
+        this.store.pushToast(
+          `Model switch queued for ${refs.join(', ')} (applies to next turn)`,
+          'info',
+          { ttl: 2600 },
+        );
+        this.scheduler.renderNow();
+      }
     } else if (kind === 'planner' || kind === 'executor') {
       await this.#applyOrchestratorRoleModel(kind, itemId, selectedRoleThinking);
     } else if (kind === 'thought') {
@@ -7923,7 +8419,389 @@ export class AppController {
     }
   }
 
-  async #forkSessionFromTurn(turnIndex: number, messageId: string): Promise<void> {
+  async #handleRewindCommand(turnNumber?: number): Promise<void> {
+    const state = this.store.getState();
+    if (state.isStreaming) {
+      this.store.pushToast('Stop the current turn before rewinding', 'info', { ttl: 2500 });
+      this.scheduler.renderNow();
+      return;
+    }
+    const client = this.#acpClient;
+    const plan = this.store.transcript.computeRewindPlan(
+      turnNumber,
+      Boolean(client && this.#isAcpClientLive(client) && client.supportsFork),
+    );
+    if (!plan) {
+      this.store.pushToast('No prompt found to rewind to', 'warning');
+      this.scheduler.renderNow();
+      return;
+    }
+    const undoSnapshot = {
+      sessionId: state.sessionId,
+      draftText: this.store.draft.text,
+      createdAt: this.#now(),
+      label: plan.promptText.slice(0, 48),
+    };
+    this.store.setUndoRewindSnapshot(undoSnapshot);
+    if (plan.kind === 'start') {
+      this.#pendingRewindContext = null;
+      await this.#startNewSession();
+    } else if (plan.kind === 'at') {
+      this.#pendingRewindContext = null;
+      this.store.transcript.markTurnsRewoundFrom(plan.turnIndex, true);
+      await this.#forkSessionFromTurn(Math.max(0, plan.turnIndex - 1), plan.messageId, {
+        messageFingerprint: plan.messageFingerprint,
+        messageOccurrence: plan.messageOccurrence,
+      });
+    } else {
+      await this.#startNewSession();
+      this.#pendingRewindContext = plan.contextPrefix;
+    }
+    this.store.draft.setText(plan.promptText);
+    this.store.pushToast('Prompt restored to composer — edit and send to continue', 'info', {
+      ttl: 6000,
+      action: 'rewind.undo',
+      label: 'Undo',
+    });
+    this.scheduler.renderNow();
+    this.syncFocus();
+  }
+
+  #handleUndoRewind(): void {
+    const snap = this.store.getState().undoRewindSnapshot;
+    if (!snap) return;
+    this.store.draft.setText(snap.draftText);
+    this.store.transcript.markTurnsRewoundFrom(0, false);
+    this.store.setUndoRewindSnapshot(null);
+    this.store.pushToast('Rewind undone — draft restored', 'info', { ttl: 2400 });
+    this.scheduler.renderNow();
+    this.syncFocus();
+  }
+
+  #handleLinkAction(href: string): void {
+    const trimmed = href.trim();
+    if (!trimmed) return;
+    if (trimmed.startsWith('conversation://')) {
+      const id = trimmed.slice('conversation://'.length).trim();
+      if (!id) return;
+      if (!this.#focusSubagentTranscript(`subagent:${id}`)) {
+        this.#openSubagentOverlay(`subagent:${id}`);
+      }
+      return;
+    }
+    if (trimmed.startsWith('oma://command/')) {
+      const rawCmd = trimmed.slice('oma://command/'.length).trim();
+      if (!rawCmd) return;
+      let decoded = rawCmd;
+      try {
+        decoded = decodeURIComponent(rawCmd);
+      } catch {
+        decoded = rawCmd;
+      }
+      void this.submitInput(decoded.startsWith('/') ? decoded : `/${decoded}`, {
+        isolated: true,
+      });
+    }
+  }
+
+  async #closeInPlaceSurface(): Promise<void> {
+    const surface = this.#inPlaceSurface;
+    this.#inPlaceSurface = null;
+    this.#inPlaceKind = null;
+    if (!surface) return;
+    await surface.close({ keep: false }).catch(() => {});
+  }
+
+  #openRewindSurface(): void {
+    const state = this.store.getState();
+    const promptTurns = this.store.transcript.turns.filter(t => Boolean(t.user));
+    if (promptTurns.length === 0) {
+      this.store.pushToast('No prompt found to rewind to', 'warning', { ttl: 2000 });
+      this.scheduler.renderNow();
+      return;
+    }
+    this.store.setRewindOverlay({
+      cursor: Math.max(0, promptTurns.length - 1),
+      filterOpen: false,
+      query: '',
+      branchIndex: 0,
+    });
+    if (this.#inPlaceKind !== 'rewind') {
+      void this.#closeInPlaceSurface();
+      this.#inPlaceSurface = this.session.open({
+        id: 'rewind',
+        mode: 'screen',
+        ...(state.supportsInlineSurface ? { inPlace: true } : {}),
+        font: 'sans',
+        role: 'omp.rewind',
+        title: 'Rewind',
+      });
+      this.#inPlaceKind = 'rewind';
+    }
+    this.#renderRewindSurface();
+  }
+
+  #closeRewindSurface(): void {
+    if (!this.store.getState().rewindOverlay && this.#inPlaceKind !== 'rewind') return;
+    this.store.setRewindOverlay(null);
+    if (this.#inPlaceKind === 'rewind') {
+      void this.#closeInPlaceSurface();
+    }
+    this.scheduler.renderNow();
+    this.syncFocus();
+  }
+
+  #renderRewindSurface(): void {
+    const state = this.store.getState();
+    const rewind = state.rewindOverlay;
+    if (!rewind || !this.#inPlaceSurface || this.#inPlaceKind !== 'rewind') return;
+    const view = buildRewindView({
+      locale: state.locale,
+      turns: this.store.transcript.turns,
+      rewind,
+      callbacks: {
+        onPick: idx => {
+          const cur = this.store.getState().rewindOverlay;
+          if (!cur) return;
+          this.store.setRewindOverlay({ ...cur, cursor: idx });
+          this.#renderRewindSurface();
+        },
+        onConfirm: turnIndex => {
+          this.#closeRewindSurface();
+          void this.#handleRewindCommand(turnIndex + 1);
+        },
+        onCancel: () => {
+          this.#closeRewindSurface();
+        },
+        onFilterEdit: ev => {
+          const cur = this.store.getState().rewindOverlay;
+          if (!cur || ev.len !== cur.query.length) return;
+          const next =
+            cur.query.slice(0, ev.from) + ev.text.replace(/[\r\n]/g, '') + cur.query.slice(ev.to);
+          this.store.setRewindOverlay({ ...cur, query: next, cursor: 0 });
+          this.#renderRewindSurface();
+        },
+        onFilterUndo: () => {},
+      },
+    });
+    this.#inPlaceSurface.render(view);
+  }
+
+  async #handleRewindKey(key: Key): Promise<void> {
+    const state = this.store.getState();
+    const rewind = state.rewindOverlay;
+    if (!rewind) return;
+    const name = key.name.toLowerCase();
+    const query = rewind.query.trim().toLowerCase();
+    const promptTurns = this.store.transcript.turns.filter(t => {
+      if (!t.user) return false;
+      if (!query) return true;
+      return (
+        t.user.text.toLowerCase().includes(query) ||
+        t.assistantText.toLowerCase().includes(query)
+      );
+    });
+    if (name === 'escape') {
+      if (rewind.filterOpen) {
+        this.store.setRewindOverlay({ ...rewind, filterOpen: false, query: '', cursor: 0 });
+        this.#renderRewindSurface();
+        return;
+      }
+      this.#closeRewindSurface();
+      return;
+    }
+    if (name === 'up' || (name === 'k' && !rewind.filterOpen && !key.ctrl && !key.alt && !key.meta)) {
+      this.store.setRewindOverlay({ ...rewind, cursor: Math.max(0, rewind.cursor - 1) });
+      this.#renderRewindSurface();
+      return;
+    }
+    if (name === 'down' || (name === 'j' && !rewind.filterOpen && !key.ctrl && !key.alt && !key.meta)) {
+      this.store.setRewindOverlay({
+        ...rewind,
+        cursor: Math.min(Math.max(0, promptTurns.length - 1), rewind.cursor + 1),
+      });
+      this.#renderRewindSurface();
+      return;
+    }
+    if (name === 'left' || name === 'right') {
+      this.store.setRewindOverlay({ ...rewind, branchIndex: 0 });
+      this.#renderRewindSurface();
+      return;
+    }
+    if (name === 'f' && !rewind.filterOpen && !key.ctrl && !key.alt && !key.meta) {
+      this.store.setRewindOverlay({ ...rewind, filterOpen: true });
+      this.#renderRewindSurface();
+      return;
+    }
+    if (name === 'enter') {
+      const safeIdx =
+        promptTurns.length === 0
+          ? -1
+          : Math.max(0, Math.min(promptTurns.length - 1, rewind.cursor));
+      const picked = safeIdx >= 0 ? promptTurns[safeIdx] : undefined;
+      this.#closeRewindSurface();
+      if (picked) {
+        await this.#handleRewindCommand(picked.index + 1);
+      }
+      return;
+    }
+    if (rewind.filterOpen && !key.ctrl && !key.alt && !key.meta) {
+      if (name === 'backspace') {
+        if (rewind.query.length > 0) {
+          this.store.setRewindOverlay({
+            ...rewind,
+            query: rewind.query.slice(0, prevCodePointOffset(rewind.query, rewind.query.length)),
+            cursor: 0,
+          });
+          this.#renderRewindSurface();
+        }
+        return;
+      }
+      if (key.text && key.text.length > 0) {
+        this.store.setRewindOverlay({
+          ...rewind,
+          query: rewind.query + key.text.replace(/[\r\n]/g, ''),
+          cursor: 0,
+        });
+        this.#renderRewindSurface();
+      }
+    }
+  }
+
+  #renderInPlaceSubagent(): void {
+    const state = this.store.getState();
+    const focused = state.focusedSubagent;
+    if (!focused || !this.#inPlaceSurface || this.#inPlaceKind !== 'subagent') return;
+    const main = TranscriptView({
+      state,
+      turns: focused.turns,
+      version: OMA_VERSION,
+      toolPreviewLines: this.#config.ui.tool_preview_lines,
+      readOnlySubagent: true,
+      now: this.#now(),
+      callbacks: {
+        onToggleThought: (id, open) => {
+          this.store.transcript.toggleThought(id, open);
+          this.#renderInPlaceSubagent();
+        },
+        onToggleTool: (id, collapsed) => {
+          this.store.transcript.toggleTool(id, collapsed);
+          this.#renderInPlaceSubagent();
+        },
+        onToggleNotice: (id, collapsed) => {
+          this.store.transcript.toggleNotice(id, collapsed);
+          this.#renderInPlaceSubagent();
+        },
+        onToggleAgent: (id, collapsed) => {
+          this.store.transcript.toggleAgent(id, collapsed);
+          this.#renderInPlaceSubagent();
+        },
+        onApproveTool: () => {},
+        onCopyMessage: text => {
+          void this.#copyTextWithToast(text, 'Copied message to clipboard');
+        },
+        onCopyAnswer: text => {
+          void this.#copyTextWithToast(text, 'Copied answer to clipboard');
+        },
+        onQuestionChange: () => {},
+        onQuestionOtherEdit: () => {},
+        onQuestionOtherFocus: () => {},
+        onQuestionSubmit: () => {},
+        onQuestionDecline: () => {},
+        onQuestionCancel: () => {},
+        onRetryCrash: () => {},
+        onLoginAuth: () => {},
+        onDismissAuth: () => {},
+        onLinkAction: href => {
+          this.#handleLinkAction(href);
+        },
+      },
+    });
+    const dock = node(
+      'row',
+      {
+        key: 'bar',
+        role: 'omp.actions',
+        gap: 'sm',
+        align: 'center',
+      },
+      [
+        node('text', {
+          key: 'title',
+          spans: [
+            { t: focused.name, s: 'strong' },
+            { t: ` · ${focused.status}`, s: 'muted' },
+          ],
+        }),
+        node('spacer', { key: 'fill', grow: 1 }),
+        node('button', {
+          key: 'exit',
+          role: 'omp.btn',
+          size: 'sm',
+          keys: ['escape'],
+          text: 'Back to Main',
+          onClick: () => {
+            this.#exitSubagentFocus();
+          },
+        }),
+      ],
+    );
+    this.#inPlaceSurface.render({ main, dock });
+  }
+
+  async #submitMcpAddOverlay(): Promise<void> {
+    const overlay = this.store.getState().infoOverlay;
+    if (!overlay || overlay.kind !== 'mcp_add') return;
+    const draft = overlay.mcpAddDraft ?? {
+      name: '',
+      transport: 'stdio' as const,
+      command: '',
+      url: '',
+      args: '',
+    };
+    const name = draft.name.trim();
+    const commandOrUrl = (draft.transport === 'http' ? draft.url : draft.command).trim();
+    if (!name || !commandOrUrl) {
+      this.store.updateInfoOverlayMcpAddDraft({
+        error:
+          draft.transport === 'http'
+            ? 'Name and URL are required'
+            : 'Name and command are required',
+      });
+      this.scheduler.renderNow();
+      return;
+    }
+    const extraArgs = draft.args
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean);
+    const res = await addMcpServer(
+      this.#resolveAgyBin(),
+      {
+        name,
+        type: draft.transport === 'http' ? 'http' : 'stdio',
+        commandOrUrl,
+        ...(extraArgs.length > 0 ? { args: extraArgs } : {}),
+      },
+      { execCommand: this.#ecosystemRunner, cwd: this.store.getState().cwd },
+    );
+    if (!res.ok) {
+      this.store.updateInfoOverlayMcpAddDraft({
+        error: res.error ?? `Failed to add MCP server "${name}"`,
+      });
+      this.scheduler.renderNow();
+      return;
+    }
+    this.#closeInfoOverlay();
+    this.store.pushToast(`Added MCP server "${name}"`, 'success');
+    await this.#openPicker('mcp', '');
+  }
+
+  async #forkSessionFromTurn(
+    turnIndex: number,
+    messageId: string,
+    extra?: { readonly messageFingerprint?: string; readonly messageOccurrence?: number },
+  ): Promise<void> {
     const client = this.#acpClient;
     const state = this.store.getState();
     const trimmedMsgId = messageId.trim();
@@ -7950,11 +8828,25 @@ export class AppController {
     if (this.#lifecycle.phase === 'creating' && this.#lifecycle.epoch === forkEpoch) {
       this.#lifecycle.provider = sessionTodoProvider;
     }
+    const computedMeta =
+      !extra?.messageFingerprint
+        ? this.store.transcript.computeForkPointMeta(turnIndex + 1)
+        : null;
     try {
       const forked = await client.forkSession({
         sessionId: oldSessionId,
         cwd,
         messageId: trimmedMsgId,
+        ...(extra?.messageFingerprint
+          ? { messageFingerprint: extra.messageFingerprint }
+          : computedMeta?.messageId === trimmedMsgId
+            ? { messageFingerprint: computedMeta.messageFingerprint }
+            : {}),
+        ...(extra?.messageOccurrence !== undefined
+          ? { messageOccurrence: extra.messageOccurrence }
+          : computedMeta?.messageId === trimmedMsgId
+            ? { messageOccurrence: computedMeta.messageOccurrence }
+            : {}),
         ...bootstrapOptions,
       });
       if (
@@ -8354,7 +9246,50 @@ export class AppController {
     }
   }
 
+  async #attachGeneratedImageBlob(sessionId: string, toolCallId: string): Promise<void> {
+    if (!this.session.caps.features.includes('blobs')) return;
+    try {
+      const brainRoot = this.#baseBrainDir
+        ? path.resolve(this.#baseBrainDir)
+        : resolveAgyBrainDir({ env: this.#env });
+      const rootStat = lstatSync(brainRoot);
+      if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) return;
+      const sessionDir = path.join(brainRoot, sessionId);
+      const dirStat = lstatSync(sessionDir);
+      if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) return;
+
+      const mimeByExt: Record<string, string> = {
+        '.png': 'image/png',
+        '.jpg': 'image/jpeg',
+        '.jpeg': 'image/jpeg',
+        '.webp': 'image/webp',
+      };
+      let newest: { filePath: string; mime: string; mtimeMs: number } | null = null;
+      for (const name of readdirSync(sessionDir)) {
+        const ext = path.extname(name).toLowerCase();
+        const mime = mimeByExt[ext];
+        if (!mime) continue;
+        const full = path.join(sessionDir, name);
+        const st = lstatSync(full);
+        if (!st.isFile() || st.isSymbolicLink() || st.size > 16 * 1024 * 1024) continue;
+        if (!newest || st.mtimeMs > newest.mtimeMs) {
+          newest = { filePath: full, mime, mtimeMs: st.mtimeMs };
+        }
+      }
+      if (!newest || this.#shuttingDown || this.store.getState().sessionId !== sessionId) return;
+      const bytes = await readFile(newest.filePath);
+      const blobId = this.session.blob(bytes, newest.mime);
+      if (this.store.transcript.setToolImageBlobId(toolCallId, blobId)) {
+        this.scheduler.renderNow();
+      }
+    } catch {
+      // Optional image preview attachment fails silently
+    }
+  }
+
   async #startNewSession(): Promise<void> {
+    this.#pendingRewindContext = null;
+    this.#lastRetryNoticeKey = null;
     const client = this.#acpClient;
     const state = this.store.getState();
     if (state.connectionStatus === 'initializing') {
@@ -8422,6 +9357,7 @@ export class AppController {
         this.#lifecycle.provider = sessionTodoProvider;
       }
       this.store.transcript.setPreferNativeSteps(sessionTodoProvider === 'native');
+      this.store.setActiveTodoProvider(sessionTodoProvider);
       const created = await client.newSession({
         cwd: state.cwd,
         ...bootstrapOptions,
@@ -8967,6 +9903,20 @@ export class AppController {
       return;
     }
 
+    // Track 2 fallback (#11): account without separate thought_level option advertising effort-suffixed model IDs
+    if (!state.controls.supportsThoughtLevel && state.controls.currentModelId) {
+      const advertisedIds = state.controls.availableModels.map(m => m.value);
+      const baseId = state.controls.currentModelId.replace(
+        /-(?:minimal|low|medium|high|xhigh|max)$/i,
+        '',
+      );
+      const candidate = resolveAgyModelValue(baseId, level, advertisedIds, false);
+      if (candidate !== state.controls.currentModelId && advertisedIds.includes(candidate)) {
+        await this.#applyModelQuery(candidate);
+        return;
+      }
+    }
+
     const resolved = resolveThoughtLevel(level, [...state.configOptions]);
     if (!resolved.ok) {
       if (!silent) {
@@ -9313,9 +10263,9 @@ export class AppController {
         ...this.#config,
         ui: { ...this.#config.ui, todo_provider: next },
       };
-      this.store.transcript.setPreferNativeSteps(
-        this.#getActiveOrPendingTodoProvider() === 'native'
-      );
+      const activeOrPendingProvider = this.#getActiveOrPendingTodoProvider();
+      this.store.transcript.setPreferNativeSteps(activeOrPendingProvider === 'native');
+      this.store.setActiveTodoProvider(activeOrPendingProvider);
       if (next === 'off') {
         this.#clearTodoAutoClearTimer();
       } else {
@@ -9548,9 +10498,9 @@ export class AppController {
       this.store.setCollapseCompacted(this.#config.ui.collapse_compacted);
       this.store.setToolDisplayMode(this.#config.ui.tool_display);
       this.store.setQueuedMessagesBehavior(this.#config.ui.queued_messages);
-      this.store.transcript.setPreferNativeSteps(
-        this.#getActiveOrPendingTodoProvider() === 'native'
-      );
+      const activeOrPendingProvider = this.#getActiveOrPendingTodoProvider();
+      this.store.transcript.setPreferNativeSteps(activeOrPendingProvider === 'native');
+      this.store.setActiveTodoProvider(activeOrPendingProvider);
       this.store.approvals.setAutoAllowTools(this.#config.approval.auto_allow_tools);
       this.#recreateOscWriter();
       const ok = await this.#saveConfigSafe();
@@ -9591,7 +10541,15 @@ export class AppController {
   }
 
   #openInfoOverlay(
-    kind: 'status' | 'context' | 'usage' | 'logout_confirm' | 'jobs',
+    kind:
+      | 'status'
+      | 'context'
+      | 'usage'
+      | 'logout_confirm'
+      | 'jobs'
+      | 'login'
+      | 'mcp_add'
+      | 'session_info',
     options: { readonly selectedJobId?: string } = {},
   ): void {
     this.#pickerLoadToken += 1;
@@ -9603,11 +10561,242 @@ export class AppController {
       ...(options.selectedJobId !== undefined ? { selectedJobId: options.selectedJobId } : {}),
       ...(kind === 'usage' ? { quotaLoading: true } : {}),
     });
+    if (kind === 'mcp_add') {
+      this.store.updateInfoOverlayMcpAddDraft({
+        name: '',
+        transport: 'stdio',
+        command: '',
+        url: '',
+        args: '',
+        error: undefined,
+      });
+    }
     this.scheduler.renderNow();
     this.syncFocus();
     if (kind === 'usage') {
       void this.#loadUsageQuota(usageToken);
     }
+  }
+
+  #exitSubagentFocus(): void {
+    if (!this.store.getState().focusedSubagent && this.#inPlaceKind !== 'subagent') return;
+    this.store.setFocusedSubagent(null);
+    if (this.#inPlaceKind === 'subagent') {
+      void this.#closeInPlaceSurface();
+    }
+    this.scheduler.renderNow();
+    this.syncFocus();
+  }
+
+  #focusSubagentTranscript(ref: string): boolean {
+    const state = this.store.getState();
+    const turns = this.store.transcript.turns;
+    const jobs = this.store.transcript.getBackgroundJobsSnapshot();
+    const isSwarmRef = ref.startsWith('swarm:');
+    const swarmMemberName = isSwarmRef ? ref.slice('swarm:'.length) : undefined;
+    const dedupKey = ref.startsWith('subagent:')
+      ? ref.slice('subagent:'.length)
+      : (swarmMemberName ?? ref);
+
+    let trayAgent: TrayAgentItem | undefined;
+    for (const item of state.traySnapshot?.items ?? []) {
+      if (item.item === 'agent' && (item.ref === ref || item.name === ref)) {
+        trayAgent = item;
+        break;
+      }
+    }
+    const swarmSnap = isSwarmRef ? state.swarmSnapshot : undefined;
+    const swarmMember =
+      swarmSnap && swarmMemberName ? swarmSnap.memberByName[swarmMemberName] : undefined;
+    let transcriptAgent: SubagentEntry | undefined;
+    if (!isSwarmRef) {
+      for (let ti = turns.length - 1; ti >= 0 && !transcriptAgent; ti--) {
+        for (const ag of turns[ti]!.agents) {
+          if (ag.kind === 'subagent' && (ag.conversationId ?? ag.id) === dedupKey) {
+            transcriptAgent = ag;
+            break;
+          }
+        }
+      }
+    }
+    const transcriptJob = isSwarmRef
+      ? undefined
+      : jobs.all.find(
+          j => j.agentKind === 'subagent' && (j.conversationId ?? j.id) === dedupKey,
+        );
+
+    const conversationId =
+      trayAgent?.conversationId ??
+      swarmMember?.conversationId ??
+      transcriptAgent?.conversationId ??
+      transcriptJob?.conversationId;
+    if (!conversationId) return false;
+
+    const childTurns = loadSubagentTranscriptTurns(conversationId, {
+      baseBrainDir: this.#baseBrainDir,
+    });
+    if (childTurns.length === 0) return false;
+
+    const name =
+      trayAgent?.name ??
+      swarmMember?.name ??
+      swarmMemberName ??
+      transcriptAgent?.name ??
+      transcriptJob?.title ??
+      'subagent';
+    const status: SubagentViewerDetail['status'] =
+      trayAgent?.status ??
+      (transcriptAgent?.status === 'running'
+        ? 'running'
+        : transcriptAgent?.status === 'failed'
+          ? 'failed'
+          : transcriptAgent?.status === 'aborted'
+            ? 'stopped'
+            : 'done');
+    const model =
+      trayAgent?.model ||
+      formatTrayModelLabel(swarmMember?.model || transcriptAgent?.model || transcriptJob?.model);
+    const agentType =
+      trayAgent?.type || swarmMember?.role || transcriptAgent?.agentType || transcriptJob?.agentType;
+    const task = trayAgent?.task || transcriptAgent?.task || transcriptJob?.title;
+
+    this.store.setFocusedSubagent({
+      ref: trayAgent?.ref ?? ref,
+      name,
+      conversationId,
+      status,
+      ...(model ? { model } : {}),
+      ...(agentType ? { agentType } : {}),
+      ...(task ? { task } : {}),
+      turns: childTurns,
+    });
+    if (this.store.getState().supportsInlineSurface) {
+      if (this.#inPlaceKind !== 'subagent') {
+        void this.#closeInPlaceSurface();
+        this.#inPlaceSurface = this.session.open({
+          id: 'subagent',
+          mode: 'screen',
+          inPlace: true,
+          font: 'sans',
+          chat: true,
+          role: 'omp.session',
+          title: name,
+        });
+        this.#inPlaceKind = 'subagent';
+      }
+      this.#renderInPlaceSubagent();
+    }
+    this.scheduler.renderNow();
+    this.syncFocus();
+    return true;
+  }
+
+  async #moveSessionToDir(rawPath: string): Promise<void> {
+    const trimmed = rawPath.trim();
+    const state = this.store.getState();
+    if (!trimmed) {
+      this.store.pushToast(`Current directory: ${state.displayCwd}`, 'info', { ttl: 2600 });
+      this.scheduler.renderNow();
+      return;
+    }
+    const expanded = trimmed.startsWith('~')
+      ? path.join(homedir(), trimmed.slice(1).replace(/^[\\/]+/, ''))
+      : trimmed;
+    const resolved = path.resolve(state.cwd, expanded);
+    if (resolved === state.cwd) return;
+
+    if (state.isStreaming) {
+      this.store.pushToast(
+        'Stop the current turn (Esc) before moving to another folder.',
+        'warning',
+      );
+      this.scheduler.renderNow();
+      return;
+    }
+    if (state.connectionStatus === 'initializing') {
+      this.store.pushToast('Wait for the session to open before moving.', 'warning');
+      this.scheduler.renderNow();
+      return;
+    }
+    let isDir = false;
+    try {
+      isDir = existsSync(resolved) && statSync(resolved).isDirectory();
+    } catch {
+      isDir = false;
+    }
+    if (!isDir) {
+      this.store.pushToast(`Directory not found: ${resolved}`, 'error');
+      this.scheduler.renderNow();
+      return;
+    }
+
+    this.store.setCwd(resolved);
+    this.#acpClient?.setCwd(resolved);
+    this.osc.setWorkingDirectory(resolved);
+    void this.#refreshGitStatus({ force: true });
+
+    const client = this.#acpClient;
+    const sessionId = state.sessionId;
+    if (client && this.#isAcpClientLive(client) && sessionId) {
+      try {
+        await this.#loadSessionWithReplay(client, sessionId, resolved, state.sessionTitle ?? undefined);
+      } catch {
+        await this.#startNewSession();
+      }
+    }
+    await this.#persistSessionAnchorAndOsc().catch(() => {});
+    this.store.pushToast(`Moved workspace to ${normalizeDisplayPath(resolved)}`, 'info', {
+      ttl: 2400,
+    });
+    this.scheduler.renderNow();
+  }
+
+  async #maybeCheckAgyWhatsNew(): Promise<void> {
+    if (this.#agyNewsChecked || this.#shuttingDown) return;
+    if (this.#newsFetcher === undefined && this.#acpSpawn !== undefined) return;
+    const version = this.store.getState().agentVersion ?? this.store.getState().agentInfo?.version;
+    if (!version) return;
+    this.#agyNewsChecked = true;
+    try {
+      const notes = await checkUnseenAgyNews({
+        currentVersion: version,
+        baseDir: this.#newsBaseDir,
+        fetchImpl: this.#newsFetcher,
+      });
+      if (!notes || this.#shuttingDown) return;
+      if (this.store.transcript.turns.length > 0 || !this.store.draft.isEmpty()) {
+        return;
+      }
+      const md = formatAgyReleaseNotesMarkdown(notes, `What's new in agy v${notes.version}`);
+      this.store.transcript.addInfoNotice(md, 'info');
+      recordAgySeenVersion(notes.version, this.#newsBaseDir);
+      this.scheduler.renderNow();
+    } catch {
+      // silent background check failure
+    }
+  }
+
+  async #handleChangelogCommand(): Promise<void> {
+    const version = this.store.getState().agentVersion ?? this.store.getState().agentInfo?.version;
+    if (!version) {
+      this.store.pushToast('agy version is not available yet.', 'warning');
+      this.scheduler.renderNow();
+      return;
+    }
+    const res = await loadAgyReleaseNotes({
+      currentVersion: version,
+      baseDir: this.#newsBaseDir,
+      fetchImpl: this.#newsFetcher,
+    });
+    if (res.ok) {
+      this.store.transcript.addInfoNotice(formatAgyReleaseNotesMarkdown(res.notes), 'info');
+    } else {
+      this.store.transcript.addInfoNotice(
+        `Unable to load release notes for agy v${version}: ${res.error}`,
+        'info',
+      );
+    }
+    this.scheduler.renderNow();
   }
 
   #openSubagentOverlay(ref: string): void {
@@ -9819,6 +11008,25 @@ export class AppController {
     }
     this.#backgroundQuotaInFlight = true;
     try {
+      if (this.#acpClient?.supportsQuotaStatus && this.#isAcpClientLive(this.#acpClient)) {
+        const acpStatus = await this.#acpClient.queryQuotaStatus().catch(() => null);
+        if (acpStatus) {
+          const snap = convertAcpQuotaStatusToSnapshot(acpStatus, this.#now());
+          if (snap && !this.#shuttingDown) {
+            this.#backgroundQuotaFetchedAt = this.#now();
+            this.store.setUsageQuota(snap);
+            this.scheduler.renderNow();
+            return;
+          }
+        }
+      }
+      if (
+        !force &&
+        this.#acpClient?.agentInfo?.version &&
+        !supportsAgyUsageJson(this.#acpClient.agentInfo.version)
+      ) {
+        return;
+      }
       const res = await fetchUsageQuota(this.#resolveAgyBin(), {
         execCommand: this.#ecosystemRunner,
         cwd: state.cwd,
@@ -10087,6 +11295,7 @@ export class AppController {
       todoProvider,
     };
     this.store.transcript.setPreferNativeSteps(todoProvider === 'native');
+    this.store.setActiveTodoProvider(todoProvider);
     if (todoProvider === 'mcp') {
       this.#todoServer?.seedSession(sessionId, this.store.transcript.todoPhases);
       this.#todoServer?.commitSessionRoute(epoch, sessionId);
@@ -10101,9 +11310,15 @@ export class AppController {
     todoProviderOverride?: TodoProvider
   ): {
     mcpServers: McpServerConfig[];
+    additionalDirectories?: readonly string[];
     _meta?: Record<string, unknown>;
     todoProvider: TodoProvider;
   } {
+    const additionalDirs = client.supportsAdditionalDirectories
+      ? this.#resolveUsableAdditionalDirs(this.store.getState().cwd)
+      : [];
+    const extraDirProp =
+      additionalDirs.length > 0 ? { additionalDirectories: additionalDirs } : {};
     const nonMcpProvider: TodoProvider =
       todoProviderOverride && todoProviderOverride !== 'mcp'
         ? todoProviderOverride
@@ -10113,17 +11328,27 @@ export class AppController {
             ? 'native'
             : 'off';
     if (todoProviderOverride && todoProviderOverride !== 'mcp') {
-      return { mcpServers: [], todoProvider: todoProviderOverride };
+      return { mcpServers: [], ...extraDirProp, todoProvider: todoProviderOverride };
     }
     if (this.#shuttingDown || epoch !== this.#lifecycle.epoch || !this.#isAcpClientLive(client)) {
-      return { mcpServers: [], todoProvider: nonMcpProvider };
+      return { mcpServers: [], ...extraDirProp, todoProvider: nonMcpProvider };
     }
     const server = this.#ensureTodoServer(todoProviderOverride === 'mcp');
     if (!server) {
-      return { mcpServers: [], todoProvider: nonMcpProvider };
+      return { mcpServers: [], ...extraDirProp, todoProvider: nonMcpProvider };
+    }
+    const candidateServers = [server.openSessionRoute(epoch)];
+    const { kept, skipped } = client.filterMcpServersByCapabilities(candidateServers);
+    if (skipped.length > 0) {
+      this.store.traffic.recordSystem(
+        `Skipped unsupported MCP server(s): ${skipped.join(', ')}`,
+      );
+      server.revokeSessionRoute();
+      return { mcpServers: [], ...extraDirProp, todoProvider: nonMcpProvider };
     }
     return {
-      mcpServers: [server.openSessionRoute(epoch)],
+      mcpServers: kept,
+      ...extraDirProp,
       _meta: {
         antigravity: {
           eagerMcpServers: [OMA_TODO_MCP_SERVER_NAME],
@@ -11069,7 +12294,17 @@ export class AppController {
         ) {
           return;
         }
+        this.osc.setStatusMeta({
+          model: state.controls.currentModelName ?? state.controls.currentModelId ?? undefined,
+          tokens: state.usage?.used,
+        });
         this.osc.setReopenAnchor(anchorFile);
+        this.osc.setTernAcpSession(expectedSid);
+        this.osc.setOsc7577Resume(
+          expectedSid,
+          state.cwd,
+          this.#env?.OSC7577_TOKEN ?? process.env.OSC7577_TOKEN,
+        );
       } catch {
         // Anchor persistence errors must not interrupt interactive conversation
       }
@@ -11356,6 +12591,7 @@ export class AppController {
 
   #bindSessionMetrics(sessionId: string | null, autoSync = true): void {
     this.#metricsTracker.setSession(sessionId);
+    this.#subagentWatcher.setParentSessionId(sessionId);
     this.#lastTpsStoreFlushAt = 0;
     this.#pendingLiveTurnTelemetry = null;
     this.store.setSessionMetrics(null);
@@ -11380,14 +12616,36 @@ export class AppController {
         ? usage.inputTokens
         : undefined;
     const rawCache =
-      typeof raw['cachedInputTokens'] === 'number'
-        ? raw['cachedInputTokens']
-        : typeof raw['cacheReadTokens'] === 'number'
-          ? raw['cacheReadTokens']
-          : undefined;
+      typeof raw['cachedReadTokens'] === 'number'
+        ? raw['cachedReadTokens']
+        : typeof raw['cachedInputTokens'] === 'number'
+          ? raw['cachedInputTokens']
+          : typeof raw['cacheReadTokens'] === 'number'
+            ? raw['cacheReadTokens']
+            : undefined;
     const authoritativeCacheReadTokens =
       rawCache !== undefined && Number.isFinite(rawCache) && rawCache >= 0
         ? rawCache
+        : undefined;
+    const rawCacheWrite =
+      typeof raw['cachedWriteTokens'] === 'number'
+        ? raw['cachedWriteTokens']
+        : typeof raw['cacheCreationInputTokens'] === 'number'
+          ? raw['cacheCreationInputTokens']
+          : undefined;
+    const authoritativeCacheWriteTokens =
+      rawCacheWrite !== undefined && Number.isFinite(rawCacheWrite) && rawCacheWrite >= 0
+        ? rawCacheWrite
+        : undefined;
+    const rawThought =
+      typeof raw['thoughtTokens'] === 'number'
+        ? raw['thoughtTokens']
+        : typeof raw['reasoningOutputTokens'] === 'number'
+          ? raw['reasoningOutputTokens']
+          : undefined;
+    const authoritativeThoughtTokens =
+      rawThought !== undefined && Number.isFinite(rawThought) && rawThought >= 0
+        ? rawThought
         : undefined;
 
     let costUsd: number | undefined;
@@ -11416,6 +12674,8 @@ export class AppController {
       authoritativeOutputTokens === undefined &&
       authoritativeInputTokens === undefined &&
       authoritativeCacheReadTokens === undefined &&
+      authoritativeCacheWriteTokens === undefined &&
+      authoritativeThoughtTokens === undefined &&
       costUsd === undefined
     ) {
       return undefined;
@@ -11425,6 +12685,8 @@ export class AppController {
       ...(authoritativeOutputTokens !== undefined ? { authoritativeOutputTokens } : {}),
       ...(authoritativeInputTokens !== undefined ? { authoritativeInputTokens } : {}),
       ...(authoritativeCacheReadTokens !== undefined ? { authoritativeCacheReadTokens } : {}),
+      ...(authoritativeCacheWriteTokens !== undefined ? { authoritativeCacheWriteTokens } : {}),
+      ...(authoritativeThoughtTokens !== undefined ? { authoritativeThoughtTokens } : {}),
       ...(costUsd !== undefined ? { costUsd } : {}),
     };
   }
@@ -12793,6 +14055,9 @@ export class AppController {
             this.store.updatePlanReview(prev => ({ ...prev, selectedModelId: modelId }));
             this.scheduler.renderNow();
           },
+          onSelectEffortLevel: level => {
+            void this.#applyThoughtLevel(level, false);
+          },
           onOpenSave: () => {
             this.store.updatePlanReview(prev => ({
               ...prev,
@@ -12850,6 +14115,33 @@ export class AppController {
           onToggleAgent: (agentId, collapsed) => {
             this.store.transcript.toggleAgent(agentId, collapsed);
             this.scheduler.renderNow();
+          },
+          onToggleAnsweredQuestion: (id, collapsed) => {
+            if (this.store.transcript.toggleAnsweredQuestion(id, collapsed)) {
+              this.scheduler.renderNow();
+            }
+          },
+          onToggleIrcMessage: (id, collapsed) => {
+            if (this.store.transcript.toggleIrcMessage(id, collapsed)) {
+              this.scheduler.renderNow();
+            }
+          },
+          onTrayAction: (act, ref) => {
+            this.#handleTrayAction(act, ref);
+          },
+          onLinkAction: href => {
+            this.#handleLinkAction(href);
+          },
+          onAddAnnotation: (turnIndex, quote, at, note) => {
+            const id = `ann-${this.#now()}-${Math.random().toString(36).slice(2, 6)}`;
+            if (this.store.transcript.addTurnAnnotation(turnIndex, { id, quote, at, note })) {
+              this.scheduler.renderNow();
+            }
+          },
+          onRemoveAnnotation: (turnIndex, commentId) => {
+            if (this.store.transcript.removeTurnAnnotation(turnIndex, commentId)) {
+              this.scheduler.renderNow();
+            }
           },
           onApproveTool: (toolCallId, action) => {
             this.handleApprovalDecision(action, toolCallId);
@@ -13002,6 +14294,32 @@ export class AppController {
           onTrayAction: (act, ref) => {
             this.#handleTrayAction(act, ref);
           },
+          onMoveSession: dir => {
+            void this.#moveSessionToDir(dir);
+          },
+          onFocusSubagent: ref => {
+            if (!this.#focusSubagentTranscript(ref)) {
+              this.#openSubagentOverlay(ref);
+            }
+          },
+          onExitSubagentFocus: () => {
+            this.#exitSubagentFocus();
+          },
+          onClearComposerTarget: () => {
+            this.store.setComposerTargetAgent(null);
+            this.scheduler.renderNow();
+          },
+          onConfirmSecretPaste: mode => {
+            const pending = this.store.getState().pendingSecretPaste;
+            this.store.setPendingSecretPaste(null);
+            if (pending && mode !== 'cancel') {
+              const textToInsert = mode === 'redacted' ? pending.redactedText : pending.rawText;
+              this.store.draft.insertText(textToInsert, { coalesce: false, recordUndo: true });
+              this.#refreshCompletion();
+            }
+            this.scheduler.renderNow();
+            this.syncFocus(true);
+          },
           onOpenGit: () => {
             void this.#openGitOverlay();
           },
@@ -13101,6 +14419,14 @@ export class AppController {
           },
           onRefreshAgents: () => {
             void this.#loadAgentsPickerItems(++this.#pickerLoadToken);
+          },
+          onRange: (from, to) => {
+            this.store.setPickerWindow(from, Math.max(20, to - from));
+            this.scheduler.renderNow();
+          },
+          onOpenMcpAdd: () => {
+            void this.#closePicker({ commitModelThinking: false });
+            this.#openInfoOverlay('mcp_add');
           },
           onCloseHelp: () => {
             this.store.closeHelp();
@@ -13269,6 +14595,20 @@ export class AppController {
           },
           onRefreshUsage: () => {
             void this.#loadUsageQuota(++this.#usageQuotaLoadToken);
+          },
+          onStartLogin: () => {
+            this.#closeInfoOverlay();
+            void this.#handleAuthLogin();
+          },
+          onUpdateMcpAddDraft: patch => {
+            this.store.updateInfoOverlayMcpAddDraft(patch);
+            this.scheduler.renderNow();
+          },
+          onSubmitMcpAdd: () => {
+            void this.#submitMcpAddOverlay();
+          },
+          onOpenSessionInfo: () => {
+            this.#openInfoOverlay('session_info');
           },
         },
       },

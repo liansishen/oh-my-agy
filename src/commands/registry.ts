@@ -23,6 +23,7 @@ export type BuiltinCommandId =
   | 'board'
   | 'settings'
   | 'status'
+  | 'info'
   | 'mcp'
   | 'plugins'
   | 'skills'
@@ -37,7 +38,11 @@ export type BuiltinCommandId =
   | 'git'
   | 'todo'
   | 'rename'
-  | 'artifact';
+  | 'artifact'
+  | 'fork'
+  | 'rewind'
+  | 'cd'
+  | 'changelog';
 
 export interface AcpAvailableCommandLike {
   readonly name: string;
@@ -237,6 +242,16 @@ export const EXTRA_BUILTIN_COMMANDS: readonly SlashCommandDef[] = [
     builtinId: 'status',
   },
   {
+    name: 'info',
+    aliases: ['session-info'],
+    description: 'Show session metadata, tokens & host capabilities',
+    source: 'oma',
+    icon: 'info',
+    takesArgs: false,
+    autoExecuteOnEnter: true,
+    builtinId: 'info',
+  },
+  {
     name: 'context',
     aliases: [],
     description: 'Inspect context window usage and token breakdown',
@@ -427,6 +442,49 @@ export const EXTRA_BUILTIN_COMMANDS: readonly SlashCommandDef[] = [
     takesArgs: true,
     autoExecuteOnEnter: true,
     builtinId: 'artifact',
+  },
+  {
+    name: 'fork',
+    aliases: [],
+    description: 'Fork conversation from turn [n] (default: latest completed turn)',
+    source: 'oma',
+    icon: 'branch',
+    argHint: '[turn]',
+    takesArgs: true,
+    autoExecuteOnEnter: true,
+    builtinId: 'fork',
+  },
+  {
+    name: 'rewind',
+    aliases: [],
+    description: 'Rewind to prompt [n] and restore it in the composer to edit and resend',
+    source: 'oma',
+    icon: 'undo',
+    argHint: '[turn]',
+    takesArgs: true,
+    autoExecuteOnEnter: true,
+    builtinId: 'rewind',
+  },
+  {
+    name: 'cd',
+    aliases: [],
+    description: 'Switch the active workspace directory for this session',
+    source: 'oma',
+    icon: 'folder',
+    argHint: '<path>',
+    takesArgs: true,
+    autoExecuteOnEnter: true,
+    builtinId: 'cd',
+  },
+  {
+    name: 'changelog',
+    aliases: [],
+    description: 'Show release notes for the installed agy CLI version',
+    source: 'oma',
+    icon: 'book',
+    takesArgs: false,
+    autoExecuteOnEnter: true,
+    builtinId: 'changelog',
   },
 ];
 

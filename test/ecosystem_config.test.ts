@@ -1377,10 +1377,11 @@ describe('Usage quota parsing & fetching (agy -p /usage)', () => {
     const okRes = await fetchUsageQuota('/custom/agy', {
       execCommand: async (cmd, opts) => {
         calls.push([...cmd]);
-        expect(opts?.timeoutMs).toBe(20_000);
+        expect(opts?.timeoutMs).toBe(10_000);
         return {
           exitCode: 0,
           stdout: JSON.stringify({
+            status: 'SUCCESS',
             command: {
               name: 'usage',
               data: {

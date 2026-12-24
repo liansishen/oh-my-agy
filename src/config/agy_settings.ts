@@ -10,7 +10,7 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { homedir as osHomedir } from 'node:os';
-import { basename, dirname, posix, win32 } from 'node:path';
+import { basename, dirname, join, posix, resolve, win32 } from 'node:path';
 
 /**
  * Strict safe allowlist of `agy` settings keys in `~/.gemini/antigravity-cli/settings.json`.
@@ -145,6 +145,64 @@ export interface AgySettingsPathOptions {
   readonly path?: string;
   readonly homedir?: string;
   readonly platform?: NodeJS.Platform;
+  readonly env?: NodeJS.ProcessEnv;
+}
+
+export interface AgyDirOptions {
+  /** Explicit `.gemini` directory override. */
+  readonly geminiDir?: string;
+  /** Explicit home directory override (takes precedence over ambient env). */
+  readonly homeDir?: string;
+  /** Process environment source (defaults to `process.env`). */
+  readonly env?: NodeJS.ProcessEnv;
+  /** Platform override for deterministic path joining. */
+  readonly platform?: NodeJS.Platform;
+}
+
+function expandLeadingTilde(rawPath: string, homeDir: string): string {
+  if (rawPath === '~') return homeDir;
+  if (rawPath.startsWith('~/') || rawPath.startsWith('~\\')) {
+    return join(homeDir, rawPath.slice(2));
+  }
+  return rawPath;
+}
+
+/**
+ * Resolve the `.gemini` root directory for Antigravity (`agy`).
+ * Precedence: explicit `geminiDir` -> explicit `homeDir` -> `ANTIGRAVITY_GEMINI_DIR` -> `~/.gemini`.
+ */
+export function resolveAgyGeminiDir(opts: AgyDirOptions = {}): string {
+  const platform = opts.platform ?? process.platform;
+  const pathImpl = platform === 'win32' ? win32 : posix;
+  if (opts.geminiDir && opts.geminiDir.trim().length > 0) {
+    return platform === 'win32'
+      ? win32.resolve(expandLeadingTilde(opts.geminiDir.trim(), opts.homeDir ?? osHomedir()))
+      : resolve(expandLeadingTilde(opts.geminiDir.trim(), opts.homeDir ?? osHomedir()));
+  }
+  if (opts.homeDir && opts.homeDir.trim().length > 0) {
+    return pathImpl.join(opts.homeDir, '.gemini');
+  }
+  const envDir = (opts.env ?? process.env).ANTIGRAVITY_GEMINI_DIR?.trim();
+  if (envDir) {
+    const expanded = expandLeadingTilde(envDir, osHomedir());
+    return platform === 'win32' ? win32.resolve(expanded) : resolve(expanded);
+  }
+  return pathImpl.join(osHomedir(), '.gemini');
+}
+
+export function resolveAgyAppDataDir(opts: AgyDirOptions = {}): string {
+  const pathImpl = (opts.platform ?? process.platform) === 'win32' ? win32 : posix;
+  return pathImpl.join(resolveAgyGeminiDir(opts), 'antigravity-cli');
+}
+
+export function resolveAgyBrainDir(opts: AgyDirOptions = {}): string {
+  const pathImpl = (opts.platform ?? process.platform) === 'win32' ? win32 : posix;
+  return pathImpl.join(resolveAgyAppDataDir(opts), 'brain');
+}
+
+export function resolveAgySkillsDir(opts: AgyDirOptions = {}): string {
+  const pathImpl = (opts.platform ?? process.platform) === 'win32' ? win32 : posix;
+  return pathImpl.join(resolveAgyGeminiDir(opts), 'config', 'skills');
 }
 
 export interface LoadAgySettingsResult {
@@ -153,6 +211,8 @@ export interface LoadAgySettingsResult {
   readonly settings: AgySafeSettings;
   /** Safe allowlisted keys currently explicitly present in `settings.json`. */
   readonly presentKeys: readonly AgySafeSettingKey[];
+  /** Read-only `model` key value from `settings.json`, when present as a non-empty string. */
+  readonly savedModel?: string;
   readonly warnings: readonly string[];
 }
 
@@ -213,11 +273,15 @@ export function getAgySettingsPath(options: AgySettingsPathOptions = {}): string
     return options.path;
   }
   const platform = options.platform ?? process.platform;
-  const home = options.homedir ?? osHomedir();
+  const appDataDir = resolveAgyAppDataDir({
+    homeDir: options.homedir,
+    env: options.env,
+    platform,
+  });
   const resolved =
     platform === 'win32'
-      ? win32.join(home, '.gemini', 'antigravity-cli', 'settings.json')
-      : posix.join(home, '.gemini', 'antigravity-cli', 'settings.json');
+      ? win32.join(appDataDir, 'settings.json')
+      : posix.join(appDataDir, 'settings.json');
   assertSafeSettingsPath(resolved);
   return resolved;
 }
@@ -410,11 +474,16 @@ export async function loadAgySettings(
     }
     const warnings: string[] = [];
     const { settings, presentKeys } = extractSafeSettings(parsed, warnings);
+    const savedModel =
+      typeof parsed['model'] === 'string' && parsed['model'].trim().length > 0
+        ? parsed['model'].trim()
+        : undefined;
     return {
       path: filePath,
       exists: true,
       settings,
       presentKeys,
+      ...(savedModel !== undefined ? { savedModel } : {}),
       warnings,
     };
   } catch (err) {

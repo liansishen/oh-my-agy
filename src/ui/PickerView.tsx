@@ -66,6 +66,8 @@ export interface PickerCallbacks {
   readonly onRefreshSwarm: () => void;
   readonly onToggleSwarmFollow: () => void;
   readonly onCloseHelp: () => void;
+  readonly onRange?: (from: number, to: number) => void;
+  readonly onOpenMcpAdd?: () => void;
   /** Inline thinking effort slider change inside the compact model picker. */
   readonly onLevelChange?: (level: string) => void;
   /** Toggle an MCP server enabled/disabled inside `/mcp`. */
@@ -1698,9 +1700,10 @@ function renderPickerPreview(
         <section key="conv" head="Conversation">
           {s.preview && s.preview.length > 0 ? (
             <col key="turns" gap="xs">
-              {s.preview.slice(-6).map((msg, idx) => (
+              {s.preview.slice(-6).map((msg, idx, arr) => (
                 <md
                   key={`turn-${idx}`}
+                  role={idx === arr.length - 1 ? 'omp.picker.block.focused' : undefined}
                   tone={msg.role === 'user' ? 'user' : undefined}
                   text={msg.text}
                 />
@@ -2197,16 +2200,39 @@ export function PickerView(props: PickerViewProps): JSX.Element {
   const { state, picker, trafficEntries, callbacks, nowMs } = props;
   const data = computePickerData(state, picker, trafficEntries, nowMs);
   const previewNode = renderPickerPreview(picker, data);
+  const isSessionsPicker = picker.kind === 'resume';
+  const pickerRole = isSessionsPicker ? 'omp.picker.sessions' : undefined;
+  const tapMode =
+    state.supportsPickerTap && data.preview !== 'none' ? ('select' as const) : undefined;
+  const previewMode =
+    data.preview === 'side' && state.supportsAside && state.supportsPickerTap
+      ? ('aside' as const)
+      : data.preview;
+  const fullOrder = data.order ?? data.items.map(item => item.id);
+  const useWindow = Boolean(state.supportsWindowedPicker && fullOrder.length > 120);
+  const windowSize = picker.windowSize ?? 80;
+  const windowAt = useWindow
+    ? Math.max(0, Math.min(Math.max(0, fullOrder.length - 1), picker.windowStart ?? 0))
+    : 0;
+  const effectiveOrder = useWindow
+    ? fullOrder.slice(windowAt, windowAt + windowSize)
+    : data.order;
+  const effectiveActions =
+    picker.kind === 'mcp' && callbacks.onOpenMcpAdd
+      ? [{ id: 'mcp-add', label: state.locale === 'zh-CN' ? '添加' : 'Add', icon: 'plus' as const }, ...(data.actions ?? [])]
+      : data.actions;
 
   return (
     <picker
       key="modal"
+      role={pickerRole}
       size={data.size}
       layout={data.layout}
-      preview={data.preview}
+      preview={previewMode}
+      tap={tapMode}
       anchor={data.anchor}
       search={data.search}
-      density={data.density}
+      density={isSessionsPicker ? 'snug' : data.density}
       scopeStyle={data.scopeStyle}
       level={data.level}
       title={data.title}
@@ -2222,16 +2248,19 @@ export function PickerView(props: PickerViewProps): JSX.Element {
       empty={data.empty}
       total={data.items.length}
       items={data.items}
-      order={data.order}
+      order={effectiveOrder}
+      window={useWindow ? { at: windowAt, size: fullOrder.length } : undefined}
       selected={data.selectedId}
       current={data.current}
       hits={data.hits}
       scopes={data.scopes}
       scope={data.scopes ? picker.scope : undefined}
-      actions={data.actions}
+      actions={effectiveActions}
       onSelect={ev => callbacks.onSelect(ev.item)}
       onActivate={ev => callbacks.onActivate(ev.item)}
+      onRange={useWindow ? ev => callbacks.onRange?.(ev.from, ev.to) : undefined}
       onAction={{
+        'mcp-add': () => callbacks.onOpenMcpAdd?.(),
         scope: ev => {
           if (typeof ev.value === 'string' && ev.value.length > 0) {
             callbacks.onScopeChange(ev.value);
@@ -2531,6 +2560,7 @@ export function HelpOverlayView(props: HelpOverlayViewProps): JSX.Element {
       anchor="center"
       size="lg"
       modal
+      lightDismiss={true}
       role="omp.overlay.hotkeys"
       head={isZh ? tr('picker.help.title') : 'Keyboard shortcuts'}
       icon="help"

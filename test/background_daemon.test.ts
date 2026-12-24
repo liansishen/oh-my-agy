@@ -329,7 +329,9 @@ describe('Background daemon non-blocking tracking', () => {
     const oscLenBefore = host.osc7501.length;
     const rawLenBefore = rawChunks.join('').length;
     await ctx.controller.submitInput('Start daemon');
-    await waitFor(() => host.osc7501.slice(oscLenBefore).includes('state=done'));
+    await waitFor(() =>
+      host.osc7501.slice(oscLenBefore).some(s => s === 'state=done' || s.startsWith('state=done:')),
+    );
 
     expect(ctx.controller.store.getState().isBusy).toBe(false);
     expect(ctx.controller.store.getState().hasActiveBackgroundTasks).toBe(false);
@@ -351,7 +353,8 @@ describe('Background daemon non-blocking tracking', () => {
     expect(ctx.controller.store.getState().hasActiveBackgroundTasks).toBe(false);
     expect(ctx.controller.store.transcript.getBackgroundJobsSnapshot().runningJobCount).toBe(2);
     expect(ctx.controller.store.transcript.getBackgroundJobsSnapshot().runningDaemonCount).toBe(2);
-    expect(host.osc7501[host.osc7501.length - 1]).toBe('state=idle');
+    const lastOsc = host.osc7501[host.osc7501.length - 1] ?? '';
+    expect(lastOsc === 'state=idle' || lastOsc.startsWith('state=idle:')).toBe(true);
 
     await ctx.shutdown();
   });

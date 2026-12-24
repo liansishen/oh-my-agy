@@ -195,3 +195,89 @@ export function buildPasteChipPreview(text: string, maxLines = 3): PasteChipPrev
   const caption = lineCount > 1 ? `+${lineCount} lines` : `${normalized.length} chars`;
   return { preview, lineCount, caption };
 }
+
+export interface SecretMatch {
+  readonly kind: string;
+  readonly start: number;
+  readonly end: number;
+  readonly redacted: string;
+}
+
+const SECRET_PATTERNS: readonly { readonly kind: string; readonly re: RegExp }[] = [
+  { kind: 'OpenAI/API key', re: /\bsk-[A-Za-z0-9_-]{20,}\b/g },
+  { kind: 'Google API key', re: /\bAIza[0-9A-Za-z_-]{32,}\b/g },
+  { kind: 'GitHub token', re: /\b(?:ghp|gho|ghu|ghs|ghr)_[0-9A-Za-z]{30,}\b/g },
+  { kind: 'GitHub fine-grained token', re: /\bgithub_pat_[0-9A-Za-z_]{30,}\b/g },
+  { kind: 'Slack token', re: /\bxox[baprs]-[0-9A-Za-z-]{16,}\b/g },
+  { kind: 'AWS access key', re: /\bAKIA[0-9A-Z]{16}\b/g },
+  { kind: 'Bearer token', re: /Bearer\s+[A-Za-z0-9._~+/=-]{28,}/g },
+  { kind: 'Private key', re: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g },
+];
+
+export function detectSecretsInPaste(text: string): readonly SecretMatch[] {
+  if (!text || text.length < 16) return [];
+  const rawMatches: SecretMatch[] = [];
+  for (const { kind, re } of SECRET_PATTERNS) {
+    re.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(text)) !== null) {
+      const val = m[0];
+      const redacted =
+        kind === 'Private key'
+          ? '[REDACTED_PRIVATE_KEY]'
+          : kind === 'Bearer token'
+            ? 'Bearer [REDACTED_TOKEN]'
+            : `[REDACTED_${kind.toUpperCase().replace(/[^A-Z0-9]+/g, '_')}]`;
+      rawMatches.push({
+        kind,
+        start: m.index,
+        end: m.index + val.length,
+        redacted,
+      });
+    }
+  }
+  if (rawMatches.length === 0) return [];
+  rawMatches.sort((a, b) => a.start - b.start || b.end - a.end);
+  const merged: SecretMatch[] = [];
+  for (const cur of rawMatches) {
+    const prev = merged[merged.length - 1];
+    if (prev && cur.start < prev.end) continue;
+    merged.push(cur);
+  }
+  return merged;
+}
+
+export function redactSecretsInText(
+  text: string,
+  matches: readonly SecretMatch[]
+): string {
+  if (matches.length === 0) return text;
+  let out = '';
+  let cursor = 0;
+  for (const m of matches) {
+    if (m.start > cursor) out += text.slice(cursor, m.start);
+    out += m.redacted;
+    cursor = m.end;
+  }
+  if (cursor < text.length) out += text.slice(cursor);
+  return out;
+}
+
+export function buildSecretPasteSummary(
+  text: string,
+  matches: readonly SecretMatch[]
+): { readonly redactedText: string; readonly summary: string; readonly censorPreview: string; readonly count: number } {
+  const kinds = [...new Set(matches.map(m => m.kind))];
+  const first = matches[0]!;
+  const rawFirst = text.slice(first.start, first.end);
+  const censorPreview =
+    rawFirst.length > 10
+      ? `${rawFirst.slice(0, 4)}••••${rawFirst.slice(-4)}`
+      : '••••••••';
+  return {
+    redactedText: redactSecretsInText(text, matches),
+    summary: `Detected ${matches.length} secret${matches.length === 1 ? '' : 's'} (${kinds.join(', ')})`,
+    censorPreview,
+    count: matches.length,
+  };
+}

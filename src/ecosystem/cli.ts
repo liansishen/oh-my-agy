@@ -1,8 +1,9 @@
 import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { homedir as osHomedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
-import type { AvailableCommand } from '../acp/protocol.ts';
+import type { AcpQuotaStatus, AvailableCommand } from '../acp/protocol.ts';
 import { isSemverAtLeast } from '../config/config.ts';
+import { resolveAgySkillsDir } from '../config/agy_settings.ts';
 import { getDataDir } from '../preview/store.ts';
 
 // ---------------------------------------------------------------------------
@@ -13,6 +14,8 @@ export interface ExecCommandOptions {
   readonly cwd?: string;
   readonly env?: Record<string, string | undefined>;
   readonly timeoutMs?: number;
+  readonly maxOutputBytes?: number;
+  readonly processGroup?: boolean;
 }
 
 export interface ExecCommandResult {
@@ -39,22 +42,27 @@ interface PipeTextReader {
   readonly promise: Promise<string>;
   readonly getPartial: () => string;
   readonly cancel: () => void;
+  readonly exceededLimit: () => boolean;
 }
 
 function readPipeText(
   stream: ReadableStream<Uint8Array> | number | null | undefined,
+  maxBytes?: number,
 ): PipeTextReader {
   if (!stream || typeof stream === 'number') {
     return {
       promise: Promise.resolve(''),
       getPartial: () => '',
       cancel: () => {},
+      exceededLimit: () => false,
     };
   }
 
   const reader = stream.getReader();
   const decoder = new TextDecoder('utf-8', { fatal: false });
   let text = '';
+  let byteCount = 0;
+  let exceeded = false;
   let cancelled = false;
   let settled = false;
 
@@ -64,10 +72,19 @@ function readPipeText(
         const { value, done } = await reader.read();
         if (done) break;
         if (value) {
+          byteCount += value.byteLength;
+          if (maxBytes !== undefined && byteCount > maxBytes) {
+            exceeded = true;
+            cancelled = true;
+            void reader.cancel().catch(() => {});
+            break;
+          }
           text += decoder.decode(value, { stream: true });
         }
       }
-      text += decoder.decode();
+      if (!exceeded) {
+        text += decoder.decode();
+      }
       return text;
     } catch {
       text += decoder.decode();
@@ -90,10 +107,14 @@ function readPipeText(
       cancelled = true;
       void reader.cancel().catch(() => {});
     },
+    exceededLimit: () => exceeded,
   };
 }
 
-function terminateSubprocessTree(proc: ReturnType<typeof Bun.spawn>): void {
+function terminateSubprocessTree(
+  proc: ReturnType<typeof Bun.spawn>,
+  processGroup = false,
+): void {
   if (process.platform === 'win32' && typeof proc.pid === 'number' && proc.pid > 0) {
     // Run `taskkill /T` before `proc.kill()` so parent-child linkage remains intact
     // while terminating outer launchers and any orphaned/suspended descendants.
@@ -120,6 +141,15 @@ function terminateSubprocessTree(proc: ReturnType<typeof Bun.spawn>): void {
     }
   }
 
+  if (processGroup && process.platform !== 'win32' && typeof proc.pid === 'number' && proc.pid > 0) {
+    try {
+      process.kill(-proc.pid, 'SIGKILL');
+      return;
+    } catch {
+      // fall through to direct kill if process group no longer exists
+    }
+  }
+
   try {
     proc.kill('SIGKILL');
   } catch {
@@ -140,22 +170,32 @@ export async function defaultExecCommand(
   }
 
   const timeoutMs = options.timeoutMs ?? DEFAULT_EXEC_TIMEOUT_MS;
+  const useProcessGroup = Boolean(options.processGroup && process.platform !== 'win32');
+  const spawnEnv: Record<string, string | undefined> = {
+    ...process.env,
+    ...options.env,
+    AGY_CLI_DISABLE_AUTO_UPDATE:
+      options.env?.AGY_CLI_DISABLE_AUTO_UPDATE ??
+      process.env.AGY_CLI_DISABLE_AUTO_UPDATE ??
+      '1',
+  };
   let proc: ReturnType<typeof Bun.spawn>;
   try {
     proc = Bun.spawn([...cmd], {
       cwd: options.cwd,
-      env: options.env,
+      env: spawnEnv,
       stdin: 'ignore',
       stdout: 'pipe',
       stderr: 'pipe',
       windowsHide: true,
-    });
+      ...(useProcessGroup ? { detached: true } : {}),
+    } as Parameters<typeof Bun.spawn>[1]);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     return { exitCode: 127, stdout: '', stderr: message };
   }
 
-  const stdoutReader = readPipeText(proc.stdout);
+  const stdoutReader = readPipeText(proc.stdout, options.maxOutputBytes);
   const stderrReader = readPipeText(proc.stderr);
   const exitedPromise = proc.exited.catch(() => -1);
 
@@ -186,7 +226,7 @@ export async function defaultExecCommand(
     if (outcome.timedOut) {
       stdoutReader.cancel();
       stderrReader.cancel();
-      terminateSubprocessTree(proc);
+      terminateSubprocessTree(proc, useProcessGroup);
       try {
         proc.unref();
       } catch {
@@ -200,6 +240,15 @@ export async function defaultExecCommand(
         stderr: partialStderr
           ? `${partialStderr}\nCommand timed out after ${timeoutMs}ms`
           : `Command timed out after ${timeoutMs}ms`,
+      };
+    }
+
+    if (stdoutReader.exceededLimit()) {
+      terminateSubprocessTree(proc, useProcessGroup);
+      return {
+        exitCode: 1,
+        stdout: '',
+        stderr: `Command output exceeded ${options.maxOutputBytes} bytes limit`,
       };
     }
 
@@ -1089,8 +1138,80 @@ export interface FetchUsageQuotaResult {
   readonly error?: string;
 }
 
-const DEFAULT_USAGE_TIMEOUT_MS = 20_000;
+const DEFAULT_USAGE_TIMEOUT_MS = 10_000;
+const DEFAULT_USAGE_MAX_OUTPUT_BYTES = 256 * 1024;
 const DEFAULT_VERSION_PROBE_TIMEOUT_MS = 3_000;
+
+/**
+ * Exact `a.b.c >= 1.6.1` check aligned with Tern `agy/quota.rs::supports`.
+ */
+export function supportsAgyUsageJson(version?: string): boolean {
+  if (!version) return false;
+  const cleaned = version.trim().replace(/^v/, '');
+  const match = /^(\d+)\.(\d+)\.(\d+)$/.exec(cleaned);
+  if (!match) return false;
+  const major = Number.parseInt(match[1]!, 10);
+  const minor = Number.parseInt(match[2]!, 10);
+  const patch = Number.parseInt(match[3]!, 10);
+  if (major !== 1) return major > 1;
+  if (minor !== 6) return minor > 6;
+  return patch >= 1;
+}
+
+/**
+ * Converts an ACP `quota/status` / `quota/status_update` snapshot into `UsageQuotaSnapshot`.
+ */
+export function convertAcpQuotaStatusToSnapshot(
+  status: AcpQuotaStatus,
+  nowMs = Date.now(),
+): UsageQuotaSnapshot | null {
+  const groups: UsageQuotaGroup[] = [];
+  for (const pool of status.pools) {
+    const buckets: UsageQuotaBucket[] = [];
+    for (const meter of pool.meters) {
+      let remainingFraction: number | undefined;
+      let remainingPercent: number | undefined;
+      if (typeof meter.usedPercent === 'number' && Number.isFinite(meter.usedPercent)) {
+        remainingFraction = clampQuotaFraction(1 - meter.usedPercent / 100);
+        remainingPercent = Math.round(remainingFraction * 10_000) / 100;
+      }
+      if (remainingFraction === undefined) continue;
+      const winRaw = meter.window?.trim();
+      const windowKind =
+        winRaw === 'PT5H'
+          ? '5h'
+          : winRaw === 'P7D'
+            ? '7d'
+            : winRaw === 'weekly'
+              ? '7d'
+              : winRaw ?? inferQuotaWindow(meter.label ?? meter.meterId ?? '');
+      const rawReset =
+        typeof meter.resetsAt === 'number' && Number.isFinite(meter.resetsAt)
+          ? new Date(meter.resetsAt * 1000).toISOString()
+          : typeof meter.resetsAt === 'string'
+            ? meter.resetsAt
+            : undefined;
+      const { resetTime, resetAtMs } = parseQuotaResetTime(rawReset);
+      const bucketName = meter.label ?? meter.meterId ?? windowKind ?? 'Quota';
+      buckets.push({
+        ...(meter.meterId ? { id: meter.meterId } : {}),
+        name: bucketName,
+        ...(windowKind ? { window: windowKind } : {}),
+        remainingFraction,
+        ...(remainingPercent !== undefined ? { remainingPercent } : {}),
+        ...(resetTime !== undefined ? { resetTime } : {}),
+        ...(resetAtMs !== undefined ? { resetAtMs } : {}),
+      });
+    }
+    if (buckets.length > 0) {
+      groups.push({
+        name: pool.label ?? pool.poolId ?? 'Plan usage',
+        buckets,
+      });
+    }
+  }
+  return groups.length > 0 ? { groups, fetchedAt: nowMs } : null;
+}
 
 /**
  * Extracts a semver-like `agy` version string from `agy --version` stdout.
@@ -1557,7 +1678,19 @@ export function parseUsageQuotaOutput(
 
   const rec = extractJsonCandidateObject(clean);
   if (rec) {
+    if (typeof rec['status'] === 'string' && rec['status'] !== 'SUCCESS') {
+      return null;
+    }
     const command = rec['command'];
+    if (
+      typeof command === 'object' &&
+      command !== null &&
+      !Array.isArray(command) &&
+      typeof (command as Record<string, unknown>)['name'] === 'string' &&
+      (command as Record<string, unknown>)['name'] !== 'usage'
+    ) {
+      return null;
+    }
     const data =
       typeof command === 'object' && command !== null && !Array.isArray(command)
         ? (command as Record<string, unknown>)['data']
@@ -1720,10 +1853,23 @@ export async function fetchUsageQuota(
   const exec = options.execCommand ?? defaultExecCommand;
   const bin = resolveBin(agyBin);
   const timeoutMs = options.timeoutMs ?? DEFAULT_USAGE_TIMEOUT_MS;
+  const hardenedEnv: Record<string, string | undefined> = {
+    ...process.env,
+    ...options.env,
+    BROWSER: 'false',
+    AGY_CLI_DISABLE_AUTO_UPDATE:
+      options.env?.AGY_CLI_DISABLE_AUTO_UPDATE ??
+      process.env.AGY_CLI_DISABLE_AUTO_UPDATE ??
+      '1',
+  };
+  delete hardenedEnv['DISPLAY'];
+  delete hardenedEnv['WAYLAND_DISPLAY'];
   const execOpts: ExecCommandOptions = {
     cwd: options.cwd,
-    env: options.env,
+    env: hardenedEnv,
     timeoutMs,
+    maxOutputBytes: DEFAULT_USAGE_MAX_OUTPUT_BYTES,
+    processGroup: true,
   };
 
   let res = await exec([bin, 'usage', '--json'], execOpts);
@@ -2005,7 +2151,8 @@ export async function scanLocalSkills(
   const home = options.homedir ?? osHomedir();
   const maxPreviewChars = options.maxPreviewChars ?? 4000;
   const workspaceDir = options.workspaceSkillsDir ?? join(cwd, '.agents', 'skills');
-  const globalDir = options.globalSkillsDir ?? join(home, '.gemini', 'config', 'skills');
+  const globalDir =
+    options.globalSkillsDir ?? resolveAgySkillsDir({ homeDir: options.homedir });
   const agentsGlobalDir =
     options.agentsGlobalSkillsDir ??
     (options.globalSkillsDir !== undefined && options.homedir === undefined
@@ -2117,7 +2264,7 @@ export interface ExportableNotice {
 }
 
 export interface ExportableTimelineRef {
-  readonly kind: 'thought' | 'tool' | 'assistant' | 'notice';
+  readonly kind: 'thought' | 'tool' | 'assistant' | 'notice' | 'receipt' | 'sent' | 'irc' | 'ask-fold' | (string & {});
   readonly id: string;
 }
 

@@ -83,11 +83,13 @@ export function PopupView(props: PopupViewProps): JSX.Element | null {
 
   const visibleItems = completion.items.slice(0, MAX_COMPLETION_ITEMS);
 
+  const isMentionPicker = completion.trigger?.kind === 'file';
   return (
     <overlay key="complete" anchor={{ caret: EDITOR_NODE_ID }} role="omp.autocomplete">
       <col key="select" role="omp.select">
         <list
           key="list"
+          role={isMentionPicker ? 'omp.mention-picker' : undefined}
           selected={completion.selectedNodeId ?? undefined}
           max={{ lines: MAX_COMPLETION_ITEMS }}
           empty={locale === 'zh-CN' ? '无匹配项' : 'No matches'}

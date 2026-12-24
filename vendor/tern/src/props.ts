@@ -403,6 +403,8 @@ export interface MenuItem {
    readonly disabled?: boolean | string;
    /** A destructive action, drawn in the error color. */
    readonly danger?: boolean;
+   /** Left out of the menu; `{ id: 'copy', hidden: true }` in `actions.menu` leaves out Tern's Copy. */
+   readonly hidden?: boolean;
    /** A submenu, opening beside the row; the row itself sends nothing. */
    readonly items?: readonly MenuEntry[];
 }
@@ -418,6 +420,15 @@ export interface Actions {
    readonly menu?: readonly MenuEntry[];
    /** What a long press on a touch screen offers (same entries as `menu`); a phone's hold menu lists them, the desktop ignores them. */
    readonly hold?: readonly MenuEntry[];
+   /** Runs on a press outside the node and the dock composer. */
+   readonly outside?: string;
+   /** What throwing the node runs, per side. */
+   readonly swipe?: {
+      readonly left?: string;
+      readonly right?: string;
+      readonly up?: string;
+      readonly down?: string;
+   };
 }
 
 /** The props every node takes. */
@@ -457,6 +468,41 @@ export interface CommonProps {
    readonly transitionMs?: number;
    /** Identity within the nearest `transition` container, kept across parents (unlike `key`), so the node glides there. */
    readonly motionKey?: string;
+   /** Drag-reorder action name on a container. */
+   readonly drag?: string;
+   /** Drop target action name. */
+   readonly drop?: string;
+   /** Shared composer capability part. */
+   readonly composerPart?:
+      | 'composer'
+      | 'bar'
+      | 'fold-row'
+      | 'attachments'
+      | 'exit'
+      | 'crumb'
+      | 'actions'
+      | 'model'
+      | 'rate'
+      | 'effort'
+      | 'usage'
+      | 'extras'
+      | (string & {});
+   /** Shared chat transcript capability part. */
+   readonly chatPart?:
+      | 'prompt'
+      | 'reply'
+      | 'thought'
+      | 'note'
+      | 'working'
+      | 'hud'
+      | 'queue'
+      | 'welcome'
+      | 'notice'
+      | (string & {});
+   /** Unix epoch ms timestamp when the block or step started. */
+   readonly at?: number;
+   /** Whether a thought block is still streaming. */
+   readonly live?: boolean;
 }
 
 /** How a node transitions its descendants between renders. */
@@ -475,6 +521,15 @@ export interface StackProps {
    readonly justify?: 'between' | 'end' | (string & {});
    readonly wrap?: boolean;
    readonly folded?: boolean;
+   readonly markdown?: boolean;
+   readonly foldUnfocused?: boolean;
+   readonly responsive?: boolean;
+   readonly hostChips?: readonly ('place' | 'git' | 'pull' | (string & {}))[];
+   readonly ask?: boolean;
+   readonly stay?: boolean;
+   readonly readonly?: boolean;
+   readonly ref?: string;
+   readonly status?: string;
 }
 
 /** Props of `card`. */
@@ -567,6 +622,8 @@ export interface MdProps {
    readonly icons?: boolean;
    /** `always`: code block heads always show; default `hover` (they show on hover or focus, always on a phone). */
    readonly head?: 'hover' | 'always' | (string & {});
+   /** Custom URL schemes routed back to the program as `action: 'link'`. */
+   readonly links?: boolean | readonly string[];
 }
 
 /** A marked line of a `code` node. */
@@ -634,6 +691,8 @@ export interface DiffProps {
    readonly lang?: string;
    readonly mode?: 'unified' | 'split' | 'auto' | (string & {});
    readonly wrap?: boolean;
+   /** The diff is still arriving: `auto` stays unified until it is complete. */
+   readonly stream?: boolean;
 }
 
 /** Props of `ansi`. */
@@ -1038,7 +1097,10 @@ export interface PickerProps {
    readonly scopeStyle?: 'list' | 'rail' | (string & {});
    readonly level?: PickerLevel | null;
    readonly layout?: 'rows' | 'cards' | 'timeline' | 'tree' | (string & {});
-   readonly preview?: 'side' | 'below' | 'none' | (string & {});
+   /** On phones, `select` leaves activation to a separate action. Needs `picker-tap`. */
+   readonly tap?: 'activate' | 'select' | (string & {});
+   /** `aside`: a card of its own beside an anchored `md` sheet, hidden without room. */
+   readonly preview?: 'side' | 'below' | 'none' | 'aside' | (string & {});
    readonly title?: Spans;
    readonly subtitle?: Spans;
    readonly icon?: IconName;
@@ -1055,6 +1117,8 @@ export interface PickerProps {
    readonly itemsAdd?: readonly PickerItem[];
    readonly itemsDel?: readonly string[];
    readonly order?: readonly (string | PickerGroup)[];
+   /** `order` is entries `at`… of a list `size` long; needs terminal feature `window`. */
+   readonly window?: { readonly at: number; readonly size: number };
    readonly selected?: string;
    readonly current?: readonly string[];
    readonly hits?: Readonly<Record<string, readonly (readonly [number, number])[]>>;
@@ -1083,7 +1147,7 @@ export interface PickerProps {
 
 /** Props of `spinner`. */
 export interface SpinnerProps {
-   readonly style?: 'braille' | 'dots' | 'starburst' | 'orbit' | (string & {});
+   readonly style?: 'braille' | 'dots' | 'starburst' | 'orbit' | 'mark' | (string & {});
    readonly label?: Spans;
 }
 
@@ -1135,7 +1199,8 @@ export interface MeterProps {
    readonly value?: number;
    readonly parts?: readonly MeterPart[];
    readonly thresholds?: Thresholds;
-   readonly style?: 'bar' | 'ring' | 'blocks' | (string & {});
+   /** `wave`: bars that swing with the value, animated by Tern (a live voice or audio level). */
+   readonly style?: 'bar' | 'ring' | 'blocks' | 'wave' | (string & {});
    readonly size?: 'sm' | 'md' | 'lg' | (string & {});
    readonly steps?: number;
    readonly marks?: readonly MeterMark[];
@@ -1157,7 +1222,20 @@ export interface ChartPoint {
    readonly token?: string;
 }
 
-/** One series of a `line` or `area` chart with several. */
+/** One dot of a `scatter` chart. */
+export interface ScatterPoint {
+   readonly id?: string;
+   readonly x: number;
+   readonly y: number;
+   readonly size?: number;
+   readonly label?: string;
+   readonly group?: string;
+   readonly tag?: string;
+   readonly tone?: Tone;
+   readonly title?: string;
+}
+
+/** One series of a `bars`, `line` or `area` chart with several. */
 export interface ChartSeries {
    /** Names its legend chip and its part of the tooltip. */
    readonly label?: string;
@@ -1173,16 +1251,28 @@ export interface ChartSeries {
 
 /** Props of `chart`. */
 export interface ChartProps {
-   readonly kind?: 'heatmap' | 'bars' | 'spark' | 'line' | 'area' | 'donut' | (string & {});
+   readonly kind?:
+      | 'heatmap'
+      | 'bars'
+      | 'spark'
+      | 'line'
+      | 'area'
+      | 'donut'
+      | 'scatter'
+      | (string & {});
    readonly size?: 'sm' | 'md' | 'lg' | (string & {});
    /** The first series' color; further series without a `token` take the chart palette. */
    readonly token?: string;
    readonly summary?: Spans;
-   /** One series of points, or (`line`, `area`) several series, one line each. */
+   /** One series of points, or (`bars`, `line`, `area`) several series. */
    readonly series?: readonly (number | null | ChartPoint)[] | readonly ChartSeries[];
-   /** `line`/`area`: the x labels by point index; `""` leaves a point unlabelled. */
+   /** `bars`: stack the series instead of grouping them side by side. */
+   readonly stacked?: boolean;
+   /** `bars`/`line`/`area`: a log₁₀ value axis. Non-positive values are gaps. */
+   readonly yLog?: boolean;
+   /** `bars`/`line`/`area`: the x labels by point index; `""` leaves a point unlabelled. */
    readonly labels?: readonly string[];
-   /** `line`/`area`/`donut`: written with every value Tern prints: `$`, `€`, `£`, `¥` lead it, `%`, `×`, `°` attach after it, words follow a space. */
+   /** `bars`/`line`/`area`/`donut`: written with every value Tern prints. */
    readonly unit?: string;
    /** `line`/`area` with one series: the label beside the last point (`true`, the default, its value; `false` none). */
    readonly last?: boolean | Spans;
@@ -1201,15 +1291,38 @@ export interface ChartProps {
       readonly tone?: Tone;
       readonly title?: string;
    }[];
+   readonly points?: readonly ScatterPoint[];
+   readonly frontier?: 'up-left' | 'up-right' | 'down-left' | 'down-right' | (string & {});
+   readonly xLog?: boolean;
+   readonly xUnit?: string;
+   readonly yUnit?: string;
+   readonly xLabel?: string;
+   readonly yLabel?: string;
+   readonly selected?: string;
    readonly cells?: readonly (readonly (number | null)[])[];
    readonly tips?: readonly (readonly (string | null)[])[];
    readonly rows?: readonly string[];
    readonly cols?: readonly { readonly at: number; readonly label: string }[];
 }
 
+/** Thinking depth or mode of an effort glyph. */
+export type EffortLevel =
+   | 'auto'
+   | 'off'
+   | 'minimal'
+   | 'low'
+   | 'medium'
+   | 'high'
+   | 'xhigh'
+   | 'max'
+   | 'persistent'
+   | (string & {});
+
 /** Props of `effort`. */
 export interface EffortProps {
-   readonly level?: 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | (string & {});
+   readonly level?: EffortLevel;
+   /** Selectable levels on a phone's composer chip. */
+   readonly levels?: readonly EffortLevel[];
 }
 
 /** A styled range of an editor's text (UTF-16 offsets). */
@@ -1292,7 +1405,13 @@ export interface InputProps extends FieldTextProps {
 
 /** Props of `editor`. */
 export interface EditorProps extends FieldTextProps {
+   readonly highlight?: boolean;
    readonly maxLines?: number;
+   readonly nowrap?: boolean;
+   readonly topline?: number;
+   readonly followCursor?: boolean;
+   readonly gutter?: readonly Spans[];
+   readonly virt?: readonly Spans[];
 }
 
 /** Props of `status`. */
@@ -1341,6 +1460,8 @@ export interface OverlayProps {
    /** With `side`: `edge` (default) flush with the edge, `inset` floating off it with rounded corners. */
    readonly variant?: 'edge' | 'inset' | (string & {});
    readonly modal?: boolean;
+   /** Request or disable outside-input dismissal sending Escape. */
+   readonly lightDismiss?: boolean;
    readonly head?: Spans;
    /** The head icon. */
    readonly icon?: IconName;
@@ -1368,6 +1489,8 @@ export interface ToolProps {
    readonly meta?: readonly Spans[];
    readonly badges?: readonly Chip[];
    readonly note?: Spans;
+   /** Ran out its time with nothing to show (a wait that timed out): the icon is struck through. */
+   readonly expired?: boolean;
    readonly exit?: number;
    /** `ask` waits for approval and draws the approval panel. */
    readonly status?: Status | 'ask';
@@ -1617,6 +1740,8 @@ export interface SwitchProps {
 
 /** Props of `slider`: a drag sends `change` with the value (a pair for a range). */
 export interface SliderProps {
+   /** Also send `input` with each new value while dragging, before the release's `change`. */
+   readonly input?: boolean;
    /** The value, or a `[lo, hi]` range with two thumbs; clamped and moved to the nearest step. */
    readonly value?: number | readonly [number, number];
    /** The low end (default 0). */

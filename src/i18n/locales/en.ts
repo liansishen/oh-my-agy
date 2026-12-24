@@ -48,6 +48,7 @@ export const EN_MESSAGES = {
   'cmd.quit': 'Clear reopen anchor and exit oma cleanly',
   'cmd.settings': 'Open interactive settings panel',
   'cmd.status': 'Show connection, account tier, model & session status',
+  'cmd.info': 'Show session metadata, tokens & host capabilities',
   'cmd.context': 'Inspect context window usage and token breakdown',
   'cmd.usage': 'Show subscription tier & session usage summary',
   'cmd.mcp': 'Manage MCP servers (list, enable, disable)',
@@ -65,6 +66,10 @@ export const EN_MESSAGES = {
   'cmd.todo': 'Manage session todo list (expand, collapse, append, start, done, drop, rm, copy, export, import, edit)',
   'cmd.rename': 'Rename current session title locally (/rename --reset restores auto title)',
   'cmd.artifact': 'Open Plan Review & session artifacts panel',
+  'cmd.fork': 'Fork conversation from turn [n] (default: latest completed turn)',
+  'cmd.rewind': 'Rewind to prompt [n] and restore it in the composer to edit and resend',
+  'cmd.cd': 'Switch the active workspace directory for this session',
+  'cmd.changelog': 'Show release notes for the installed agy CLI version',
 
   // Settings pages & sections
   'settings.title': 'Settings',

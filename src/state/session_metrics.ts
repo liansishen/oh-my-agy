@@ -10,9 +10,10 @@
  *   using authoritative `output_tokens` deltas from `transcript.jsonl`.
  */
 
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import * as fs from 'node:fs/promises';
-import * as os from 'node:os';
 import * as path from 'node:path';
+import { resolveAgyBrainDir } from '../config/agy_settings';
 
 // ---------------------------------------------------------------------------
 // Public Types
@@ -23,8 +24,12 @@ export interface SessionMetricsSnapshot {
   readonly totalInputTokens: number;
   /** Cumulative uncached input tokens (`input_tokens` in `agy` transcript logs). */
   readonly totalUncachedInputTokens: number;
-  /** Cumulative cache-read input tokens (`cache_read_tokens` in `agy` transcript logs). */
+  /** Cumulative cache-read input tokens (`cache_read_tokens` / `cachedReadTokens` in `agy` logs). */
   readonly totalCacheReadTokens: number;
+  /** Cumulative cache-write input tokens (`cachedWriteTokens` / `cache_creation_input_tokens`), omitted when 0. */
+  readonly totalCacheWriteTokens?: number;
+  /** Cumulative thought/reasoning output tokens (`thoughtTokens` / `reasoningOutputTokens`), omitted when 0. */
+  readonly totalThoughtTokens?: number;
   /** Cumulative output tokens (`output_tokens` in `agy` transcript logs). */
   readonly totalOutputTokens: number;
   /** Prompt cache hit ratio in `[0, 100]`, or `null` when `totalInputTokens === 0`. */
@@ -143,6 +148,10 @@ export interface EndStreamTurnOptions {
   readonly authoritativeInputTokens?: number;
   /** Authoritative single-turn cache-read tokens reported by ACP `session/prompt` result. */
   readonly authoritativeCacheReadTokens?: number;
+  /** Authoritative single-turn cache-write tokens reported by ACP `session/prompt` result. */
+  readonly authoritativeCacheWriteTokens?: number;
+  /** Authoritative single-turn thought/reasoning tokens reported by ACP `session/prompt` result. */
+  readonly authoritativeThoughtTokens?: number;
   /** Optional single-turn USD cost reported by ACP `usage.cost`. */
   readonly costUsd?: number;
 }
@@ -210,13 +219,101 @@ export function getTranscriptPath(sessionId: string, opts?: TranscriptPathOption
     baseBrainDir = path.resolve(opts.baseBrainDir);
   } else if (opts?.appDataDir) {
     baseBrainDir = path.join(path.resolve(opts.appDataDir), 'brain');
-  } else if (opts?.geminiDir) {
-    baseBrainDir = path.join(path.resolve(opts.geminiDir), 'antigravity-cli', 'brain');
   } else {
-    baseBrainDir = path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain');
+    baseBrainDir = resolveAgyBrainDir({ geminiDir: opts?.geminiDir });
   }
 
   return path.join(baseBrainDir, sessionId, '.system_generated', 'logs', 'transcript.jsonl');
+}
+
+const ROLLED_CHUNK_RE = /^\d{8}\.jsonl$/;
+
+/**
+ * Resolve ordered transcript JSONL read paths for a session:
+ * - explicit `transcriptPath` override wins;
+ * - otherwise rolled chunks (`chunks/transcript_full/%08d.jsonl`, else `chunks/transcript/%08d.jsonl`)
+ *   sorted numerically ascending, followed by `transcript.jsonl` (or `transcript_full.jsonl` fallback).
+ */
+export function resolveTranscriptReadPaths(
+  sessionId: string,
+  opts?: TranscriptPathOptions,
+): readonly string[] {
+  if (opts?.transcriptPath) {
+    return [path.resolve(opts.transcriptPath)];
+  }
+  const primary = getTranscriptPath(sessionId, opts);
+  const logsDir = path.dirname(primary);
+  const paths: string[] = [];
+
+  for (const chunkSub of ['transcript_full', 'transcript'] as const) {
+    const chunkDir = path.join(logsDir, 'chunks', chunkSub);
+    if (!existsSync(chunkDir)) continue;
+    try {
+      const files = readdirSync(chunkDir)
+        .filter((name) => ROLLED_CHUNK_RE.test(name))
+        .sort((a, b) => Number.parseInt(a, 10) - Number.parseInt(b, 10));
+      if (files.length > 0) {
+        for (const f of files) {
+          paths.push(path.join(chunkDir, f));
+        }
+        break;
+      }
+    } catch {
+      // ignore unreadable chunk dir
+    }
+  }
+
+  const fullPath = path.join(logsDir, 'transcript_full.jsonl');
+  if (existsSync(primary)) {
+    paths.push(primary);
+  } else if (existsSync(fullPath)) {
+    paths.push(fullPath);
+  }
+  return paths;
+}
+
+/**
+ * Reads historical transcript records across rolled chunks and `transcript.jsonl` /
+ * `transcript_full.jsonl`, deduplicating and ordering by `step_index` when present.
+ */
+export function readHistoricalTranscriptLines(
+  sessionId: string,
+  opts?: TranscriptPathOptions,
+): readonly Record<string, unknown>[] {
+  const files = resolveTranscriptReadPaths(sessionId, opts);
+  if (files.length === 0) return [];
+
+  const byStepIndex = new Map<number, Record<string, unknown>>();
+  const unindexed: Record<string, unknown>[] = [];
+  for (const file of files) {
+    let raw: string;
+    try {
+      raw = readFileSync(file, 'utf8');
+    } catch {
+      continue;
+    }
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch {
+        continue;
+      }
+      if (!isPlainObject(parsed)) continue;
+      const stepIdx = asNonNegativeFiniteNumber(parsed['step_index'] ?? parsed['stepIndex']);
+      if (stepIdx !== undefined) {
+        byStepIndex.set(stepIdx, parsed);
+      } else {
+        unindexed.push(parsed);
+      }
+    }
+  }
+  const indexed = [...byStepIndex.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([, rec]) => rec);
+  return [...indexed, ...unindexed];
 }
 
 // ---------------------------------------------------------------------------
@@ -308,6 +405,8 @@ export function areSessionMetricsEqual(
     a.totalInputTokens === b.totalInputTokens &&
     a.totalUncachedInputTokens === b.totalUncachedInputTokens &&
     a.totalCacheReadTokens === b.totalCacheReadTokens &&
+    (a.totalCacheWriteTokens ?? 0) === (b.totalCacheWriteTokens ?? 0) &&
+    (a.totalThoughtTokens ?? 0) === (b.totalThoughtTokens ?? 0) &&
     a.totalOutputTokens === b.totalOutputTokens &&
     a.cacheHitPercent === b.cacheHitPercent &&
     a.responseCount === b.responseCount &&
@@ -323,6 +422,8 @@ export function areSessionMetricsEqual(
 interface ParsedTokenRecord {
   readonly uncachedInputTokens: number;
   readonly cacheReadTokens: number;
+  readonly cacheWriteTokens: number;
+  readonly thoughtTokens: number;
   readonly outputTokens: number;
   readonly isCheckpoint: boolean;
   readonly createdAtMs?: number;
@@ -614,21 +715,54 @@ const INPUT_TOKEN_KEYS = ['input_tokens', 'inputTokens'] as const;
 const CACHE_READ_TOKEN_KEYS = [
   'cache_read_tokens',
   'cacheReadTokens',
+  'cachedReadTokens',
+  'cached_read_tokens',
   'cache_read_input_tokens',
   'cached_input_tokens',
+  'cachedInputTokens',
+] as const;
+const CACHE_WRITE_TOKEN_KEYS = [
+  'cached_write_tokens',
+  'cachedWriteTokens',
+  'cache_write_tokens',
+  'cacheWriteTokens',
+  'cache_creation_input_tokens',
+  'cacheCreationInputTokens',
+] as const;
+const THOUGHT_TOKEN_KEYS = [
+  'thought_tokens',
+  'thoughtTokens',
+  'reasoning_output_tokens',
+  'reasoningOutputTokens',
 ] as const;
 const OUTPUT_TOKEN_KEYS = ['output_tokens', 'outputTokens'] as const;
 
 export function extractTokenFields(obj: Record<string, unknown>): {
   input?: number;
   cacheRead?: number;
+  cacheWrite?: number;
+  thought?: number;
   output?: number;
 } {
   const input = readFirstNumber(obj, INPUT_TOKEN_KEYS);
   const cacheRead = readFirstNumber(obj, CACHE_READ_TOKEN_KEYS);
+  const cacheWrite = readFirstNumber(obj, CACHE_WRITE_TOKEN_KEYS);
+  const thought = readFirstNumber(obj, THOUGHT_TOKEN_KEYS);
   const output = readFirstNumber(obj, OUTPUT_TOKEN_KEYS);
-  if (input !== undefined || cacheRead !== undefined || output !== undefined) {
-    return { input, cacheRead, output };
+  if (
+    input !== undefined ||
+    cacheRead !== undefined ||
+    cacheWrite !== undefined ||
+    thought !== undefined ||
+    output !== undefined
+  ) {
+    return {
+      ...(input !== undefined ? { input } : {}),
+      ...(cacheRead !== undefined ? { cacheRead } : {}),
+      ...(cacheWrite !== undefined ? { cacheWrite } : {}),
+      ...(thought !== undefined ? { thought } : {}),
+      ...(output !== undefined ? { output } : {}),
+    };
   }
 
   // Fallback for nested usage objects if ever emitted by future agy versions
@@ -637,9 +771,23 @@ export function extractTokenFields(obj: Record<string, unknown>): {
     if (!isPlainObject(nested)) continue;
     const nIn = readFirstNumber(nested, INPUT_TOKEN_KEYS);
     const nCache = readFirstNumber(nested, CACHE_READ_TOKEN_KEYS);
+    const nWrite = readFirstNumber(nested, CACHE_WRITE_TOKEN_KEYS);
+    const nThought = readFirstNumber(nested, THOUGHT_TOKEN_KEYS);
     const nOut = readFirstNumber(nested, OUTPUT_TOKEN_KEYS);
-    if (nIn !== undefined || nCache !== undefined || nOut !== undefined) {
-      return { input: nIn, cacheRead: nCache, output: nOut };
+    if (
+      nIn !== undefined ||
+      nCache !== undefined ||
+      nWrite !== undefined ||
+      nThought !== undefined ||
+      nOut !== undefined
+    ) {
+      return {
+        ...(nIn !== undefined ? { input: nIn } : {}),
+        ...(nCache !== undefined ? { cacheRead: nCache } : {}),
+        ...(nWrite !== undefined ? { cacheWrite: nWrite } : {}),
+        ...(nThought !== undefined ? { thought: nThought } : {}),
+        ...(nOut !== undefined ? { output: nOut } : {}),
+      };
     }
   }
 
@@ -664,6 +812,8 @@ function parseTranscriptLine(line: string): ParsedTranscriptLine | null {
   const hasTokens =
     fields.input !== undefined ||
     fields.cacheRead !== undefined ||
+    fields.cacheWrite !== undefined ||
+    fields.thought !== undefined ||
     fields.output !== undefined;
 
   const createdAtMs = hasTokens ? parseTranscriptTimestampMs(raw) : undefined;
@@ -671,6 +821,8 @@ function parseTranscriptLine(line: string): ParsedTranscriptLine | null {
     ? {
         uncachedInputTokens: fields.input ?? 0,
         cacheReadTokens: fields.cacheRead ?? 0,
+        cacheWriteTokens: fields.cacheWrite ?? 0,
+        thoughtTokens: fields.thought ?? 0,
         outputTokens: fields.output ?? 0,
         isCheckpoint: recordType === 'CHECKPOINT',
         ...(createdAtMs !== undefined ? { createdAtMs } : {}),
@@ -1124,6 +1276,8 @@ export class SessionMetricsTracker {
   // Cumulative transcript stats
   private _totalUncachedInputTokens = 0;
   private _totalCacheReadTokens = 0;
+  private _totalCacheWriteTokens = 0;
+  private _totalThoughtTokens = 0;
   private _totalOutputTokens = 0;
   private _responseCount = 0;
 
@@ -1279,6 +1433,8 @@ export class SessionMetricsTracker {
 
     this._totalUncachedInputTokens = 0;
     this._totalCacheReadTokens = 0;
+    this._totalCacheWriteTokens = 0;
+    this._totalThoughtTokens = 0;
     this._totalOutputTokens = 0;
     this._responseCount = 0;
 
@@ -1472,6 +1628,8 @@ export class SessionMetricsTracker {
       totalInputTokens,
       totalUncachedInputTokens: this._totalUncachedInputTokens,
       totalCacheReadTokens: this._totalCacheReadTokens,
+      ...(this._totalCacheWriteTokens > 0 ? { totalCacheWriteTokens: this._totalCacheWriteTokens } : {}),
+      ...(this._totalThoughtTokens > 0 ? { totalThoughtTokens: this._totalThoughtTokens } : {}),
       totalOutputTokens: this._totalOutputTokens,
       cacheHitPercent,
       responseCount: this._responseCount,
@@ -1728,6 +1886,18 @@ export class SessionMetricsTracker {
     const authCache = options?.authoritativeCacheReadTokens;
     const hasAuthoritativeCache =
       typeof authCache === 'number' && Number.isFinite(authCache) && authCache >= 0;
+    const authCacheWrite = options?.authoritativeCacheWriteTokens;
+    const hasAuthoritativeCacheWrite =
+      typeof authCacheWrite === 'number' && Number.isFinite(authCacheWrite) && authCacheWrite > 0;
+    const authThought = options?.authoritativeThoughtTokens;
+    const hasAuthoritativeThought =
+      typeof authThought === 'number' && Number.isFinite(authThought) && authThought > 0;
+    if (hasAuthoritativeCacheWrite && !this._hasTranscriptData) {
+      this._totalCacheWriteTokens += authCacheWrite;
+    }
+    if (hasAuthoritativeThought && !this._hasTranscriptData) {
+      this._totalThoughtTokens += authThought;
+    }
     const costUsd =
       typeof options?.costUsd === 'number' && Number.isFinite(options.costUsd) && options.costUsd >= 0
         ? options.costUsd
@@ -1916,6 +2086,8 @@ export class SessionMetricsTracker {
       this._atStartOfFile = true;
       this._totalUncachedInputTokens = 0;
       this._totalCacheReadTokens = 0;
+      this._totalCacheWriteTokens = 0;
+      this._totalThoughtTokens = 0;
       this._totalOutputTokens = 0;
       this._responseCount = 0;
       this._explicitUserInputCount = 0;
@@ -2084,6 +2256,8 @@ export class SessionMetricsTracker {
       if (parsed.tokens) {
         this._totalUncachedInputTokens += parsed.tokens.uncachedInputTokens;
         this._totalCacheReadTokens += parsed.tokens.cacheReadTokens;
+        this._totalCacheWriteTokens += parsed.tokens.cacheWriteTokens;
+        this._totalThoughtTokens += parsed.tokens.thoughtTokens;
         this._totalOutputTokens += parsed.tokens.outputTokens;
         this._responseCount += 1;
         addedResponses += 1;

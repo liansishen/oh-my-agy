@@ -188,14 +188,15 @@ export function buildAppView(props: AppViewProps): ViewInput {
   const main: JSX.Element = (
     <TranscriptView
       state={state}
-      turns={transcriptTurns ?? turns}
+      turns={state.focusedSubagent ? state.focusedSubagent.turns : (transcriptTurns ?? turns)}
       version={version}
       toolPreviewLines={toolPreviewLines}
-      evictedNodeIds={evictedNodeIds}
-      hiddenCompactedTurnCount={hiddenCompactedTurnCount}
-      totalCompactedTurnCount={totalCompactedTurnCount}
-      hasCompactedHistory={hasCompactedHistory}
-      compactedHistoryExpanded={compactedHistoryExpanded}
+      evictedNodeIds={state.focusedSubagent ? undefined : evictedNodeIds}
+      hiddenCompactedTurnCount={state.focusedSubagent ? 0 : hiddenCompactedTurnCount}
+      totalCompactedTurnCount={state.focusedSubagent ? 0 : totalCompactedTurnCount}
+      hasCompactedHistory={state.focusedSubagent ? false : hasCompactedHistory}
+      compactedHistoryExpanded={state.focusedSubagent ? false : compactedHistoryExpanded}
+      readOnlySubagent={Boolean(state.focusedSubagent)}
       now={now}
       callbacks={callbacks.transcript}
     />
@@ -258,6 +259,12 @@ export function buildAppView(props: AppViewProps): ViewInput {
         planReview={state.planReview}
         approvalChoices={approvalChoices}
         modelOptions={modelOptions}
+        effortLevels={
+          state.controls.availableThoughtLevels.length > 0
+            ? state.controls.availableThoughtLevels.map(c => c.value)
+            : undefined
+        }
+        selectedEffortLevel={state.controls.currentThoughtLevel ?? undefined}
         supportsDoc={supportsDoc ?? true}
         callbacks={callbacks.planReview ?? NOOP_PLAN_REVIEW_CALLBACKS}
       />
@@ -346,7 +353,135 @@ export function buildAppView(props: AppViewProps): ViewInput {
         sub={state.activeToast.sub}
         tone={state.activeToast.tone}
         ttl={state.activeToast.ttl}
+        action={state.activeToast.action}
+        label={state.activeToast.label}
       />
+    );
+  }
+
+  const useBlockingAskOverlay = Boolean(
+    !hasBlockingModal &&
+      state.activeQuestion &&
+      (state.supportsPickerTap || state.terminalCols <= 64)
+  );
+  if (useBlockingAskOverlay && state.activeQuestion) {
+    const q = state.activeQuestion;
+    const isZh = state.locale === 'zh-CN';
+    layerChildren.push(
+      <overlay
+        key="blocking-ask"
+        role="omp.overlay.ask"
+        anchor="bottom"
+        size="md"
+        modal
+        lightDismiss={false}
+        head={isZh ? '需要你的回答' : 'Question'}
+        icon="question"
+      >
+        <col key="ask-body" role="omp.ask.card" gap="sm">
+          {q.items.map(item => (
+            <col key={item.id} gap="xs">
+              <text key="q" role="omp.ask.question" text={item.prompt} wrap="word" />
+              {item.choices && item.choices.length > 0 ? (
+                <row key="pills" role="omp.ask.pills" gap="xs" wrap>
+                  {item.choices.map(choice => {
+                    const currentVal = q.answers[item.id];
+                    const selected = Array.isArray(currentVal)
+                      ? currentVal.includes(choice.value)
+                      : currentVal === choice.value;
+                    return (
+                      <button
+                        key={choice.value}
+                        role="omp.ask.pill"
+                        size="sm"
+                        variant={selected ? 'primary' : 'default'}
+                        on={selected}
+                        text={choice.label}
+                        onClick={() => callbacks.transcript.onQuestionChange(item.id, choice.value)}
+                      />
+                    );
+                  })}
+                </row>
+              ) : null}
+            </col>
+          ))}
+          <row key="actions" role="omp.actions" composerPart="actions" gap="sm" justify="end">
+            <button
+              key="cancel"
+              role="omp.btn"
+              size="sm"
+              variant="quiet"
+              text={isZh ? '取消' : 'Cancel'}
+              onClick={() => callbacks.transcript.onQuestionCancel()}
+            />
+            <button
+              key="submit"
+              role="omp.btn"
+              size="sm"
+              variant="primary"
+              text={isZh ? '提交' : 'Submit'}
+              onClick={() => callbacks.transcript.onQuestionSubmit(q.answers)}
+            />
+          </row>
+        </col>
+      </overlay>
+    );
+  }
+
+  const orphanedAskTool =
+    !hasBlockingModal && !useBlockingAskOverlay && hasPendingApproval
+      ? turns
+          .flatMap(t => t.toolCalls)
+          .find(tc => tc.status === 'ask' && !tc.awaitingPermission)
+      : undefined;
+  if (!hasBlockingModal && !useBlockingAskOverlay && (orphanedAskTool || (hasPendingApproval && turns.every(t => !t.toolCalls.some(tc => tc.status === 'ask'))))) {
+    const isZh = state.locale === 'zh-CN';
+    const targetToolId = orphanedAskTool?.toolCallId ?? '';
+    layerChildren.push(
+      <overlay
+        key="blocking-permission"
+        role="omp.overlay.permission"
+        anchor="bottom"
+        size="md"
+        modal
+        lightDismiss={false}
+        head={isZh ? '权限审批' : 'Permission required'}
+        icon="shield-alert"
+      >
+        <col key="perm-body" gap="sm">
+          <text
+            key="title"
+            role="omp.approval.title"
+            text={orphanedAskTool?.intent || orphanedAskTool?.title || (isZh ? '等待授权确认' : 'Waiting for approval')}
+            wrap="word"
+          />
+          <row key="actions" role="omp.actions" composerPart="actions" gap="sm" justify="end">
+            <button
+              key="deny"
+              role="omp.btn"
+              size="sm"
+              variant="danger"
+              text={isZh ? '拒绝' : 'Deny'}
+              onClick={() => callbacks.transcript.onApproveTool(targetToolId, 'deny')}
+            />
+            <button
+              key="always"
+              role="omp.btn"
+              size="sm"
+              text={isZh ? '始终允许' : 'Always'}
+              onClick={() => callbacks.transcript.onApproveTool(targetToolId, 'always')}
+            />
+            <button
+              key="allow"
+              role="omp.btn"
+              size="sm"
+              variant="primary"
+              text={isZh ? '允许' : 'Allow'}
+              onClick={() => callbacks.transcript.onApproveTool(targetToolId, 'allow')}
+            />
+          </row>
+        </col>
+      </overlay>
     );
   }
 

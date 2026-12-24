@@ -50,6 +50,7 @@ export const ZH_CN_MESSAGES: TranslationMessages = {
   'cmd.quit': '清除恢复锚点并安全退出 oma',
   'cmd.settings': '打开交互式设置面板',
   'cmd.status': '显示连接、账号套餐、模型与会话状态',
+  'cmd.info': '显示会话元数据、Token 与宿主能力',
   'cmd.context': '检查上下文窗口占用与 Token 分布明细',
   'cmd.usage': '查看订阅套餐与模型配额使用详情',
   'cmd.mcp': '管理 MCP 服务器（列出、启用、禁用）',
@@ -67,6 +68,10 @@ export const ZH_CN_MESSAGES: TranslationMessages = {
   'cmd.todo': '管理会话待办清单（expand、collapse、append、start、done、drop、rm、copy、export、import、edit）',
   'cmd.rename': '在本地重命名当前会话标题（/rename --reset 恢复自动标题）',
   'cmd.artifact': '打开 Plan Review 与会话产物评审面板',
+  'cmd.fork': '从第 [n] 轮对话分支出新会话（默认最新已完成轮次）',
+  'cmd.rewind': '回退到第 [n] 条提问并将其放回输入框重新编辑发送',
+  'cmd.cd': '切换当前会话的工作目录',
+  'cmd.changelog': '查看当前已安装 agy CLI 版本的更新日志',
 
   // Settings pages & sections
   'settings.title': '设置',

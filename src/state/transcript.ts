@@ -12,6 +12,7 @@
 
 import { normalizeDisplayPath } from '../acp/path';
 import {
+  computeForkFingerprint,
   extractAutoReviewMetadata,
   extractContentText,
   extractNoticeText,
@@ -214,6 +215,7 @@ export interface ToolDiffItem {
   readonly oldText?: string | null;
   readonly newText?: string;
   readonly patchText?: string;
+  readonly isSnippet?: boolean;
 }
 
 export type TspToolTargetKind = 'command' | 'path' | 'pattern' | 'query' | 'text';
@@ -270,6 +272,8 @@ export interface ToolCallItem {
     readonly isError: boolean;
     readonly text: string;
   };
+  /** Optional TSP blob ID for generated image rendering inside `image` tool cards. */
+  imageBlobId?: string;
   /** True when the tool call targets agy's native `update_steps` tool. */
   isUpdateSteps?: boolean;
   /** Structured checklist entries captured from a native `update_steps` tool call. */
@@ -420,7 +424,59 @@ export type TurnTimelineRef =
   | { readonly kind: 'thought'; readonly id: string }
   | { readonly kind: 'tool'; readonly id: string }
   | { readonly kind: 'assistant'; readonly id: string }
-  | { readonly kind: 'notice'; readonly id: string };
+  | { readonly kind: 'notice'; readonly id: string }
+  | { readonly kind: 'receipt'; readonly id: string }
+  | { readonly kind: 'sent'; readonly id: string }
+  | { readonly kind: 'irc'; readonly id: string }
+  | { readonly kind: 'ask-fold'; readonly id: string };
+
+export interface AnsweredQuestionItem {
+  readonly id: string;
+  readonly prompt: string;
+  readonly answer: string;
+  readonly note?: string;
+  readonly at: number;
+  collapsed: boolean;
+}
+
+export interface FleetReceiptRecord {
+  readonly id: string;
+  readonly ref: string;
+  readonly name: string;
+  readonly status: 'done' | 'failed' | 'stopped';
+  readonly verb: string;
+  readonly meta?: string;
+  readonly line?: string;
+  readonly openable: boolean;
+  readonly retryable: boolean;
+  readonly at: number;
+}
+
+export interface FleetSentRecord {
+  readonly id: string;
+  readonly ref: string;
+  readonly to: string;
+  readonly text: string;
+  readonly at: number;
+}
+
+export interface IrcMessageRecord {
+  readonly id: string;
+  readonly direction: 'in' | 'out' | 'relay';
+  readonly from: string;
+  readonly to?: string;
+  readonly text: string;
+  readonly at: number;
+  readonly replayed?: boolean;
+  collapsed: boolean;
+}
+
+export interface TranscriptAnnotation {
+  readonly id: string;
+  readonly quote: string;
+  readonly at: number;
+  readonly note: string;
+}
 
 /**
  * Per-turn token & latency telemetry aligned with `omp`'s dual-row usage layout:
@@ -476,6 +532,14 @@ export interface TranscriptTurn {
   readonly agents: SubagentEntry[];
   readonly assistantSegments: AssistantSegment[];
   readonly notices: NoticeItem[];
+  answeredQuestions?: AnsweredQuestionItem[];
+  fleetReceipts?: FleetReceiptRecord[];
+  fleetSent?: FleetSentRecord[];
+  ircMessages?: IrcMessageRecord[];
+  annotations?: TranscriptAnnotation[];
+  rewound?: boolean;
+  recovered?: boolean;
+  branched?: boolean;
   /** Concatenated assistant reply text for `/copy` and session preview summaries. */
   assistantText: string;
   /** Latest step-keyed `messageId` emitted by `agy 1.5.28+` for per-turn `session/fork`. */
@@ -743,6 +807,92 @@ export function estimateTokensFromText(text: string): number {
   return Math.max(1, Math.ceil(ascii / 4 + nonAscii / 1.5));
 }
 
+export function cleanRunCommandOutput(raw: string): string {
+  if (!raw) return '';
+  let text = raw.replace(/\r\n/g, '\n');
+  text = text.replace(/^(?:Command exited with code -?\d+(?:\s*\([^)]*\))?\.?\n+)/i, '');
+  text = text.replace(/^Command output:\n+/i, '');
+  const trimmed = text.trim();
+  if (/^no output from the command\.?$/i.test(trimmed)) {
+    return '';
+  }
+  return text;
+}
+
+export function unwrapCallMcpToolFields(
+  rawName: string | undefined,
+  args: unknown,
+  rawInput: unknown,
+): { readonly canonicalName?: string; readonly unwrappedArgs?: unknown } {
+  const baseName = rawName?.trim().toLowerCase().replace(/^default_api:/, '');
+  if (baseName !== 'call_mcp_tool') return {};
+  const inputRec = parseToolInputRecord(args) ?? parseToolInputRecord(rawInput);
+  if (!inputRec) return {};
+  const serverName = firstStringField(inputRec, ['ServerName', 'serverName', 'server_name']);
+  const toolName = firstStringField(inputRec, ['ToolName', 'toolName', 'tool_name']);
+  const rawArgs = inputRec['Arguments'] ?? inputRec['arguments'];
+  const unwrappedArgs =
+    typeof rawArgs === 'string' ? (parseToolInputRecord(rawArgs) ?? rawArgs) : rawArgs;
+  const canonicalName =
+    serverName && toolName ? `mcp__${serverName}__${toolName}` : undefined;
+  return {
+    ...(canonicalName ? { canonicalName } : {}),
+    ...(unwrappedArgs !== undefined ? { unwrappedArgs } : {}),
+  };
+}
+
+export function extractWriteContentFromInput(
+  rawInput: unknown,
+  args?: Readonly<Record<string, unknown>>,
+): string | undefined {
+  const rec = parseToolInputRecord(rawInput) ?? (args ? asRecord(args) : null);
+  if (!rec) return undefined;
+  for (const key of ['Content', 'content', 'CodeContent']) {
+    const val = rec[key];
+    if (typeof val === 'string') return val;
+  }
+  return undefined;
+}
+
+export function buildSnippetDiffsFromEditInput(
+  tool: Pick<ToolCallItem, 'rawInput' | 'args' | 'target'>,
+): ToolDiffItem[] {
+  const rec = parseToolInputRecord(tool.rawInput) ?? (tool.args ? asRecord(tool.args) : null);
+  if (!rec) return [];
+  const filePath =
+    firstStringField(rec, ['Path', 'TargetFile', 'file_path', 'path']) ??
+    tool.target?.trim() ??
+    '';
+
+  const makeItem = (entry: Record<string, unknown>): ToolDiffItem | null => {
+    const oldVal = entry['Target'] ?? entry['TargetContent'] ?? entry['old_string'];
+    const newVal = entry['Replacement'] ?? entry['ReplacementContent'] ?? entry['new_string'];
+    if (typeof oldVal !== 'string' || typeof newVal !== 'string') return null;
+    if (oldVal === newVal) return null;
+    return {
+      path: filePath,
+      oldText: oldVal,
+      newText: newVal,
+      isSnippet: true,
+    };
+  };
+
+  const editsRaw = rec['Edits'] ?? rec['edits'] ?? rec['ReplacementChunks'];
+  if (Array.isArray(editsRaw)) {
+    const out: ToolDiffItem[] = [];
+    for (const item of editsRaw) {
+      const entry = asRecord(item);
+      if (!entry) continue;
+      const diff = makeItem(entry);
+      if (diff) out.push(diff);
+    }
+    return out;
+  }
+
+  const single = makeItem(rec);
+  return single ? [single] : [];
+}
+
 export function mapToolDisplayMeta(
   kind?: string,
   rawName?: string,
@@ -756,6 +906,33 @@ export function mapToolDisplayMeta(
   const baseName = n?.replace(/^default_api:/, '');
   if (baseName === 'invoke_subagent' || baseName === 'subagent') {
     return { displayName: 'task', targetKind: 'text' };
+  }
+  if (baseName === 'write_file' || baseName === 'write_to_file' || baseName === 'write') {
+    return { displayName: 'write', targetKind: 'path' };
+  }
+  if (baseName === 'manage_task') {
+    return { displayName: 'proc', targetKind: 'text' };
+  }
+  if (baseName === 'send_message' || baseName === 'manage_subagents') {
+    return { displayName: 'agent_control', targetKind: 'text' };
+  }
+  if (baseName === 'define_subagent') {
+    return { displayName: 'define_subagent', targetKind: 'text' };
+  }
+  if (baseName === 'generate_image' || baseName === 'image_generator') {
+    return { displayName: 'image', targetKind: 'text' };
+  }
+  if (baseName === 'search_web') {
+    return { displayName: 'web_search', targetKind: 'query' };
+  }
+  if (baseName === 'exit_plan_mode') {
+    return { displayName: 'plan_mode', targetKind: 'text' };
+  }
+  if (baseName === 'list_resources') {
+    return { displayName: 'resources', targetKind: 'text' };
+  }
+  if (baseName === 'read_resource') {
+    return { displayName: 'resource', targetKind: 'text' };
   }
 
   // Priority 1: ACP standard `kind` (DESIGN.md 4.5.1)
@@ -2242,6 +2419,7 @@ export class TranscriptStore {
   private _activeTurnIndex: number | null = null;
 
   private readonly _toolIndex = new Map<string, { turnIndex: number; tool: ToolCallItem }>();
+  private readonly _agentLabels = new Map<string, string>();
   private readonly _detachedBgTasks = new Map<string, DetachedBackgroundTask>();
   private readonly _settledTranscriptTaskIds = new Set<string>();
   private readonly _settledIds = new Set<string>();
@@ -4676,6 +4854,262 @@ export class TranscriptStore {
   // Internal helpers
   // -------------------------------------------------------------------------
 
+  setAgentLabel(conversationId: string, label: string): void {
+    const id = conversationId.trim();
+    const cleaned = sanitizeSubagentLabel(label);
+    if (!id || !cleaned) return;
+    if (this._agentLabels.get(id) === cleaned) return;
+    this._agentLabels.set(id, cleaned);
+    // Retroactively relabel existing send_message / manage_subagents tool cards
+    for (const turn of this._turns) {
+      let changed = false;
+      for (const tool of turn.toolCalls) {
+        if (tool.displayName === 'agent_control') {
+          this.applySemanticToolPresentation(tool);
+          changed = true;
+        }
+      }
+      if (changed) this.bumpTurn(turn);
+    }
+  }
+
+  resolveAgentLabel(conversationId: string): string {
+    const id = conversationId.trim();
+    return this._agentLabels.get(id) ?? (id.length > 8 ? id.slice(0, 8) : id);
+  }
+
+  private applySemanticToolPresentation(tool: ToolCallItem): void {
+    const rawName = tool.rawName?.trim().toLowerCase().replace(/^default_api:/, '');
+    const inputRec = getToolInputRecord(tool);
+
+    if (rawName === 'call_mcp_tool') {
+      const unwrapped = unwrapCallMcpToolFields(tool.rawName, tool.args, tool.rawInput);
+      if (unwrapped.canonicalName) {
+        tool.displayName = unwrapped.canonicalName;
+        tool.title = unwrapped.canonicalName;
+      }
+      if (
+        unwrapped.unwrappedArgs !== undefined &&
+        unwrapped.unwrappedArgs !== null &&
+        typeof unwrapped.unwrappedArgs === 'object' &&
+        !Array.isArray(unwrapped.unwrappedArgs)
+      ) {
+        tool.args = unwrapped.unwrappedArgs as Record<string, unknown>;
+      }
+      return;
+    }
+
+    if (rawName === 'manage_task') {
+      const action = firstStringField(inputRec, ['Action', 'action'])?.toLowerCase();
+      const rawTaskId = firstStringField(inputRec, ['TaskId', 'taskId', 'task_id']);
+      const shortId = rawTaskId ? (rawTaskId.split('/').pop() ?? rawTaskId) : undefined;
+      tool.title = action === 'kill' ? 'Proc kill' : 'Proc';
+      if (shortId) tool.target = shortId;
+      return;
+    }
+
+    if (rawName === 'send_message') {
+      const recipient = firstStringField(inputRec, ['Recipient', 'recipient', 'to']);
+      const message = firstStringField(inputRec, ['Message', 'message', 'content', 'prompt', 'text']);
+      tool.title = 'Send message';
+      if (recipient) tool.target = this.resolveAgentLabel(recipient);
+      if (message && !tool.outputText) tool.outputText = message;
+      return;
+    }
+
+    if (rawName === 'manage_subagents') {
+      const action = firstStringField(inputRec, ['Action', 'action'])?.toLowerCase();
+      if (action === 'kill') {
+        const rawIds = inputRec?.['ConversationIds'] ?? inputRec?.['conversationIds'];
+        const ids = Array.isArray(rawIds)
+          ? rawIds.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+          : [];
+        tool.title = ids.length === 1 ? 'Stop agent' : 'Stop agents';
+        if (ids.length > 0) {
+          tool.target = ids.map((id) => this.resolveAgentLabel(id)).join(', ');
+        }
+      } else if (action === 'kill_all') {
+        tool.title = 'Stop all agents';
+      } else if (action === 'list') {
+        tool.title = 'List agents';
+      }
+      return;
+    }
+
+    if (rawName === 'define_subagent') {
+      const name = firstStringField(inputRec, ['Name', 'name']);
+      tool.title = 'Define subagent';
+      if (name) tool.target = name;
+      if (tool.outputText.trim() === '{}') {
+        tool.outputText = '';
+      }
+      return;
+    }
+
+    if (rawName === 'generate_image' || rawName === 'image_generator') {
+      const imageName = firstStringField(inputRec, ['ImageName', 'imageName', 'name']);
+      const prompt = firstStringField(inputRec, ['Prompt', 'prompt']);
+      tool.title = 'Image';
+      if (imageName) tool.target = imageName;
+      else if (prompt) tool.target = collapseSingleLine(prompt, 72);
+      return;
+    }
+
+    if (rawName === 'search_web') {
+      const query = firstStringField(inputRec, ['query', 'Query']);
+      const domain = firstStringField(inputRec, ['domain', 'Domain']);
+      tool.title = 'Web search';
+      if (query) tool.target = query;
+      if (domain) tool.intent = domain;
+      return;
+    }
+
+    if (rawName === 'exit_plan_mode') {
+      const planText = firstStringField(inputRec, ['plan', 'Plan']);
+      tool.title = 'Plan';
+      tool.target = 'Ready to implement';
+      if (planText && !tool.outputText) tool.outputText = planText;
+      return;
+    }
+
+    if (rawName === 'list_resources') {
+      const serverName = firstStringField(inputRec, ['ServerName', 'serverName']);
+      tool.title = 'Resources';
+      if (serverName) tool.target = serverName;
+      return;
+    }
+
+    if (rawName === 'read_resource') {
+      const uri = firstStringField(inputRec, ['Uri', 'uri']);
+      tool.title = 'Read resource';
+      if (uri) tool.target = uri;
+      return;
+    }
+  }
+
+  /**
+   * Compute AIR v1 fork point metadata (`messageId`, `messageFingerprint`, `messageOccurrence`)
+   * for turn `turnNumber` (1-based) or the latest completed turn carrying a `messageId`.
+   */
+  computeForkPointMeta(turnNumber?: number): {
+    readonly turnIndex: number;
+    readonly messageId: string;
+    readonly messageFingerprint: string;
+    readonly messageOccurrence: number;
+  } | null {
+    let targetTurn: TranscriptTurn | undefined;
+    if (turnNumber !== undefined) {
+      const idx = turnNumber - 1;
+      const candidate = this._turns[idx];
+      if (candidate?.forkMessageId) targetTurn = candidate;
+    } else {
+      for (let i = this._turns.length - 1; i >= 0; i--) {
+        const candidate = this._turns[i];
+        if (candidate?.forkMessageId) {
+          targetTurn = candidate;
+          break;
+        }
+      }
+    }
+    if (!targetTurn?.forkMessageId) return null;
+    const fp = computeForkFingerprint(targetTurn.assistantText ?? '');
+    let occurrence = 0;
+    for (let i = 0; i <= targetTurn.index; i++) {
+      const t = this._turns[i];
+      if (!t) continue;
+      if (computeForkFingerprint(t.assistantText ?? '') === fp) {
+        occurrence += 1;
+      }
+    }
+    return {
+      turnIndex: targetTurn.index,
+      messageId: targetTurn.forkMessageId,
+      messageFingerprint: fp,
+      messageOccurrence: Math.max(1, occurrence),
+    };
+  }
+
+  /**
+   * Compute rewind strategy for `/rewind [turnNumber]` (1-based; defaults to latest user turn).
+   */
+  computeRewindPlan(
+    turnNumber?: number,
+    canNativeCut = false,
+  ):
+    | { readonly kind: 'start'; readonly promptText: string; readonly turnIndex: number }
+    | {
+        readonly kind: 'at';
+        readonly turnIndex: number;
+        readonly messageId: string;
+        readonly messageFingerprint: string;
+        readonly messageOccurrence: number;
+        readonly promptText: string;
+      }
+    | {
+        readonly kind: 'with_context';
+        readonly turnIndex: number;
+        readonly contextPrefix: string;
+        readonly promptText: string;
+      }
+    | null {
+    const userTurns = this._turns.filter((t) => t.user && t.user.text.trim().length > 0);
+    if (userTurns.length === 0) return null;
+    const target =
+      turnNumber !== undefined
+        ? userTurns[turnNumber - 1]
+        : userTurns[userTurns.length - 1];
+    if (!target?.user) return null;
+    const promptText = target.user.text;
+    const preceding = this._turns.slice(0, target.index);
+    if (preceding.length === 0) {
+      return { kind: 'start', promptText, turnIndex: target.index };
+    }
+    const prevTurn = preceding[preceding.length - 1];
+    if (canNativeCut && prevTurn?.forkMessageId) {
+      const fp = computeForkFingerprint(prevTurn.assistantText ?? '');
+      let occurrence = 0;
+      for (const t of preceding) {
+        if (computeForkFingerprint(t.assistantText ?? '') === fp) {
+          occurrence += 1;
+        }
+      }
+      return {
+        kind: 'at',
+        turnIndex: target.index,
+        messageId: prevTurn.forkMessageId,
+        messageFingerprint: fp,
+        messageOccurrence: Math.max(1, occurrence),
+        promptText,
+      };
+    }
+    // Fallback: fresh session carrying bounded `<rewind_context>` prefix
+    const MAX_REWIND_BYTES = 32 * 1024;
+    const sections: string[] = [];
+    for (const t of preceding) {
+      if (t.user?.text) sections.push(`User: ${t.user.text}`);
+      if (t.assistantText) sections.push(`Assistant: ${t.assistantText}`);
+    }
+    let body = sections.join('\n\n');
+    if (Buffer.byteLength(body, 'utf8') > MAX_REWIND_BYTES) {
+      body = body.slice(body.length - MAX_REWIND_BYTES);
+    }
+    return {
+      kind: 'with_context',
+      turnIndex: target.index,
+      contextPrefix: `<rewind_context>\nPrior conversation before rewind:\n\n${body}\n</rewind_context>`,
+      promptText,
+    };
+  }
+
+  setToolImageBlobId(toolCallId: string, blobId: string): boolean {
+    const entry = this._toolIndex.get(toolCallId);
+    if (!entry) return false;
+    if (entry.tool.imageBlobId === blobId) return false;
+    entry.tool.imageBlobId = blobId;
+    this.bumpTurn(this._turns[entry.turnIndex]);
+    return true;
+  }
+
   private bumpTurn(turn: TranscriptTurn | undefined): void {
     if (turn) {
       turn.revision += 1;
@@ -4879,7 +5313,7 @@ export class TranscriptStore {
             ? extractLeadingBashExitStatus(rawOutText)
             : {};
         const resolvedExitCode = leadingStatus.exitCode ?? fallbackStatus.exitCode;
-        if (tool.exitCode === undefined && resolvedExitCode !== undefined) {
+        if (tool.exitCode === undefined && resolvedExitCode !== undefined && resolvedExitCode !== -1) {
           tool.exitCode = resolvedExitCode;
         }
         if (leadingStatus.timedOut || fallbackStatus.timedOut) {
@@ -4930,14 +5364,20 @@ export class TranscriptStore {
         tool.displayName = 'task';
         tool.targetKind = 'text';
       }
+      this.applySemanticToolPresentation(tool);
 
       if (existingTurn) {
         this.syncSubagentsForTool(existingTurn, tool);
         if (!isReplaying) {
           this.syncBackgroundTaskForTool(existingTurn.index, tool);
         }
+        if (tool.displayName === 'bash' && tool.outputText.length > 0) {
+          tool.outputText = cleanRunCommandOutput(tool.outputText);
+        }
         this.syncTodoToolState(existingTurn, tool, isReplaying, { deltaOutputText });
         this.syncUpdateStepsToolState(tool);
+      } else if (tool.displayName === 'bash' && tool.outputText.length > 0) {
+        tool.outputText = cleanRunCommandOutput(tool.outputText);
       }
       return tool;
     }
@@ -4970,7 +5410,7 @@ export class TranscriptStore {
           ? extractLeadingBashExitStatus(rawOutText)
           : {};
       const resolvedExitCode = leadingStatus.exitCode ?? fallbackStatus.exitCode;
-      if (exitCode === undefined && resolvedExitCode !== undefined) {
+      if (exitCode === undefined && resolvedExitCode !== undefined && resolvedExitCode !== -1) {
         exitCode = resolvedExitCode;
       }
       if (leadingStatus.timedOut || fallbackStatus.timedOut) {
@@ -5043,11 +5483,15 @@ export class TranscriptStore {
       tool.displayName = 'task';
       tool.targetKind = 'text';
     }
+    this.applySemanticToolPresentation(tool);
     turn.timeline.push({ kind: 'tool', id: tool.toolCallId });
     this._toolIndex.set(tool.toolCallId, { turnIndex: turn.index, tool });
     this.syncSubagentsForTool(turn, tool);
     if (!isReplaying) {
       this.syncBackgroundTaskForTool(turn.index, tool);
+    }
+    if (tool.displayName === 'bash' && tool.outputText.length > 0) {
+      tool.outputText = cleanRunCommandOutput(tool.outputText);
     }
     this.syncTodoToolState(turn, tool, isReplaying, {
       deltaOutputText: initialFailureText || outputText.trim(),
@@ -6183,5 +6627,130 @@ export class TranscriptStore {
     }
     turn.agents.splice(Math.min(firstIdx, turn.agents.length), 0, ...nextEntries);
     return true;
+  }
+
+  recordAnsweredQuestion(input: {
+    readonly id: string;
+    readonly prompt: string;
+    readonly answer: string;
+    readonly note?: string;
+    readonly at?: number;
+  }): AnsweredQuestionItem | null {
+    const turn = this.turns[this.turns.length - 1];
+    if (!turn) return null;
+    const item: AnsweredQuestionItem = {
+      id: input.id,
+      prompt: input.prompt,
+      answer: input.answer,
+      ...(input.note ? { note: input.note } : {}),
+      at: input.at ?? this._now(),
+      collapsed: true,
+    };
+    turn.answeredQuestions ??= [];
+    turn.answeredQuestions.push(item);
+    turn.timeline.push({ kind: 'ask-fold', id: item.id });
+    turn.revision += 1;
+    return item;
+  }
+
+  toggleAnsweredQuestion(id: string, collapsed: boolean): boolean {
+    for (const turn of this.turns) {
+      const hit = turn.answeredQuestions?.find(q => q.id === id);
+      if (hit) {
+        if (hit.collapsed === collapsed) return false;
+        hit.collapsed = collapsed;
+        turn.revision += 1;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  appendFleetReceipt(receipt: Omit<FleetReceiptRecord, 'at'> & { readonly at?: number }): FleetReceiptRecord | null {
+    const turn = this.turns[this.turns.length - 1];
+    if (!turn) return null;
+    const entry: FleetReceiptRecord = {
+      ...receipt,
+      at: receipt.at ?? this._now(),
+    };
+    turn.fleetReceipts ??= [];
+    if (turn.fleetReceipts.some(r => r.id === entry.id)) return entry;
+    turn.fleetReceipts.push(entry);
+    turn.timeline.push({ kind: 'receipt', id: entry.id });
+    turn.revision += 1;
+    return entry;
+  }
+
+  appendFleetSent(sent: Omit<FleetSentRecord, 'at'> & { readonly at?: number }): FleetSentRecord | null {
+    const turn = this.turns[this.turns.length - 1];
+    if (!turn) return null;
+    const entry: FleetSentRecord = {
+      ...sent,
+      at: sent.at ?? this._now(),
+    };
+    turn.fleetSent ??= [];
+    turn.fleetSent.push(entry);
+    turn.timeline.push({ kind: 'sent', id: entry.id });
+    turn.revision += 1;
+    return entry;
+  }
+
+  appendIrcMessage(msg: Omit<IrcMessageRecord, 'at' | 'collapsed'> & { readonly at?: number; readonly collapsed?: boolean }): IrcMessageRecord | null {
+    const turn = this.turns[this.turns.length - 1];
+    if (!turn) return null;
+    const entry: IrcMessageRecord = {
+      ...msg,
+      at: msg.at ?? this._now(),
+      collapsed: msg.collapsed ?? Boolean(msg.replayed),
+    };
+    turn.ircMessages ??= [];
+    if (turn.ircMessages.some(m => m.id === entry.id)) return entry;
+    turn.ircMessages.push(entry);
+    turn.timeline.push({ kind: 'irc', id: entry.id });
+    turn.revision += 1;
+    return entry;
+  }
+
+  toggleIrcMessage(id: string, collapsed: boolean): boolean {
+    for (const turn of this.turns) {
+      const hit = turn.ircMessages?.find(m => m.id === id);
+      if (hit) {
+        if (hit.collapsed === collapsed) return false;
+        hit.collapsed = collapsed;
+        turn.revision += 1;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  addTurnAnnotation(turnIndex: number, annotation: TranscriptAnnotation): boolean {
+    const turn = this.turns.find(t => t.index === turnIndex);
+    if (!turn) return false;
+    turn.annotations ??= [];
+    const existing = turn.annotations.findIndex(a => a.id === annotation.id);
+    if (existing >= 0) turn.annotations[existing] = annotation;
+    else turn.annotations.push(annotation);
+    turn.revision += 1;
+    return true;
+  }
+
+  removeTurnAnnotation(turnIndex: number, commentId: string): boolean {
+    const turn = this.turns.find(t => t.index === turnIndex);
+    if (!turn?.annotations) return false;
+    const next = turn.annotations.filter(a => a.id !== commentId);
+    if (next.length === turn.annotations.length) return false;
+    turn.annotations = next;
+    turn.revision += 1;
+    return true;
+  }
+
+  markTurnsRewoundFrom(turnIndex: number, rewound: boolean): void {
+    for (const turn of this.turns) {
+      if (turn.index >= turnIndex) {
+        turn.rewound = rewound;
+        turn.revision += 1;
+      }
+    }
   }
 }
