@@ -165,8 +165,17 @@ describe('parseCliArgs', () => {
     expect(() => parseCliArgs(['--thought'])).toThrow(CliParseError);
     expect(() => parseCliArgs(['--effort'])).toThrow(CliParseError);
     expect(() => parseCliArgs(['--mode'])).toThrow(CliParseError);
-    expect(() => parseCliArgs(['--resume'])).toThrow(CliParseError);
-    expect(() => parseCliArgs(['--conversation'])).toThrow(CliParseError);
+    expect(parseCliArgs(['--resume']).openResumePicker).toBe(true);
+    expect(parseCliArgs(['--conversation']).openResumePicker).toBe(true);
+    expect(parseCliArgs(['-r']).openResumePicker).toBe(true);
+    expect(parseCliArgs(['-model=gemini-4-neon']).model).toBe('gemini-4-neon');
+    expect(parseCliArgs(['-sandbox=false']).sandbox).toBe(false);
+    expect(parseCliArgs(['-sandbox=true']).sandbox).toBe(true);
+    expect(parseCliArgs(['-i', 'hello']).initialPrompt).toBe('hello');
+    expect(parseCliArgs(['--agent', 'reviewer', '--log-file', '/tmp/a.log'])).toMatchObject({
+      agent: 'reviewer',
+      logFile: '/tmp/a.log',
+    });
     expect(() => parseCliArgs(['--add-dir'])).toThrow(CliParseError);
     expect(() => parseCliArgs(['--plain=true'])).toThrow(CliParseError);
   });
