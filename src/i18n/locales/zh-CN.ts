@@ -67,6 +67,8 @@ export const ZH_CN_MESSAGES: TranslationMessages = {
   'cmd.todo': '管理会话待办清单（expand、collapse、append、start、done、drop、rm、copy、export、import、edit）',
   'cmd.rename': '在本地重命名当前会话标题（/rename --reset 恢复自动标题）',
   'cmd.artifact': '打开 Plan Review 与会话产物评审面板',
+  'cmd.fork': '从第 [n] 轮对话分支出新会话（默认最新已完成轮次）',
+  'cmd.rewind': '回退到第 [n] 条提问并将其放回输入框重新编辑发送',
 
   // Settings pages & sections
   'settings.title': '设置',

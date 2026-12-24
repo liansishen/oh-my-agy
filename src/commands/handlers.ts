@@ -54,6 +54,8 @@ export type CommandAction =
   | { readonly type: 'set_mode'; readonly mode: string }
   | { readonly type: 'todo'; readonly argsText: string }
   | { readonly type: 'rename_session'; readonly title: string }
+  | { readonly type: 'fork_session'; readonly turnNumber?: number }
+  | { readonly type: 'rewind_session'; readonly turnNumber?: number }
   | { readonly type: 'open_help' }
   | { readonly type: 'quit' }
   | {
@@ -106,6 +108,8 @@ export interface CommandActionExecutor {
   setMode(mode: string): void | Promise<void>;
   handleTodo?(argsText: string): void | Promise<void>;
   renameSession?(title: string): void | Promise<void>;
+  forkSession?(turnNumber?: number): void | Promise<void>;
+  rewindSession?(turnNumber?: number): void | Promise<void>;
   openHelp(): void | Promise<void>;
   quit(): void | Promise<void>;
   passthroughPrompt(text: string, commandName: string, source: 'oma' | 'agy'): void | Promise<void>;
@@ -441,6 +445,20 @@ function buildBuiltinAction(
       return { type: 'todo', argsText: parsed.argsText };
     case 'rename':
       return { type: 'rename_session', title: parsed.argsText };
+    case 'fork': {
+      const trimmed = parsed.argsText.trim();
+      const num = /^\d+$/.test(trimmed) ? Number.parseInt(trimmed, 10) : undefined;
+      return num !== undefined && num >= 1
+        ? { type: 'fork_session', turnNumber: num }
+        : { type: 'fork_session' };
+    }
+    case 'rewind': {
+      const trimmed = parsed.argsText.trim();
+      const num = /^\d+$/.test(trimmed) ? Number.parseInt(trimmed, 10) : undefined;
+      return num !== undefined && num >= 1
+        ? { type: 'rewind_session', turnNumber: num }
+        : { type: 'rewind_session' };
+    }
   }
 }
 
@@ -538,6 +556,12 @@ export async function executeCommandAction(
       return;
     case 'rename_session':
       await executor.renameSession?.(action.title);
+      return;
+    case 'fork_session':
+      await executor.forkSession?.(action.turnNumber);
+      return;
+    case 'rewind_session':
+      await executor.rewindSession?.(action.turnNumber);
       return;
     case 'open_help':
       await executor.openHelp();

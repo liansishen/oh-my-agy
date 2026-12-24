@@ -65,6 +65,8 @@ export const EN_MESSAGES = {
   'cmd.todo': 'Manage session todo list (expand, collapse, append, start, done, drop, rm, copy, export, import, edit)',
   'cmd.rename': 'Rename current session title locally (/rename --reset restores auto title)',
   'cmd.artifact': 'Open Plan Review & session artifacts panel',
+  'cmd.fork': 'Fork conversation from turn [n] (default: latest completed turn)',
+  'cmd.rewind': 'Rewind to prompt [n] and restore it in the composer to edit and resend',
 
   // Settings pages & sections
   'settings.title': 'Settings',

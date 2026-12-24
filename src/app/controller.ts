@@ -1,3 +1,4 @@
+import { lstatSync, readdirSync, statSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
@@ -32,15 +33,18 @@ import {
   isOrchestratorModelId,
   ORCHESTRATOR_PICKER_ID,
   resolveAcpOrchestratorModelIdForPlanner,
+  resolveAgyModelValue,
   resolveModeSelection,
   resolveModelSelection,
   resolveOrchestratorDefaultRoleModel,
   resolveOrchestratorRoleThoughtLevels,
   resolveOrchestratorSingleAgentSelection,
+  resolveSavedAgyModel,
   resolveThoughtLevel,
   resolveThoughtLevelsForModel,
 } from '../acp/model';
 import { normalizeDisplayPath, sameDir, toFileUri } from '../acp/path';
+import { classifyAgyNotice } from '../acp/notices';
 import {
   AcpRpcError,
   JSON_RPC_ERROR,
@@ -48,6 +52,7 @@ import {
   extractSessionTier,
   isElicitationCreateRequest,
   isRequestPermissionRequest,
+  parseAcpQuotaStatus,
   type AcpIncomingRequest,
   type AuthMethod,
   type ContentBlock,
@@ -72,6 +77,7 @@ import {
   normalizeUsageIndicators,
   parseAutoCompactOverride,
   parseOrchestratorModelSpec,
+  resolveAgyBrainDir,
   saveAgySettings,
   type AgyUsageIndicator,
 } from '../config/agy_settings';
@@ -94,6 +100,7 @@ import {
 import { createTranslator, normalizeLocalePreference } from '../i18n';
 import {
   checkAgyAuthStatus,
+  convertAcpQuotaStatusToSnapshot,
   exportTranscriptMarkdown,
   fetchUsageQuota,
   listAgents,
@@ -105,6 +112,7 @@ import {
   scanLocalSkills,
   setMcpServerEnabled,
   setPluginEnabled,
+  supportsAgyUsageJson,
   type ExecCommandFn,
 } from '../ecosystem/cli';
 import { nextCodePointOffset, prevCodePointOffset } from '../editor/draft';
@@ -838,6 +846,8 @@ export class AppController {
   #todoHudDismissed = false;
   #todoAutoClearTimer: ReturnType<typeof setTimeout> | undefined = undefined;
   #pendingTodoSyncReminder: string | null = null;
+  #pendingRewindContext: string | null = null;
+  #lastRetryNoticeKey: string | null = null;
   #hasRestoredUserAnchor = false;
   #preservedAnchorTodoState: {
     readonly sessionId: string;
@@ -989,6 +999,16 @@ export class AppController {
     this.#subagentWatcher = new SubagentActivityWatcher({
       ...(this.#baseBrainDir ? { pathOpts: { baseBrainDir: this.#baseBrainDir } } : {}),
       now: this.#now,
+      onAuthoritativeChild: ({ childSessionId, toolCallId }) => {
+        if (this.#shuttingDown) return;
+        for (const turn of this.store.transcript.turns) {
+          const matching = turn.agents.find(a => a.toolCallId === toolCallId);
+          if (matching && matching.name && matching.name.toLowerCase() !== 'subagent') {
+            this.store.transcript.setAgentLabel(childSessionId, matching.name);
+            break;
+          }
+        }
+      },
       onChange: () => {
         if (!this.#shuttingDown) {
           this.#refreshTray(true);
@@ -1358,9 +1378,10 @@ export class AppController {
         }
         this.store.cancelAllQuestions();
 
-        // 2. Clean user-initiated exit clears reopen anchor and OSC 7501 status
+        // 2. Clean user-initiated exit clears reopen anchor, OSC 7577 resume, and OSC 7501 status
         if (options.cleanExit) {
           this.osc.clearReopenAnchor();
+          this.osc.clearOsc7577Resume(this.#env?.OSC7577_TOKEN ?? process.env.OSC7577_TOKEN);
           this.osc.setStatusClear();
         }
 
@@ -1410,12 +1431,45 @@ export class AppController {
     return this.#cli.agyBin?.trim() || this.#config.agy_bin?.trim() || 'agy';
   }
 
+  #resolveUsableAdditionalDirs(cwd: string): string[] {
+    const base = path.resolve(cwd);
+    const seen = new Set<string>([base]);
+    const out: string[] = [];
+    for (const raw of this.#cli.addDirs) {
+      const trimmed = raw.trim();
+      if (!trimmed) continue;
+      const resolved = path.resolve(cwd, trimmed);
+      if (seen.has(resolved)) continue;
+      try {
+        if (statSync(resolved).isDirectory()) {
+          seen.add(resolved);
+          out.push(resolved);
+        }
+      } catch {
+        // skip missing or unreadable directories
+      }
+    }
+    return out;
+  }
+
   #createAcpClient(): AcpClient {
     const extraArgs: string[] = [];
     for (const dir of this.#cli.addDirs) {
       if (dir.trim().length > 0) {
         extraArgs.push('--add-dir', dir);
       }
+    }
+    if (this.#cli.agent?.trim()) {
+      extraArgs.push('--agent', this.#cli.agent.trim());
+    }
+    if (this.#cli.dangerouslySkipPermissions) {
+      extraArgs.push('--dangerously-skip-permissions');
+    }
+    if (this.#cli.sandbox) {
+      extraArgs.push('--sandbox');
+    }
+    if (this.#cli.logFile?.trim()) {
+      extraArgs.push('--log-file', this.#cli.logFile.trim());
     }
 
     const client = new AcpClient({
@@ -1428,6 +1482,20 @@ export class AppController {
       onUpdate: params => {
         if (this.#acpClient !== client) return;
         this.#handleAcpUpdate(params);
+      },
+      onNotification: notification => {
+        if (this.#acpClient !== client) return;
+        if (notification.method === 'quota/status_update') {
+          const parsed = parseAcpQuotaStatus(notification.params);
+          if (parsed) {
+            const snap = convertAcpQuotaStatusToSnapshot(parsed, this.#now());
+            if (snap) {
+              this.#backgroundQuotaFetchedAt = this.#now();
+              this.store.setUsageQuota(snap);
+              this.scheduler.renderNow();
+            }
+          }
+        }
       },
       onServerRequest: req => {
         if (this.#acpClient !== client) return;
@@ -1750,7 +1818,7 @@ export class AppController {
       this.syncFocus();
 
       if (!retrySessionId) {
-        if (this.#cli.sessions) {
+        if (this.#cli.sessions || this.#cli.openResumePicker) {
           await this.#openPicker('resume', '');
         } else if (this.#cli.initialPrompt) {
           await this.submitInput(this.#cli.initialPrompt);
@@ -2369,16 +2437,46 @@ export class AppController {
     if (!sessionId) return;
 
     if (outcome.kind === 'new') {
+      const explicitModel = this.#cli.model?.trim() || this.#config.default_model?.trim() || '';
+      const explicitThought = this.#cli.thought?.trim() || this.#config.default_thought?.trim() || '';
+      let targetModelId: string | null = explicitModel || null;
+      let targetThoughtLevel: string | null = explicitThought || null;
+      let allowFuzzyModel = true;
+
+      if (!explicitModel) {
+        const loadedAgy = await loadAgySettings({ path: this.#agySettingsPath });
+        if (loadedAgy.savedModel) {
+          const controls = this.store.getState().controls;
+          const resolvedSaved = resolveSavedAgyModel(
+            loadedAgy.savedModel,
+            controls.availableModels,
+            controls.availableThoughtLevels,
+          );
+          if (resolvedSaved?.modelId) {
+            targetModelId =
+              resolvedSaved.modelId !== controls.currentModelId ? resolvedSaved.modelId : null;
+            allowFuzzyModel = false;
+          }
+          if (!explicitThought && resolvedSaved?.thoughtLevel) {
+            targetThoughtLevel = resolvedSaved.thoughtLevel;
+          }
+        }
+      }
+
       await this.#applySessionControls(
         client,
         sessionId,
         {
-          modelId: this.#cli.model?.trim() || this.#config.default_model?.trim() || null,
-          thoughtLevel: this.#cli.thought?.trim() || this.#config.default_thought?.trim() || null,
+          modelId: targetModelId,
+          thoughtLevel: targetThoughtLevel,
           modeId: this.#cli.mode?.trim() || this.#config.default_mode?.trim() || null,
         },
         outcome.epoch,
-        { allowFuzzyModel: true, toastFailurePrefix: 'Failed to apply initial' }
+        {
+          allowFuzzyModel,
+          clampInvalidThought: !allowFuzzyModel,
+          toastFailurePrefix: 'Failed to apply initial',
+        }
       );
       return;
     }
@@ -2612,7 +2710,12 @@ export class AppController {
         this.#todoHudDismissed = false;
       }
       if (update.sessionUpdate === 'usage_update') {
-        const nextUsageUsed = this.store.getState().usage?.used ?? 0;
+        const curState = this.store.getState();
+        const nextUsageUsed = curState.usage?.used ?? 0;
+        this.osc.setStatusMeta({
+          model: curState.controls.currentModelName ?? curState.controls.currentModelId ?? undefined,
+          tokens: nextUsageUsed,
+        });
         if (prevUsageUsed >= 1_000 && nextUsageUsed > 0 && nextUsageUsed <= prevUsageUsed * 0.7) {
           void this.#syncSessionMetricsFromTranscript();
         }
@@ -2669,6 +2772,21 @@ export class AppController {
           toolFinishedInThisUpdate = true;
           void this.#syncSessionMetricsFromTranscript();
           void this.#refreshGitStatus();
+          if (
+            upd.status === 'completed' &&
+            (rawName === 'generate_image' ||
+              rawName === 'default_api:generate_image' ||
+              rawName === 'image_generator')
+          ) {
+            const imgCallId =
+              typeof (update as { toolCallId?: unknown }).toolCallId === 'string'
+                ? (update as { toolCallId: string }).toolCallId
+                : undefined;
+            const activeSidForImg = this.store.getState().sessionId;
+            if (imgCallId && activeSidForImg) {
+              void this.#attachGeneratedImageBlob(activeSidForImg, imgCallId);
+            }
+          }
         }
         const activeSidForArtifact = this.store.getState().sessionId;
         if (activeSidForArtifact) {
@@ -2710,6 +2828,38 @@ export class AppController {
         this.#syncToolWatchTimer();
       } else if (update.sessionUpdate === 'notice') {
         const noticeText = extractNoticeText(update);
+        const classified = classifyAgyNotice(noticeText);
+        if (classified?.kind === 'retry') {
+          const retryKey = `retry:${classified.attempt}:${classified.detail}`;
+          if (this.#lastRetryNoticeKey !== retryKey) {
+            this.#lastRetryNoticeKey = retryKey;
+            this.store.pushToast(
+              classified.isQuotaExhausted
+                ? `Retrying (${classified.attempt}): quota limited${classified.resetHint ? ` · resets in ${classified.resetHint}` : ''}`
+                : `Retrying (attempt ${classified.attempt}): ${classified.detail}`,
+              'warning',
+              { ttl: 4000 },
+            );
+          }
+        } else if (classified?.kind === 'quota_exhausted') {
+          this.#lastRetryNoticeKey = null;
+          this.store.pushToast(
+            `Quota exhausted${classified.resetHint ? ` (resets in ${classified.resetHint})` : ''} — run /usage for details`,
+            'error',
+            { ttl: 6000 },
+          );
+          void this.#maybeRefreshBackgroundUsageQuota(true);
+        } else if (classified?.kind === 'unknown_model') {
+          this.#lastRetryNoticeKey = null;
+          this.store.pushToast(
+            `Unknown model ID "${classified.modelId}" — switch with /model`,
+            'error',
+            { ttl: 6000 },
+          );
+        } else if (classified?.kind === 'final_error') {
+          this.#lastRetryNoticeKey = null;
+          this.store.pushToast(classified.detail, 'error', { ttl: 5000 });
+        }
         if (
           /\bAll\s+your\s+subagents\s+and\s+background\s+tasks\s+have\s+been\s+stopped\b/i.test(
             noticeText
@@ -5307,6 +5457,26 @@ export class AppController {
       renameSession: async (title: string) => {
         await this.#handleRenameSession(title);
       },
+      forkSession: async (turnNumber?: number) => {
+        const forkPoint = this.store.transcript.computeForkPointMeta(turnNumber);
+        if (!forkPoint) {
+          this.store.pushToast(
+            turnNumber !== undefined
+              ? `Turn ${turnNumber} cannot be forked (no messageId found)`
+              : 'No forkable completed turn found',
+            'warning',
+          );
+          this.scheduler.renderNow();
+          return;
+        }
+        await this.#forkSessionFromTurn(forkPoint.turnIndex, forkPoint.messageId, {
+          messageFingerprint: forkPoint.messageFingerprint,
+          messageOccurrence: forkPoint.messageOccurrence,
+        });
+      },
+      rewindSession: async (turnNumber?: number) => {
+        await this.#handleRewindCommand(turnNumber);
+      },
       openHelp: () => {
         this.#pickerLoadToken += 1;
         this.store.openHelp();
@@ -5598,11 +5768,14 @@ export class AppController {
           }
 
           const reminderToSend = !isCompactPrompt ? this.#pendingTodoSyncReminder : null;
-          const outboundPrompt = reminderToSend
-            ? isLeadingSlashPrompt
-              ? [...promptBlocks, { type: 'text' as const, text: `\n\n${reminderToSend}` }]
-              : [{ type: 'text' as const, text: `${reminderToSend}\n\n` }, ...promptBlocks]
-            : promptBlocks;
+          const rewindToSend = !isCompactPrompt ? this.#pendingRewindContext : null;
+          const prefixParts = [rewindToSend, reminderToSend].filter((p): p is string => Boolean(p));
+          const outboundPrompt =
+            prefixParts.length > 0
+              ? isLeadingSlashPrompt
+                ? [...promptBlocks, { type: 'text' as const, text: `\n\n${prefixParts.join('\n\n')}` }]
+                : [{ type: 'text' as const, text: `${prefixParts.join('\n\n')}\n\n` }, ...promptBlocks]
+              : promptBlocks;
 
           this.#metricsTracker.markRequestDispatched();
           const promptPromise = client.prompt({
@@ -5624,6 +5797,9 @@ export class AppController {
             this.#hasRestoredUserAnchor = false;
             if (reminderToSend && this.#pendingTodoSyncReminder === reminderToSend) {
               this.#pendingTodoSyncReminder = null;
+            }
+            if (rewindToSend && this.#pendingRewindContext === rewindToSend) {
+              this.#pendingRewindContext = null;
             }
           }
           this.#inFlightPrompts.delete(promptId);
@@ -5757,6 +5933,11 @@ export class AppController {
           : promptBlocks;
 
         this.#metricsTracker.markRequestDispatched();
+        if (client.supportsSteering) {
+          await client.steerSession(sessionId, outboundPrompt);
+          this.#inFlightPrompts.delete(promptId);
+          return;
+        }
         const result = await client.prompt({
           sessionId,
           prompt: outboundPrompt,
@@ -7923,7 +8104,49 @@ export class AppController {
     }
   }
 
-  async #forkSessionFromTurn(turnIndex: number, messageId: string): Promise<void> {
+  async #handleRewindCommand(turnNumber?: number): Promise<void> {
+    const state = this.store.getState();
+    if (state.isStreaming) {
+      this.store.pushToast('Stop the current turn before rewinding', 'info', { ttl: 2500 });
+      this.scheduler.renderNow();
+      return;
+    }
+    const client = this.#acpClient;
+    const plan = this.store.transcript.computeRewindPlan(
+      turnNumber,
+      Boolean(client && this.#isAcpClientLive(client) && client.supportsFork),
+    );
+    if (!plan) {
+      this.store.pushToast('No prompt found to rewind to', 'warning');
+      this.scheduler.renderNow();
+      return;
+    }
+    if (plan.kind === 'start') {
+      this.#pendingRewindContext = null;
+      await this.#startNewSession();
+    } else if (plan.kind === 'at') {
+      this.#pendingRewindContext = null;
+      await this.#forkSessionFromTurn(Math.max(0, plan.turnIndex - 1), plan.messageId, {
+        messageFingerprint: plan.messageFingerprint,
+        messageOccurrence: plan.messageOccurrence,
+      });
+    } else {
+      await this.#startNewSession();
+      this.#pendingRewindContext = plan.contextPrefix;
+    }
+    this.store.draft.setText(plan.promptText);
+    this.store.pushToast('Prompt restored to composer — edit and send to continue', 'info', {
+      ttl: 3000,
+    });
+    this.scheduler.renderNow();
+    this.syncFocus();
+  }
+
+  async #forkSessionFromTurn(
+    turnIndex: number,
+    messageId: string,
+    extra?: { readonly messageFingerprint?: string; readonly messageOccurrence?: number },
+  ): Promise<void> {
     const client = this.#acpClient;
     const state = this.store.getState();
     const trimmedMsgId = messageId.trim();
@@ -7950,11 +8173,25 @@ export class AppController {
     if (this.#lifecycle.phase === 'creating' && this.#lifecycle.epoch === forkEpoch) {
       this.#lifecycle.provider = sessionTodoProvider;
     }
+    const computedMeta =
+      !extra?.messageFingerprint
+        ? this.store.transcript.computeForkPointMeta(turnIndex + 1)
+        : null;
     try {
       const forked = await client.forkSession({
         sessionId: oldSessionId,
         cwd,
         messageId: trimmedMsgId,
+        ...(extra?.messageFingerprint
+          ? { messageFingerprint: extra.messageFingerprint }
+          : computedMeta?.messageId === trimmedMsgId
+            ? { messageFingerprint: computedMeta.messageFingerprint }
+            : {}),
+        ...(extra?.messageOccurrence !== undefined
+          ? { messageOccurrence: extra.messageOccurrence }
+          : computedMeta?.messageId === trimmedMsgId
+            ? { messageOccurrence: computedMeta.messageOccurrence }
+            : {}),
         ...bootstrapOptions,
       });
       if (
@@ -8354,7 +8591,50 @@ export class AppController {
     }
   }
 
+  async #attachGeneratedImageBlob(sessionId: string, toolCallId: string): Promise<void> {
+    if (!this.session.caps.features.includes('blobs')) return;
+    try {
+      const brainRoot = this.#baseBrainDir
+        ? path.resolve(this.#baseBrainDir)
+        : resolveAgyBrainDir({ env: this.#env });
+      const rootStat = lstatSync(brainRoot);
+      if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) return;
+      const sessionDir = path.join(brainRoot, sessionId);
+      const dirStat = lstatSync(sessionDir);
+      if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) return;
+
+      const mimeByExt: Record<string, string> = {
+        '.png': 'image/png',
+        '.jpg': 'image/jpeg',
+        '.jpeg': 'image/jpeg',
+        '.webp': 'image/webp',
+      };
+      let newest: { filePath: string; mime: string; mtimeMs: number } | null = null;
+      for (const name of readdirSync(sessionDir)) {
+        const ext = path.extname(name).toLowerCase();
+        const mime = mimeByExt[ext];
+        if (!mime) continue;
+        const full = path.join(sessionDir, name);
+        const st = lstatSync(full);
+        if (!st.isFile() || st.isSymbolicLink() || st.size > 16 * 1024 * 1024) continue;
+        if (!newest || st.mtimeMs > newest.mtimeMs) {
+          newest = { filePath: full, mime, mtimeMs: st.mtimeMs };
+        }
+      }
+      if (!newest || this.#shuttingDown || this.store.getState().sessionId !== sessionId) return;
+      const bytes = await readFile(newest.filePath);
+      const blobId = this.session.blob(bytes, newest.mime);
+      if (this.store.transcript.setToolImageBlobId(toolCallId, blobId)) {
+        this.scheduler.renderNow();
+      }
+    } catch {
+      // Optional image preview attachment fails silently
+    }
+  }
+
   async #startNewSession(): Promise<void> {
+    this.#pendingRewindContext = null;
+    this.#lastRetryNoticeKey = null;
     const client = this.#acpClient;
     const state = this.store.getState();
     if (state.connectionStatus === 'initializing') {
@@ -8965,6 +9245,20 @@ export class AppController {
     ) {
       await this.#applyOrchestratorRoleThoughtLevel('planner', level, silent);
       return;
+    }
+
+    // Track 2 fallback (#11): account without separate thought_level option advertising effort-suffixed model IDs
+    if (!state.controls.supportsThoughtLevel && state.controls.currentModelId) {
+      const advertisedIds = state.controls.availableModels.map(m => m.value);
+      const baseId = state.controls.currentModelId.replace(
+        /-(?:minimal|low|medium|high|xhigh|max)$/i,
+        '',
+      );
+      const candidate = resolveAgyModelValue(baseId, level, advertisedIds, false);
+      if (candidate !== state.controls.currentModelId && advertisedIds.includes(candidate)) {
+        await this.#applyModelQuery(candidate);
+        return;
+      }
     }
 
     const resolved = resolveThoughtLevel(level, [...state.configOptions]);
@@ -9819,6 +10113,25 @@ export class AppController {
     }
     this.#backgroundQuotaInFlight = true;
     try {
+      if (this.#acpClient?.supportsQuotaStatus && this.#isAcpClientLive(this.#acpClient)) {
+        const acpStatus = await this.#acpClient.queryQuotaStatus().catch(() => null);
+        if (acpStatus) {
+          const snap = convertAcpQuotaStatusToSnapshot(acpStatus, this.#now());
+          if (snap && !this.#shuttingDown) {
+            this.#backgroundQuotaFetchedAt = this.#now();
+            this.store.setUsageQuota(snap);
+            this.scheduler.renderNow();
+            return;
+          }
+        }
+      }
+      if (
+        !force &&
+        this.#acpClient?.agentInfo?.version &&
+        !supportsAgyUsageJson(this.#acpClient.agentInfo.version)
+      ) {
+        return;
+      }
       const res = await fetchUsageQuota(this.#resolveAgyBin(), {
         execCommand: this.#ecosystemRunner,
         cwd: state.cwd,
@@ -10101,9 +10414,15 @@ export class AppController {
     todoProviderOverride?: TodoProvider
   ): {
     mcpServers: McpServerConfig[];
+    additionalDirectories?: readonly string[];
     _meta?: Record<string, unknown>;
     todoProvider: TodoProvider;
   } {
+    const additionalDirs = client.supportsAdditionalDirectories
+      ? this.#resolveUsableAdditionalDirs(this.store.getState().cwd)
+      : [];
+    const extraDirProp =
+      additionalDirs.length > 0 ? { additionalDirectories: additionalDirs } : {};
     const nonMcpProvider: TodoProvider =
       todoProviderOverride && todoProviderOverride !== 'mcp'
         ? todoProviderOverride
@@ -10113,17 +10432,18 @@ export class AppController {
             ? 'native'
             : 'off';
     if (todoProviderOverride && todoProviderOverride !== 'mcp') {
-      return { mcpServers: [], todoProvider: todoProviderOverride };
+      return { mcpServers: [], ...extraDirProp, todoProvider: todoProviderOverride };
     }
     if (this.#shuttingDown || epoch !== this.#lifecycle.epoch || !this.#isAcpClientLive(client)) {
-      return { mcpServers: [], todoProvider: nonMcpProvider };
+      return { mcpServers: [], ...extraDirProp, todoProvider: nonMcpProvider };
     }
     const server = this.#ensureTodoServer(todoProviderOverride === 'mcp');
     if (!server) {
-      return { mcpServers: [], todoProvider: nonMcpProvider };
+      return { mcpServers: [], ...extraDirProp, todoProvider: nonMcpProvider };
     }
     return {
       mcpServers: [server.openSessionRoute(epoch)],
+      ...extraDirProp,
       _meta: {
         antigravity: {
           eagerMcpServers: [OMA_TODO_MCP_SERVER_NAME],
@@ -11069,7 +11389,17 @@ export class AppController {
         ) {
           return;
         }
+        this.osc.setStatusMeta({
+          model: state.controls.currentModelName ?? state.controls.currentModelId ?? undefined,
+          tokens: state.usage?.used,
+        });
         this.osc.setReopenAnchor(anchorFile);
+        this.osc.setTernAcpSession(expectedSid);
+        this.osc.setOsc7577Resume(
+          expectedSid,
+          state.cwd,
+          this.#env?.OSC7577_TOKEN ?? process.env.OSC7577_TOKEN,
+        );
       } catch {
         // Anchor persistence errors must not interrupt interactive conversation
       }
@@ -11356,6 +11686,7 @@ export class AppController {
 
   #bindSessionMetrics(sessionId: string | null, autoSync = true): void {
     this.#metricsTracker.setSession(sessionId);
+    this.#subagentWatcher.setParentSessionId(sessionId);
     this.#lastTpsStoreFlushAt = 0;
     this.#pendingLiveTurnTelemetry = null;
     this.store.setSessionMetrics(null);
@@ -11380,14 +11711,36 @@ export class AppController {
         ? usage.inputTokens
         : undefined;
     const rawCache =
-      typeof raw['cachedInputTokens'] === 'number'
-        ? raw['cachedInputTokens']
-        : typeof raw['cacheReadTokens'] === 'number'
-          ? raw['cacheReadTokens']
-          : undefined;
+      typeof raw['cachedReadTokens'] === 'number'
+        ? raw['cachedReadTokens']
+        : typeof raw['cachedInputTokens'] === 'number'
+          ? raw['cachedInputTokens']
+          : typeof raw['cacheReadTokens'] === 'number'
+            ? raw['cacheReadTokens']
+            : undefined;
     const authoritativeCacheReadTokens =
       rawCache !== undefined && Number.isFinite(rawCache) && rawCache >= 0
         ? rawCache
+        : undefined;
+    const rawCacheWrite =
+      typeof raw['cachedWriteTokens'] === 'number'
+        ? raw['cachedWriteTokens']
+        : typeof raw['cacheCreationInputTokens'] === 'number'
+          ? raw['cacheCreationInputTokens']
+          : undefined;
+    const authoritativeCacheWriteTokens =
+      rawCacheWrite !== undefined && Number.isFinite(rawCacheWrite) && rawCacheWrite >= 0
+        ? rawCacheWrite
+        : undefined;
+    const rawThought =
+      typeof raw['thoughtTokens'] === 'number'
+        ? raw['thoughtTokens']
+        : typeof raw['reasoningOutputTokens'] === 'number'
+          ? raw['reasoningOutputTokens']
+          : undefined;
+    const authoritativeThoughtTokens =
+      rawThought !== undefined && Number.isFinite(rawThought) && rawThought >= 0
+        ? rawThought
         : undefined;
 
     let costUsd: number | undefined;
@@ -11416,6 +11769,8 @@ export class AppController {
       authoritativeOutputTokens === undefined &&
       authoritativeInputTokens === undefined &&
       authoritativeCacheReadTokens === undefined &&
+      authoritativeCacheWriteTokens === undefined &&
+      authoritativeThoughtTokens === undefined &&
       costUsd === undefined
     ) {
       return undefined;
@@ -11425,6 +11780,8 @@ export class AppController {
       ...(authoritativeOutputTokens !== undefined ? { authoritativeOutputTokens } : {}),
       ...(authoritativeInputTokens !== undefined ? { authoritativeInputTokens } : {}),
       ...(authoritativeCacheReadTokens !== undefined ? { authoritativeCacheReadTokens } : {}),
+      ...(authoritativeCacheWriteTokens !== undefined ? { authoritativeCacheWriteTokens } : {}),
+      ...(authoritativeThoughtTokens !== undefined ? { authoritativeThoughtTokens } : {}),
       ...(costUsd !== undefined ? { costUsd } : {}),
     };
   }

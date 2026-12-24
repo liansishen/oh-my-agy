@@ -37,7 +37,9 @@ export type BuiltinCommandId =
   | 'git'
   | 'todo'
   | 'rename'
-  | 'artifact';
+  | 'artifact'
+  | 'fork'
+  | 'rewind';
 
 export interface AcpAvailableCommandLike {
   readonly name: string;
@@ -427,6 +429,28 @@ export const EXTRA_BUILTIN_COMMANDS: readonly SlashCommandDef[] = [
     takesArgs: true,
     autoExecuteOnEnter: true,
     builtinId: 'artifact',
+  },
+  {
+    name: 'fork',
+    aliases: [],
+    description: 'Fork conversation from turn [n] (default: latest completed turn)',
+    source: 'oma',
+    icon: 'branch',
+    argHint: '[turn]',
+    takesArgs: true,
+    autoExecuteOnEnter: true,
+    builtinId: 'fork',
+  },
+  {
+    name: 'rewind',
+    aliases: [],
+    description: 'Rewind to prompt [n] and restore it in the composer to edit and resend',
+    source: 'oma',
+    icon: 'undo',
+    argHint: '[turn]',
+    takesArgs: true,
+    autoExecuteOnEnter: true,
+    builtinId: 'rewind',
   },
 ];
 
