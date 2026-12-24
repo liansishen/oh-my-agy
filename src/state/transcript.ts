@@ -215,6 +215,7 @@ export interface ToolDiffItem {
   readonly oldText?: string | null;
   readonly newText?: string;
   readonly patchText?: string;
+  readonly isSnippet?: boolean;
 }
 
 export type TspToolTargetKind = 'command' | 'path' | 'pattern' | 'query' | 'text';
@@ -780,6 +781,58 @@ export function unwrapCallMcpToolFields(
   };
 }
 
+export function extractWriteContentFromInput(
+  rawInput: unknown,
+  args?: Readonly<Record<string, unknown>>,
+): string | undefined {
+  const rec = parseToolInputRecord(rawInput) ?? (args ? asRecord(args) : null);
+  if (!rec) return undefined;
+  for (const key of ['Content', 'content', 'CodeContent']) {
+    const val = rec[key];
+    if (typeof val === 'string') return val;
+  }
+  return undefined;
+}
+
+export function buildSnippetDiffsFromEditInput(
+  tool: Pick<ToolCallItem, 'rawInput' | 'args' | 'target'>,
+): ToolDiffItem[] {
+  const rec = parseToolInputRecord(tool.rawInput) ?? (tool.args ? asRecord(tool.args) : null);
+  if (!rec) return [];
+  const filePath =
+    firstStringField(rec, ['Path', 'TargetFile', 'file_path', 'path']) ??
+    tool.target?.trim() ??
+    '';
+
+  const makeItem = (entry: Record<string, unknown>): ToolDiffItem | null => {
+    const oldVal = entry['Target'] ?? entry['TargetContent'] ?? entry['old_string'];
+    const newVal = entry['Replacement'] ?? entry['ReplacementContent'] ?? entry['new_string'];
+    if (typeof oldVal !== 'string' || typeof newVal !== 'string') return null;
+    if (oldVal === newVal) return null;
+    return {
+      path: filePath,
+      oldText: oldVal,
+      newText: newVal,
+      isSnippet: true,
+    };
+  };
+
+  const editsRaw = rec['Edits'] ?? rec['edits'] ?? rec['ReplacementChunks'];
+  if (Array.isArray(editsRaw)) {
+    const out: ToolDiffItem[] = [];
+    for (const item of editsRaw) {
+      const entry = asRecord(item);
+      if (!entry) continue;
+      const diff = makeItem(entry);
+      if (diff) out.push(diff);
+    }
+    return out;
+  }
+
+  const single = makeItem(rec);
+  return single ? [single] : [];
+}
+
 export function mapToolDisplayMeta(
   kind?: string,
   rawName?: string,
@@ -793,6 +846,9 @@ export function mapToolDisplayMeta(
   const baseName = n?.replace(/^default_api:/, '');
   if (baseName === 'invoke_subagent' || baseName === 'subagent') {
     return { displayName: 'task', targetKind: 'text' };
+  }
+  if (baseName === 'write_file' || baseName === 'write_to_file' || baseName === 'write') {
+    return { displayName: 'write', targetKind: 'path' };
   }
   if (baseName === 'manage_task') {
     return { displayName: 'proc', targetKind: 'text' };

@@ -23,9 +23,11 @@ import {
   getTranscriptPath,
   parseTranscriptTimestampMs,
   readFileSlice,
+  readHistoricalTranscriptLines,
   stripQuotedArgString,
   type TranscriptPathOptions,
 } from './session_metrics';
+import { TranscriptStore, type TranscriptTurn } from './transcript';
 
 export function stripAnsiSequences(text: string): string {
   return text.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '');
@@ -254,7 +256,7 @@ function formatCompactMediaTime(ms: number): string {
   return `${mins}:${String(secs).padStart(2, '0')}`;
 }
 
-function formatMultimodalReadDetail(args: Record<string, unknown> | null): string | undefined {
+export function formatMultimodalReadDetail(args: Record<string, unknown> | null): string | undefined {
   if (!args) return undefined;
 
   const docOpts = getNestedRecord(args, ['DocumentOptions', 'documentOptions', 'document_options']);
@@ -1414,4 +1416,140 @@ export class SubagentActivityWatcher {
     state.tailLines = nextLines;
     return true;
   }
+}
+
+const SUBAGENT_USER_REQUEST_RE = /<USER_REQUEST>\n?([\s\S]*?)\n?<\/USER_REQUEST>/;
+
+/**
+ * Load a child conversation's full transcript (`transcript_full.jsonl`, rolled chunks,
+ * or compact `transcript.jsonl`) and replay it into `TranscriptTurn[]` for in-place
+ * read-only subagent viewing (aligned with Tern `view/transcript.rs`).
+ */
+export function loadSubagentTranscriptTurns(
+  conversationId: string,
+  pathOpts?: TranscriptPathOptions,
+): TranscriptTurn[] {
+  const lines = readHistoricalTranscriptLines(conversationId, pathOpts);
+  if (lines.length === 0) return [];
+
+  const store = new TranscriptStore();
+  let turnOpen = false;
+  let pendingCallIds: string[] = [];
+  let syntheticSeq = 0;
+
+  const ensureTurn = (): void => {
+    if (!turnOpen) {
+      store.beginUserTurn('Subagent session');
+      turnOpen = true;
+    }
+  };
+
+  for (const parsed of lines) {
+    if (!isPlainObject(parsed)) continue;
+
+    const type = typeof parsed['type'] === 'string' ? parsed['type'].toUpperCase() : '';
+    const status = typeof parsed['status'] === 'string' ? parsed['status'].toUpperCase() : 'DONE';
+    const stepIndex =
+      typeof parsed['step_index'] === 'number' && Number.isFinite(parsed['step_index'])
+        ? parsed['step_index']
+        : ++syntheticSeq;
+
+    if (type === 'USER_INPUT' || type === 'SYSTEM_MESSAGE') {
+      if (turnOpen) {
+        store.finishActiveTurn('end_turn', 'done');
+        turnOpen = false;
+        pendingCallIds = [];
+      }
+      const rawContent =
+        typeof parsed['content'] === 'string'
+          ? parsed['content']
+          : typeof parsed['message'] === 'string'
+            ? parsed['message']
+            : '';
+      const reqMatch = SUBAGENT_USER_REQUEST_RE.exec(rawContent);
+      const userText = (reqMatch ? reqMatch[1]! : rawContent).trim() || (type === 'SYSTEM_MESSAGE' ? '[system message]' : '');
+      if (userText) {
+        store.beginUserTurn(userText);
+        turnOpen = true;
+      }
+      continue;
+    }
+
+    if (type === 'PLANNER_RESPONSE') {
+      ensureTurn();
+      const thinking = typeof parsed['thinking'] === 'string' ? parsed['thinking'] : '';
+      if (thinking.trim().length > 0) {
+        store.applySessionUpdate({
+          sessionUpdate: 'agent_thought_chunk',
+          content: { type: 'text', text: thinking },
+        });
+      }
+      const content = typeof parsed['content'] === 'string' ? parsed['content'] : '';
+      if (content.length > 0) {
+        store.applySessionUpdate({
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: content },
+        });
+      }
+      const calls = Array.isArray(parsed['tool_calls'])
+        ? parsed['tool_calls']
+        : Array.isArray(parsed['toolCalls'])
+          ? parsed['toolCalls']
+          : [];
+      pendingCallIds = [];
+      calls.forEach((rawCall, idx) => {
+        if (!isPlainObject(rawCall)) return;
+        const callId =
+          typeof rawCall['id'] === 'string' && rawCall['id'].trim().length > 0
+            ? rawCall['id'].trim()
+            : `sub-${stepIndex}-${idx}`;
+        const name =
+          typeof rawCall['name'] === 'string' && rawCall['name'].trim().length > 0
+            ? rawCall['name'].trim()
+            : 'tool';
+        const args = parseArgsRecord(rawCall['args'] ?? rawCall['arguments']) ?? undefined;
+        store.applySessionUpdate({
+          sessionUpdate: 'tool_call',
+          toolCallId: callId,
+          name,
+          title: name,
+          status: 'in_progress',
+          ...(args ? { rawInput: args } : {}),
+        });
+        pendingCallIds.push(callId);
+      });
+      continue;
+    }
+
+    if (type === 'GENERIC') {
+      ensureTurn();
+      const callId = pendingCallIds.shift();
+      const output =
+        typeof parsed['output'] === 'string'
+          ? parsed['output']
+          : typeof parsed['content'] === 'string'
+            ? parsed['content']
+            : '';
+      const isFailed =
+        status === 'ERROR' || status === 'INVALID' || status === 'CANCELED' || status === 'INTERRUPTED';
+      if (callId) {
+        store.applySessionUpdate({
+          sessionUpdate: 'tool_call_update',
+          toolCallId: callId,
+          status: isFailed ? 'failed' : 'completed',
+          ...(output ? { rawOutput: { output } } : {}),
+        });
+      } else if (output.trim().length > 0) {
+        store.applySessionUpdate({
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: output },
+        });
+      }
+    }
+  }
+
+  if (turnOpen) {
+    store.finishActiveTurn('end_turn', 'done');
+  }
+  return [...store.turns];
 }

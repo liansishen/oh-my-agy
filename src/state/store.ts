@@ -51,7 +51,7 @@ import {
   type AgyOrchestratorSettings,
   type AgyUsageIndicator,
 } from '../config/agy_settings';
-import type { QueuedMessageBehavior, ToolDisplayMode } from '../config/config';
+import type { QueuedMessageBehavior, TodoProvider, ToolDisplayMode } from '../config/config';
 import {
   normalizeLocalePreference,
   resolveLocale,
@@ -91,6 +91,7 @@ import {
   type AttachmentItem,
   type ContextBreakdown,
   type PreviewMessageSummary,
+  type TranscriptTurn,
   type TranscriptUpdateOutcome,
 } from './transcript';
 import { sameJobLines, type JobLineItem } from './job_lines';
@@ -508,6 +509,17 @@ export interface SessionSnapshotInput {
   readonly tier?: TierInfo;
 }
 
+export interface FocusedSubagentState {
+  readonly ref: string;
+  readonly name: string;
+  readonly conversationId: string;
+  readonly status: SubagentViewerDetail['status'];
+  readonly model?: string;
+  readonly agentType?: string;
+  readonly task?: string;
+  readonly turns: readonly TranscriptTurn[];
+}
+
 export interface AppState {
   readonly connectionStatus: ConnectionStatus;
   readonly isReady: boolean;
@@ -564,6 +576,8 @@ export interface AppState {
   readonly jobLines: readonly JobLineItem[];
   readonly tapeOpen: boolean;
   readonly tapeView: TapeView | null;
+  readonly focusedSubagent: FocusedSubagentState | null;
+  readonly activeTodoProvider?: TodoProvider;
   readonly welcomeLogoBlobId?: string;
   /** Pixel bee SVG blob IDs for HUD pill, swarm animation, and member cards. */
   readonly beeHudBlobId?: string;
@@ -759,6 +773,8 @@ export class AppStore {
   private _jobLines: readonly JobLineItem[] = [];
   private _tapeOpen = false;
   private _tapeView: TapeView | null = null;
+  private _focusedSubagent: FocusedSubagentState | null = null;
+  private _activeTodoProvider: TodoProvider | undefined;
   private _welcomeLogoBlobId: string | undefined;
   private _beeHudBlobId: string | undefined;
   private _beeActiveBlobId: string | undefined;
@@ -1052,6 +1068,17 @@ export class AppStore {
       return;
     }
     this._traySnapshot = snapshot;
+    this.emit();
+  }
+
+  setFocusedSubagent(focused: FocusedSubagentState | null): void {
+    this._focusedSubagent = focused;
+    this.emit();
+  }
+
+  setActiveTodoProvider(provider: TodoProvider): void {
+    if (this._activeTodoProvider === provider) return;
+    this._activeTodoProvider = provider;
     this.emit();
   }
 
@@ -1445,6 +1472,8 @@ export class AppStore {
       jobLines: this._jobLines,
       tapeOpen: this._tapeOpen,
       tapeView: this._tapeView,
+      focusedSubagent: this._focusedSubagent,
+      ...(this._activeTodoProvider !== undefined ? { activeTodoProvider: this._activeTodoProvider } : {}),
       ...(this._welcomeLogoBlobId ? { welcomeLogoBlobId: this._welcomeLogoBlobId } : {}),
       ...(this._beeHudBlobId ? { beeHudBlobId: this._beeHudBlobId } : {}),
       ...(this._beeActiveBlobId ? { beeActiveBlobId: this._beeActiveBlobId } : {}),
@@ -1634,6 +1663,7 @@ export class AppStore {
     this._sessionId = snapshot.sessionId;
     if (switchedSession) {
       this._planReview = null;
+      this._focusedSubagent = null;
     }
     if (this._sessionPhase === 'none') {
       this._sessionPhase = 'ready';
