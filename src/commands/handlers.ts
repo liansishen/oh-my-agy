@@ -34,6 +34,7 @@ export type CommandAction =
   | { readonly type: 'open_swarm_board'; readonly query?: string }
   | { readonly type: 'open_settings'; readonly page?: SettingsPageId }
   | { readonly type: 'open_status' }
+  | { readonly type: 'open_session_info' }
   | { readonly type: 'open_context' }
   | { readonly type: 'open_usage' }
   | { readonly type: 'open_jobs' }
@@ -87,6 +88,7 @@ export interface CommandActionExecutor {
   openSwarmBoard?(query: string): void | Promise<void>;
   openSettings?(page?: SettingsPageId): void | Promise<void>;
   openStatus?(): void | Promise<void>;
+  openSessionInfo?(): void | Promise<void>;
   openContext?(): void | Promise<void>;
   openUsage?(): void | Promise<void>;
   openJobs?(): void | Promise<void>;
@@ -402,6 +404,8 @@ function buildBuiltinAction(
       return { type: 'open_settings', page: 'permissions' };
     case 'status':
       return { type: 'open_status' };
+    case 'info':
+      return { type: 'open_session_info' };
     case 'context':
       return { type: 'open_context' };
     case 'usage':
@@ -489,6 +493,9 @@ export async function executeCommandAction(
       return;
     case 'open_status':
       await executor.openStatus?.();
+      return;
+    case 'open_session_info':
+      await executor.openSessionInfo?.();
       return;
     case 'open_context':
       await executor.openContext?.();

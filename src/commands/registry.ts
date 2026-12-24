@@ -23,6 +23,7 @@ export type BuiltinCommandId =
   | 'board'
   | 'settings'
   | 'status'
+  | 'info'
   | 'mcp'
   | 'plugins'
   | 'skills'
@@ -239,6 +240,16 @@ export const EXTRA_BUILTIN_COMMANDS: readonly SlashCommandDef[] = [
     takesArgs: false,
     autoExecuteOnEnter: true,
     builtinId: 'status',
+  },
+  {
+    name: 'info',
+    aliases: ['session-info'],
+    description: 'Show session metadata, tokens & host capabilities',
+    source: 'oma',
+    icon: 'info',
+    takesArgs: false,
+    autoExecuteOnEnter: true,
+    builtinId: 'info',
   },
   {
     name: 'context',

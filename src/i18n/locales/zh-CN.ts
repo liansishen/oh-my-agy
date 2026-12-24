@@ -50,6 +50,7 @@ export const ZH_CN_MESSAGES: TranslationMessages = {
   'cmd.quit': '清除恢复锚点并安全退出 oma',
   'cmd.settings': '打开交互式设置面板',
   'cmd.status': '显示连接、账号套餐、模型与会话状态',
+  'cmd.info': '显示会话元数据、Token 与宿主能力',
   'cmd.context': '检查上下文窗口占用与 Token 分布明细',
   'cmd.usage': '查看订阅套餐与模型配额使用详情',
   'cmd.mcp': '管理 MCP 服务器（列出、启用、禁用）',

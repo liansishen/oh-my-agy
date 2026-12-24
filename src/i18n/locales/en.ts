@@ -48,6 +48,7 @@ export const EN_MESSAGES = {
   'cmd.quit': 'Clear reopen anchor and exit oma cleanly',
   'cmd.settings': 'Open interactive settings panel',
   'cmd.status': 'Show connection, account tier, model & session status',
+  'cmd.info': 'Show session metadata, tokens & host capabilities',
   'cmd.context': 'Inspect context window usage and token breakdown',
   'cmd.usage': 'Show subscription tier & session usage summary',
   'cmd.mcp': 'Manage MCP servers (list, enable, disable)',
