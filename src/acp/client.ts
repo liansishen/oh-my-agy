@@ -14,10 +14,15 @@ import { sameDir } from "./path.ts";
 import {
   AcpRpcError,
   JSON_RPC_ERROR,
+  buildAirForkMeta,
   extractSessionTier,
+  parseAcpQuotaStatus,
+  parseSteerOutcome,
   type AcpIncomingRequest,
+  type AcpQuotaStatus,
   type AntigravityTierInfo,
   type AuthLogoutResult,
+  type ContentBlock,
   type ImplementationInfo,
   type InitializeParams,
   type InitializeResult,
@@ -45,6 +50,7 @@ import {
   type SessionSetModelResult,
   type SessionSummary,
   type SessionUpdateParams,
+  type SteerOutcome,
 } from "./protocol.ts";
 
 // ---------------------------------------------------------------------------
@@ -362,11 +368,37 @@ export class AcpClient {
 
   /** 服务端 initialize 响应中是否声明支持额外工作区目录能力（agy 1.6.0+） */
   get supportsAdditionalDirectories(): boolean {
+    const caps = this.lastInitializeResult?.agentCapabilities;
     const sessionCaps = this.getSessionCapabilitiesRecord();
     const cap =
       sessionCaps?.["additionalDirectories"] ??
-      sessionCaps?.["additional_directories"];
+      sessionCaps?.["additional_directories"] ??
+      caps?.additionalDirectories ??
+      caps?._meta?.["additionalDirectories"];
     return cap !== undefined && cap !== false;
+  }
+
+  /** 服务端 initialize 响应中是否声明支持显式 `session/steer` RPC */
+  get supportsSteering(): boolean {
+    const initMeta = this.lastInitializeResult?._meta;
+    const capMeta = this.lastInitializeResult?.agentCapabilities?._meta;
+    const fromInit = initMeta?.["steering"];
+    const fromCap = capMeta?.["steering"];
+    const check = (val: unknown): boolean =>
+      Boolean(val && typeof val === "object" && (val as Record<string, unknown>)["supported"] === true);
+    return check(fromInit) || check(fromCap);
+  }
+
+  /** Tern `ext::prompt_steering`: Antigravity ACP Server accepts mid-turn `session/prompt` steering. */
+  get supportsPromptSteering(): boolean {
+    return this.agentInfo?.name === "Antigravity ACP Server";
+  }
+
+  /** 服务端 initialize 响应中是否声明支持 `quota/status` 查询 */
+  get supportsQuotaStatus(): boolean {
+    const meta = this.lastInitializeResult?.agentCapabilities?._meta;
+    const quota = meta?.["quota"];
+    return quota !== undefined && quota !== false;
   }
 
   /** 服务端 initialize 响应中是否声明支持 `autoReview` 元数据（agy 1.5.25+） */
@@ -431,7 +463,14 @@ export class AcpClient {
 
     const child = spawnFn(cmd, {
       cwd: this.options.cwd,
-      env: this.options.env,
+      env: {
+        ...process.env,
+        ...this.options.env,
+        AGY_CLI_DISABLE_AUTO_UPDATE:
+          this.options.env?.AGY_CLI_DISABLE_AUTO_UPDATE ??
+          process.env.AGY_CLI_DISABLE_AUTO_UPDATE ??
+          "1",
+      },
     });
     this.proc = child;
 
@@ -607,11 +646,17 @@ export class AcpClient {
   async newSession(params: {
     cwd: string;
     mcpServers?: McpServerConfig[];
+    additionalDirectories?: readonly string[];
     _meta?: Record<string, unknown>;
   }): Promise<SessionNewResult> {
+    const includeDirs =
+      this.supportsAdditionalDirectories &&
+      params.additionalDirectories &&
+      params.additionalDirectories.length > 0;
     const res = await this.request<SessionNewResult>("session/new", {
       cwd: params.cwd,
       mcpServers: params.mcpServers ?? [],
+      ...(includeDirs ? { additionalDirectories: params.additionalDirectories } : {}),
       ...(params._meta ? { _meta: params._meta } : {}),
     });
     if (res?.sessionId) {
@@ -698,12 +743,18 @@ export class AcpClient {
     sessionId: string;
     cwd: string;
     mcpServers?: McpServerConfig[];
+    additionalDirectories?: readonly string[];
     _meta?: Record<string, unknown>;
   }): Promise<SessionLoadResult & { sessionId: string }> {
+    const includeDirs =
+      this.supportsAdditionalDirectories &&
+      params.additionalDirectories &&
+      params.additionalDirectories.length > 0;
     const res = await this.request<SessionLoadResult>("session/load", {
       sessionId: params.sessionId,
       cwd: params.cwd,
       mcpServers: params.mcpServers ?? [],
+      ...(includeDirs ? { additionalDirectories: params.additionalDirectories } : {}),
       ...(params._meta ? { _meta: params._meta } : {}),
     });
     const sessionId = res?.sessionId ?? params.sessionId;
@@ -719,12 +770,18 @@ export class AcpClient {
     sessionId: string;
     cwd: string;
     mcpServers?: McpServerConfig[];
+    additionalDirectories?: readonly string[];
     _meta?: Record<string, unknown>;
   }): Promise<SessionResumeResult & { sessionId: string }> {
+    const includeDirs =
+      this.supportsAdditionalDirectories &&
+      params.additionalDirectories &&
+      params.additionalDirectories.length > 0;
     const res = await this.request<SessionResumeResult>("session/resume", {
       sessionId: params.sessionId,
       cwd: params.cwd,
       mcpServers: params.mcpServers ?? [],
+      ...(includeDirs ? { additionalDirectories: params.additionalDirectories } : {}),
       ...(params._meta ? { _meta: params._meta } : {}),
     });
     const sessionId = res?.sessionId ?? params.sessionId;
@@ -740,12 +797,20 @@ export class AcpClient {
     sessionId: string;
     cwd: string;
     mcpServers?: McpServerConfig[];
+    additionalDirectories?: readonly string[];
     messageId?: string;
+    messageFingerprint?: string;
+    messageOccurrence?: number;
     _meta?: Record<string, unknown>;
   }): Promise<SessionForkResult> {
     const trimmedMessageId = params.messageId?.trim();
     let meta = params._meta ? { ...params._meta } : undefined;
     if (trimmedMessageId) {
+      const airMeta = buildAirForkMeta(
+        trimmedMessageId,
+        params.messageFingerprint,
+        params.messageOccurrence,
+      );
       const baseMeta = meta ?? {};
       const existingJetbrains =
         baseMeta["jetbrains"] && typeof baseMeta["jetbrains"] === "object"
@@ -767,16 +832,21 @@ export class AcpClient {
             ...existingAir,
             fork: {
               ...existingFork,
-              messageId: trimmedMessageId,
+              ...airMeta.jetbrains?.air?.fork,
             },
           },
         },
       };
     }
+    const includeDirs =
+      this.supportsAdditionalDirectories &&
+      params.additionalDirectories &&
+      params.additionalDirectories.length > 0;
     const res = await this.request<SessionForkResult>("session/fork", {
       sessionId: params.sessionId,
       cwd: params.cwd,
       mcpServers: params.mcpServers ?? [],
+      ...(includeDirs ? { additionalDirectories: params.additionalDirectories } : {}),
       ...(meta ? { _meta: meta } : {}),
     });
     if (res?.sessionId) {
@@ -791,6 +861,35 @@ export class AcpClient {
 
   async prompt(params: SessionPromptParams): Promise<SessionPromptResult> {
     return this.request<SessionPromptResult>("session/prompt", params);
+  }
+
+  /**
+   * Steer an active turn: uses explicit `session/steer` when supported, or
+   * mid-turn `session/prompt` when connected to `Antigravity ACP Server`.
+   */
+  async steerSession(
+    sessionId: string,
+    prompt: readonly ContentBlock[],
+  ): Promise<{ readonly outcome: SteerOutcome | null; readonly via: "steer" | "prompt" }> {
+    if (this.supportsSteering) {
+      const res = await this.request<unknown>("session/steer", {
+        sessionId,
+        prompt: [...prompt],
+        _meta: { steering: { idleBehavior: "promptRequired" } },
+      });
+      return { outcome: parseSteerOutcome(res), via: "steer" };
+    }
+    if (this.supportsPromptSteering) {
+      await this.prompt({ sessionId, prompt: [...prompt] });
+      return { outcome: "injected", via: "prompt" };
+    }
+    return { outcome: "promptRequired", via: "steer" };
+  }
+
+  /** Query structured quota snapshot via ACP `quota/status` when supported. */
+  async queryQuotaStatus(): Promise<AcpQuotaStatus | null> {
+    const res = await this.request<unknown>("quota/status", {});
+    return parseAcpQuotaStatus(res);
   }
 
   /** 发送 session/cancel 通知中断当前 Turn */

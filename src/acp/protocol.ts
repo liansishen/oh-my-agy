@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 /**
  * ACP (Agent Client Protocol) JSON-RPC 2.0 完整类型定义与状态映射辅助函数。
  * 严格对齐 docs/DESIGN.md 4.2.2、4.2.3 及 agy 1.5.13 实测报文 Schema。
@@ -244,6 +246,7 @@ export interface AgentCapabilitiesMeta {
 
 export interface AgentCapabilities {
   loadSession?: boolean;
+  additionalDirectories?: boolean;
   promptCapabilities?: PromptCapabilities;
   mcpCapabilities?: McpCapabilities;
   sessionCapabilities?: SessionCapabilities;
@@ -580,6 +583,7 @@ export interface SessionStateResult {
 export interface SessionNewParams {
   cwd: string;
   mcpServers: McpServerConfig[];
+  additionalDirectories?: readonly string[];
   _meta?: Record<string, unknown>;
 }
 
@@ -609,6 +613,7 @@ export interface SessionLoadParams {
   sessionId: string;
   cwd: string;
   mcpServers: McpServerConfig[];
+  additionalDirectories?: readonly string[];
   _meta?: Record<string, unknown>;
 }
 
@@ -624,6 +629,7 @@ export interface SessionResumeParams {
   sessionId: string;
   cwd: string;
   mcpServers: McpServerConfig[];
+  additionalDirectories?: readonly string[];
   _meta?: Record<string, unknown>;
 }
 
@@ -633,7 +639,10 @@ export interface SessionForkMeta {
   jetbrains?: {
     air?: {
       fork?: {
+        version?: number;
         messageId?: string;
+        messageFingerprint?: string;
+        messageOccurrence?: number;
       };
       [key: string]: unknown;
     };
@@ -646,7 +655,121 @@ export interface SessionForkParams {
   sessionId: string;
   cwd: string;
   mcpServers?: McpServerConfig[];
+  additionalDirectories?: readonly string[];
   _meta?: SessionForkMeta;
+}
+
+/** Tern `ext::fingerprint`: `sha256:<hex>` of the assistant message text. */
+export function computeForkFingerprint(text: string): string {
+  return `sha256:${createHash("sha256").update(text, "utf8").digest("hex")}`;
+}
+
+/** Tern `ext::fork_meta`: AIR v1 fork point metadata. */
+export function buildAirForkMeta(
+  messageId: string,
+  fingerprint?: string,
+  occurrence?: number,
+): SessionForkMeta {
+  const fork: {
+    version: number;
+    messageId: string;
+    messageFingerprint?: string;
+    messageOccurrence?: number;
+  } = {
+    version: 1,
+    messageId,
+  };
+  if (fingerprint) {
+    fork.messageFingerprint = fingerprint;
+  }
+  if (occurrence !== undefined && Number.isInteger(occurrence) && occurrence >= 1) {
+    fork.messageOccurrence = occurrence;
+  }
+  return {
+    jetbrains: {
+      air: {
+        fork,
+      },
+    },
+  };
+}
+
+export type SteerOutcome =
+  | "injected"
+  | "promptRequired"
+  | "startedNewTurn"
+  | "failed";
+
+export function parseSteerOutcome(raw: unknown): SteerOutcome | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const outcome = (raw as Record<string, unknown>)["outcome"];
+  if (
+    outcome === "injected" ||
+    outcome === "promptRequired" ||
+    outcome === "startedNewTurn" ||
+    outcome === "failed"
+  ) {
+    return outcome;
+  }
+  return null;
+}
+
+export interface AcpQuotaMeter {
+  readonly meterId?: string;
+  readonly label?: string;
+  readonly usedPercent?: number;
+  readonly window?: string;
+  readonly resetsAt?: string | number;
+  readonly status?: string;
+}
+
+export interface AcpQuotaPool {
+  readonly poolId?: string;
+  readonly label?: string;
+  readonly state?: string;
+  readonly meters: readonly AcpQuotaMeter[];
+}
+
+export interface AcpQuotaStatus {
+  readonly pools: readonly AcpQuotaPool[];
+}
+
+export function parseAcpQuotaStatus(raw: unknown): AcpQuotaStatus | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const rawPools = (raw as Record<string, unknown>)["pools"];
+  if (!Array.isArray(rawPools)) return null;
+  const pools: AcpQuotaPool[] = [];
+  for (const item of rawPools) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    const rawMeters = Array.isArray(rec["meters"]) ? rec["meters"] : [];
+    const meters: AcpQuotaMeter[] = [];
+    for (const m of rawMeters) {
+      if (!m || typeof m !== "object" || Array.isArray(m)) continue;
+      const mr = m as Record<string, unknown>;
+      const usedPercent =
+        typeof mr["usedPercent"] === "number" && Number.isFinite(mr["usedPercent"])
+          ? mr["usedPercent"]
+          : undefined;
+      meters.push({
+        ...(typeof mr["meterId"] === "string" ? { meterId: mr["meterId"] } : {}),
+        ...(typeof mr["label"] === "string" ? { label: mr["label"] } : {}),
+        ...(usedPercent !== undefined ? { usedPercent } : {}),
+        ...(typeof mr["window"] === "string" ? { window: mr["window"] } : {}),
+        ...(typeof mr["resetsAt"] === "string" || typeof mr["resetsAt"] === "number"
+          ? { resetsAt: mr["resetsAt"] }
+          : {}),
+        ...(typeof mr["status"] === "string" ? { status: mr["status"] } : {}),
+      });
+    }
+    pools.push({
+      ...(typeof rec["poolId"] === "string" ? { poolId: rec["poolId"] } : {}),
+      ...(typeof rec["label"] === "string" ? { label: rec["label"] } : {}),
+      ...(typeof rec["state"] === "string" ? { state: rec["state"] } : {}),
+      meters,
+    });
+  }
+  return pools.length > 0 ? { pools } : null;
 }
 
 export type SessionForkResult = SessionStateResult;
@@ -665,6 +788,13 @@ export interface UsageInfo {
   inputTokens?: number;
   outputTokens?: number;
   totalTokens?: number;
+  cachedReadTokens?: number;
+  cachedWriteTokens?: number;
+  cachedInputTokens?: number;
+  cacheReadTokens?: number;
+  cacheCreationInputTokens?: number;
+  thoughtTokens?: number;
+  reasoningOutputTokens?: number;
   [key: string]: unknown;
 }
 
@@ -1242,13 +1372,17 @@ export function extractToolExitCode(rawOutput: unknown): number | undefined {
     return undefined;
   }
   const rec = rawOutput as Record<string, unknown>;
-  if (typeof rec.exit_code === "number" && Number.isFinite(rec.exit_code)) {
-    return rec.exit_code;
+  const val =
+    typeof rec.exit_code === "number" && Number.isFinite(rec.exit_code)
+      ? rec.exit_code
+      : typeof rec.exitCode === "number" && Number.isFinite(rec.exitCode)
+        ? rec.exitCode
+        : undefined;
+  // agy reports exit_code === -1 when a process was killed without a numeric exit code
+  if (val === undefined || val === -1) {
+    return undefined;
   }
-  if (typeof rec.exitCode === "number" && Number.isFinite(rec.exitCode)) {
-    return rec.exitCode;
-  }
-  return undefined;
+  return val;
 }
 
 /** 从 tool_call 的 rawOutput 提取可读输出文本 */
