@@ -572,6 +572,52 @@ export interface McpServerConfig {
   [key: string]: unknown;
 }
 
+export interface McpTransportCapabilities {
+  readonly http?: boolean;
+  readonly sse?: boolean;
+}
+
+/**
+ * Filter MCP servers by advertised ACP `mcpCapabilities` (aligned with Tern `session.rs` `mcp_for`).
+ * `stdio` servers are always allowed; `http` and `sse` require explicit capability flags.
+ */
+export function filterMcpServers(
+  servers: readonly McpServerConfig[],
+  caps: McpTransportCapabilities,
+): { readonly kept: McpServerConfig[]; readonly skipped: string[] } {
+  const kept: McpServerConfig[] = [];
+  const skipped: string[] = [];
+  for (const server of servers) {
+    const type = typeof server.type === "string" ? server.type.toLowerCase() : undefined;
+    if (type === "http") {
+      if (caps.http === true) {
+        kept.push(server);
+      } else {
+        skipped.push(server.name);
+      }
+      continue;
+    }
+    if (type === "sse") {
+      if (caps.sse === true) {
+        kept.push(server);
+      } else {
+        skipped.push(server.name);
+      }
+      continue;
+    }
+    if (!type || type === "stdio") {
+      if (type === "stdio" || typeof server.command === "string") {
+        kept.push(server);
+      } else {
+        skipped.push(server.name);
+      }
+      continue;
+    }
+    skipped.push(server.name);
+  }
+  return { kept, skipped };
+}
+
 export interface SessionStateResult {
   sessionId: string;
   models?: SessionModelState;

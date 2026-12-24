@@ -16,6 +16,7 @@ import {
   JSON_RPC_ERROR,
   buildAirForkMeta,
   extractSessionTier,
+  filterMcpServers,
   parseAcpQuotaStatus,
   parseSteerOutcome,
   type AcpIncomingRequest,
@@ -301,6 +302,7 @@ export class AcpClient {
   private readonly closeTimeoutMs: number;
   private readonly stderrMaxLines: number;
   private readonly stderrMaxChars: number;
+  private cwdOverride?: string;
 
   private proc: AcpChildProcess | null = null;
   private generation = 0;
@@ -324,9 +326,19 @@ export class AcpClient {
 
   constructor(options: AcpClientOptions = {}) {
     this.options = options;
+    this.cwdOverride = options.cwd;
     this.closeTimeoutMs = options.closeTimeoutMs ?? 500;
     this.stderrMaxLines = options.stderrMaxLines ?? 100;
     this.stderrMaxChars = options.stderrMaxChars ?? 32_768;
+  }
+
+  /** Update the active working directory used for subsequent spawns and default session listings. */
+  setCwd(cwd: string): void {
+    this.cwdOverride = cwd;
+  }
+
+  get cwd(): string | undefined {
+    return this.cwdOverride;
   }
 
   get isRunning(): boolean {
@@ -422,6 +434,40 @@ export class AcpClient {
     return mcpCaps?.["http"] === true;
   }
 
+  /** 服务端 initialize 响应中是否声明支持 SSE MCP 服务器 */
+  get supportsMcpSse(): boolean {
+    const caps = this.lastInitializeResult?.agentCapabilities;
+    const mcpCaps =
+      caps?.mcpCapabilities ??
+      (caps?.["mcp_capabilities"] as Record<string, unknown> | undefined);
+    return mcpCaps?.["sse"] === true;
+  }
+
+  /** 服务端是否在 initialize 响应中显式下发了 `mcpCapabilities` 字段 */
+  get hasDeclaredMcpCapabilities(): boolean {
+    const caps = this.lastInitializeResult?.agentCapabilities;
+    const mcpCaps =
+      caps?.mcpCapabilities ??
+      (caps?.["mcp_capabilities"] as Record<string, unknown> | undefined);
+    return Boolean(mcpCaps && typeof mcpCaps === "object");
+  }
+
+  /**
+   * Filter MCP servers according to advertised `mcpCapabilities`.
+   * Legacy servers or minimal mocks omitting `mcpCapabilities` pass through unfiltered.
+   */
+  filterMcpServersByCapabilities(
+    servers: readonly McpServerConfig[],
+  ): { readonly kept: McpServerConfig[]; readonly skipped: string[] } {
+    if (!this.hasDeclaredMcpCapabilities) {
+      return { kept: [...servers], skipped: [] };
+    }
+    return filterMcpServers(servers, {
+      http: this.supportsMcpHttp,
+      sse: this.supportsMcpSse,
+    });
+  }
+
   /** 最近一次 initialize 完整结果 */
   get initializeResult(): InitializeResult | null {
     return this.lastInitializeResult;
@@ -462,7 +508,7 @@ export class AcpClient {
     });
 
     const child = spawnFn(cmd, {
-      cwd: this.options.cwd,
+      cwd: this.cwdOverride,
       env: {
         ...process.env,
         ...this.options.env,
