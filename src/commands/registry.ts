@@ -39,7 +39,9 @@ export type BuiltinCommandId =
   | 'rename'
   | 'artifact'
   | 'fork'
-  | 'rewind';
+  | 'rewind'
+  | 'cd'
+  | 'changelog';
 
 export interface AcpAvailableCommandLike {
   readonly name: string;
@@ -451,6 +453,27 @@ export const EXTRA_BUILTIN_COMMANDS: readonly SlashCommandDef[] = [
     takesArgs: true,
     autoExecuteOnEnter: true,
     builtinId: 'rewind',
+  },
+  {
+    name: 'cd',
+    aliases: [],
+    description: 'Switch the active workspace directory for this session',
+    source: 'oma',
+    icon: 'folder',
+    argHint: '<path>',
+    takesArgs: true,
+    autoExecuteOnEnter: true,
+    builtinId: 'cd',
+  },
+  {
+    name: 'changelog',
+    aliases: [],
+    description: 'Show release notes for the installed agy CLI version',
+    source: 'oma',
+    icon: 'book',
+    takesArgs: false,
+    autoExecuteOnEnter: true,
+    builtinId: 'changelog',
   },
 ];
 

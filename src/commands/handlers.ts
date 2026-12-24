@@ -56,6 +56,8 @@ export type CommandAction =
   | { readonly type: 'rename_session'; readonly title: string }
   | { readonly type: 'fork_session'; readonly turnNumber?: number }
   | { readonly type: 'rewind_session'; readonly turnNumber?: number }
+  | { readonly type: 'move_cwd'; readonly path: string }
+  | { readonly type: 'show_changelog' }
   | { readonly type: 'open_help' }
   | { readonly type: 'quit' }
   | {
@@ -110,6 +112,8 @@ export interface CommandActionExecutor {
   renameSession?(title: string): void | Promise<void>;
   forkSession?(turnNumber?: number): void | Promise<void>;
   rewindSession?(turnNumber?: number): void | Promise<void>;
+  moveCwd?(path: string): void | Promise<void>;
+  showChangelog?(): void | Promise<void>;
   openHelp(): void | Promise<void>;
   quit(): void | Promise<void>;
   passthroughPrompt(text: string, commandName: string, source: 'oma' | 'agy'): void | Promise<void>;
@@ -459,6 +463,10 @@ function buildBuiltinAction(
         ? { type: 'rewind_session', turnNumber: num }
         : { type: 'rewind_session' };
     }
+    case 'cd':
+      return { type: 'move_cwd', path: parsed.argsText };
+    case 'changelog':
+      return { type: 'show_changelog' };
   }
 }
 
@@ -562,6 +570,12 @@ export async function executeCommandAction(
       return;
     case 'rewind_session':
       await executor.rewindSession?.(action.turnNumber);
+      return;
+    case 'move_cwd':
+      await executor.moveCwd?.(action.path);
+      return;
+    case 'show_changelog':
+      await executor.showChangelog?.();
       return;
     case 'open_help':
       await executor.openHelp();

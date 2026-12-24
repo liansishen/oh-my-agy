@@ -67,6 +67,8 @@ export const EN_MESSAGES = {
   'cmd.artifact': 'Open Plan Review & session artifacts panel',
   'cmd.fork': 'Fork conversation from turn [n] (default: latest completed turn)',
   'cmd.rewind': 'Rewind to prompt [n] and restore it in the composer to edit and resend',
+  'cmd.cd': 'Switch the active workspace directory for this session',
+  'cmd.changelog': 'Show release notes for the installed agy CLI version',
 
   // Settings pages & sections
   'settings.title': 'Settings',
