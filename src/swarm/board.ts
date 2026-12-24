@@ -12,6 +12,7 @@ import * as fsSync from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { resolveAgyBrainDir } from '../config/agy_settings';
 
 // ---------------------------------------------------------------------------
 // Public Types
@@ -334,10 +335,8 @@ export function getSwarmDir(sessionId: string, opts?: SwarmPathOptions): string 
     baseBrainDir = path.resolve(opts.baseBrainDir);
   } else if (opts?.appDataDir) {
     baseBrainDir = path.join(path.resolve(opts.appDataDir), 'brain');
-  } else if (opts?.geminiDir) {
-    baseBrainDir = path.join(path.resolve(opts.geminiDir), 'antigravity-cli', 'brain');
   } else {
-    baseBrainDir = path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain');
+    baseBrainDir = resolveAgyBrainDir({ geminiDir: opts?.geminiDir });
   }
 
   return path.join(baseBrainDir, sessionId, '.system_generated', 'swarm');
