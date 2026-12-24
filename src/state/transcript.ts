@@ -424,7 +424,59 @@ export type TurnTimelineRef =
   | { readonly kind: 'thought'; readonly id: string }
   | { readonly kind: 'tool'; readonly id: string }
   | { readonly kind: 'assistant'; readonly id: string }
-  | { readonly kind: 'notice'; readonly id: string };
+  | { readonly kind: 'notice'; readonly id: string }
+  | { readonly kind: 'receipt'; readonly id: string }
+  | { readonly kind: 'sent'; readonly id: string }
+  | { readonly kind: 'irc'; readonly id: string }
+  | { readonly kind: 'ask-fold'; readonly id: string };
+
+export interface AnsweredQuestionItem {
+  readonly id: string;
+  readonly prompt: string;
+  readonly answer: string;
+  readonly note?: string;
+  readonly at: number;
+  collapsed: boolean;
+}
+
+export interface FleetReceiptRecord {
+  readonly id: string;
+  readonly ref: string;
+  readonly name: string;
+  readonly status: 'done' | 'failed' | 'stopped';
+  readonly verb: string;
+  readonly meta?: string;
+  readonly line?: string;
+  readonly openable: boolean;
+  readonly retryable: boolean;
+  readonly at: number;
+}
+
+export interface FleetSentRecord {
+  readonly id: string;
+  readonly ref: string;
+  readonly to: string;
+  readonly text: string;
+  readonly at: number;
+}
+
+export interface IrcMessageRecord {
+  readonly id: string;
+  readonly direction: 'in' | 'out' | 'relay';
+  readonly from: string;
+  readonly to?: string;
+  readonly text: string;
+  readonly at: number;
+  readonly replayed?: boolean;
+  collapsed: boolean;
+}
+
+export interface TranscriptAnnotation {
+  readonly id: string;
+  readonly quote: string;
+  readonly at: number;
+  readonly note: string;
+}
 
 /**
  * Per-turn token & latency telemetry aligned with `omp`'s dual-row usage layout:
@@ -480,6 +532,14 @@ export interface TranscriptTurn {
   readonly agents: SubagentEntry[];
   readonly assistantSegments: AssistantSegment[];
   readonly notices: NoticeItem[];
+  answeredQuestions?: AnsweredQuestionItem[];
+  fleetReceipts?: FleetReceiptRecord[];
+  fleetSent?: FleetSentRecord[];
+  ircMessages?: IrcMessageRecord[];
+  annotations?: TranscriptAnnotation[];
+  rewound?: boolean;
+  recovered?: boolean;
+  branched?: boolean;
   /** Concatenated assistant reply text for `/copy` and session preview summaries. */
   assistantText: string;
   /** Latest step-keyed `messageId` emitted by `agy 1.5.28+` for per-turn `session/fork`. */
@@ -6567,5 +6627,130 @@ export class TranscriptStore {
     }
     turn.agents.splice(Math.min(firstIdx, turn.agents.length), 0, ...nextEntries);
     return true;
+  }
+
+  recordAnsweredQuestion(input: {
+    readonly id: string;
+    readonly prompt: string;
+    readonly answer: string;
+    readonly note?: string;
+    readonly at?: number;
+  }): AnsweredQuestionItem | null {
+    const turn = this.turns[this.turns.length - 1];
+    if (!turn) return null;
+    const item: AnsweredQuestionItem = {
+      id: input.id,
+      prompt: input.prompt,
+      answer: input.answer,
+      ...(input.note ? { note: input.note } : {}),
+      at: input.at ?? this._now(),
+      collapsed: true,
+    };
+    turn.answeredQuestions ??= [];
+    turn.answeredQuestions.push(item);
+    turn.timeline.push({ kind: 'ask-fold', id: item.id });
+    turn.revision += 1;
+    return item;
+  }
+
+  toggleAnsweredQuestion(id: string, collapsed: boolean): boolean {
+    for (const turn of this.turns) {
+      const hit = turn.answeredQuestions?.find(q => q.id === id);
+      if (hit) {
+        if (hit.collapsed === collapsed) return false;
+        hit.collapsed = collapsed;
+        turn.revision += 1;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  appendFleetReceipt(receipt: Omit<FleetReceiptRecord, 'at'> & { readonly at?: number }): FleetReceiptRecord | null {
+    const turn = this.turns[this.turns.length - 1];
+    if (!turn) return null;
+    const entry: FleetReceiptRecord = {
+      ...receipt,
+      at: receipt.at ?? this._now(),
+    };
+    turn.fleetReceipts ??= [];
+    if (turn.fleetReceipts.some(r => r.id === entry.id)) return entry;
+    turn.fleetReceipts.push(entry);
+    turn.timeline.push({ kind: 'receipt', id: entry.id });
+    turn.revision += 1;
+    return entry;
+  }
+
+  appendFleetSent(sent: Omit<FleetSentRecord, 'at'> & { readonly at?: number }): FleetSentRecord | null {
+    const turn = this.turns[this.turns.length - 1];
+    if (!turn) return null;
+    const entry: FleetSentRecord = {
+      ...sent,
+      at: sent.at ?? this._now(),
+    };
+    turn.fleetSent ??= [];
+    turn.fleetSent.push(entry);
+    turn.timeline.push({ kind: 'sent', id: entry.id });
+    turn.revision += 1;
+    return entry;
+  }
+
+  appendIrcMessage(msg: Omit<IrcMessageRecord, 'at' | 'collapsed'> & { readonly at?: number; readonly collapsed?: boolean }): IrcMessageRecord | null {
+    const turn = this.turns[this.turns.length - 1];
+    if (!turn) return null;
+    const entry: IrcMessageRecord = {
+      ...msg,
+      at: msg.at ?? this._now(),
+      collapsed: msg.collapsed ?? Boolean(msg.replayed),
+    };
+    turn.ircMessages ??= [];
+    if (turn.ircMessages.some(m => m.id === entry.id)) return entry;
+    turn.ircMessages.push(entry);
+    turn.timeline.push({ kind: 'irc', id: entry.id });
+    turn.revision += 1;
+    return entry;
+  }
+
+  toggleIrcMessage(id: string, collapsed: boolean): boolean {
+    for (const turn of this.turns) {
+      const hit = turn.ircMessages?.find(m => m.id === id);
+      if (hit) {
+        if (hit.collapsed === collapsed) return false;
+        hit.collapsed = collapsed;
+        turn.revision += 1;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  addTurnAnnotation(turnIndex: number, annotation: TranscriptAnnotation): boolean {
+    const turn = this.turns.find(t => t.index === turnIndex);
+    if (!turn) return false;
+    turn.annotations ??= [];
+    const existing = turn.annotations.findIndex(a => a.id === annotation.id);
+    if (existing >= 0) turn.annotations[existing] = annotation;
+    else turn.annotations.push(annotation);
+    turn.revision += 1;
+    return true;
+  }
+
+  removeTurnAnnotation(turnIndex: number, commentId: string): boolean {
+    const turn = this.turns.find(t => t.index === turnIndex);
+    if (!turn?.annotations) return false;
+    const next = turn.annotations.filter(a => a.id !== commentId);
+    if (next.length === turn.annotations.length) return false;
+    turn.annotations = next;
+    turn.revision += 1;
+    return true;
+  }
+
+  markTurnsRewoundFrom(turnIndex: number, rewound: boolean): void {
+    for (const turn of this.turns) {
+      if (turn.index >= turnIndex) {
+        turn.rewound = rewound;
+        turn.revision += 1;
+      }
+    }
   }
 }

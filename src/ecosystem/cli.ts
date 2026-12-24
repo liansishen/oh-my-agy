@@ -2264,7 +2264,7 @@ export interface ExportableNotice {
 }
 
 export interface ExportableTimelineRef {
-  readonly kind: 'thought' | 'tool' | 'assistant' | 'notice';
+  readonly kind: 'thought' | 'tool' | 'assistant' | 'notice' | 'receipt' | 'sent' | 'irc' | 'ask-fold' | (string & {});
   readonly id: string;
 }
 
