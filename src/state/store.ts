@@ -13,7 +13,6 @@
  */
 
 import {
-  AGY_MAX_CONTEXT_WINDOW_TOKENS,
   clampThoughtLevelForChoices,
   extractSessionControlState,
   filterOrchestratorRoleModels,
@@ -1703,7 +1702,7 @@ export class AppStore {
 
   updateUsage(used: number, size: number, cost?: { amount: number; currency: string }): void {
     const safeUsed = Math.max(0, used);
-    const safeSize = Math.min(Math.max(0, size), AGY_MAX_CONTEXT_WINDOW_TOKENS);
+    const safeSize = Math.max(0, size);
     const percent = safeSize > 0 ? Math.min(100, (safeUsed / safeSize) * 100) : 0;
     this._usage = {
       used: safeUsed,

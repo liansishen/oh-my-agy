@@ -12,7 +12,7 @@
  *   cards so Tern collapses the tray into `[✓ N]` inside `omp.hud.activity`.
  */
 
-import { AGY_MAX_CONTEXT_WINDOW_TOKENS, splitModelThoughtSuffix } from '../acp/model';
+import { splitModelThoughtSuffix } from '../acp/model';
 import type { SwarmBoardMessage, SwarmBoardSnapshot } from '../swarm/board';
 import {
   collapseSingleLine,
@@ -356,11 +356,17 @@ function inferKnownContextWindow(modelId: string | undefined): number | undefine
   const trimmed = modelId.trim();
   if (!trimmed) return undefined;
   const base = splitModelThoughtSuffix(trimmed)?.baseModelId ?? trimmed;
-  if (/^gemini-(?:2\.5|4|[0-9]+)|^gemini-pro/i.test(base)) {
-    return AGY_MAX_CONTEXT_WINDOW_TOKENS;
+  if (/^gemini-(?:2\.5|3|4|helium|[0-9]+)|^gemini-pro|^orchestrator/i.test(base)) {
+    return 1_000_000;
+  }
+  if (/^claude-(?:opus|sonnet)-(?:5|4-6)|^claude-.*-5-5/i.test(base)) {
+    return 1_000_000;
   }
   if (/^claude-/i.test(base)) {
     return 200_000;
+  }
+  if (/^gpt-oss/i.test(base)) {
+    return 131_072;
   }
   if (/^(?:gpt-|o[134](?:-|$))/i.test(base)) {
     return 200_000;

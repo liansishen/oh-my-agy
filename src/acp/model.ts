@@ -46,7 +46,16 @@ const DEFAULT_FOUR_THOUGHT_LEVELS: readonly ConfigOptionChoice[] = [
   { value: "xhigh", name: "Extra" },
 ];
 
+const DEFAULT_FIVE_THOUGHT_LEVELS: readonly ConfigOptionChoice[] = [
+  { value: "minimal", name: "Minimal" },
+  { value: "low", name: "Low" },
+  { value: "medium", name: "Medium" },
+  { value: "high", name: "High" },
+  { value: "xhigh", name: "Extra" },
+];
+
 export const DEFAULT_FULL_THOUGHT_LEVELS: readonly ConfigOptionChoice[] = [
+  { value: "minimal", name: "Minimal" },
   { value: "low", name: "Low" },
   { value: "medium", name: "Medium" },
   { value: "high", name: "High" },
@@ -56,9 +65,6 @@ export const DEFAULT_FULL_THOUGHT_LEVELS: readonly ConfigOptionChoice[] = [
 
 /** `/model` 选择框中用于代表全部 Orchestrator 变体的统一合并条目 ID */
 export const ORCHESTRATOR_PICKER_ID = "orchestrator";
-
-/** 反重力（`agy`）实际生效的上下文窗口上限（512k），用于在 ACP `usage_update` 上报 1M 标称窗口时对齐展示与百分比计算 */
-export const AGY_MAX_CONTEXT_WINDOW_TOKENS = 512_000;
 
 /** Orchestrator Planner 严格受限的可选模型白名单（固定展示顺序，对齐 `agy`） */
 export const ORCHESTRATOR_PLANNER_MODEL_IDS = [
@@ -412,8 +418,21 @@ export function isCustomModelId(modelId: string | null | undefined): boolean {
 }
 
 /**
+ * 判断候选模型是否原生支持 5 档思考深度（`minimal / low / medium / high / xhigh`）。
+ * `gemini-helium` / `helium` 系列支持全部 5 档。
+ */
+export function modelSupportsFiveThoughtLevels(
+  modelId: string | null | undefined,
+): boolean {
+  if (!modelId) return false;
+  const lower = modelId.trim().toLowerCase();
+  if (!lower || isOrchestratorModelId(lower)) return false;
+  return /(?:^|[-_/\s])helium(?:$|[-_/\s])/.test(lower);
+}
+
+/**
  * 判断候选模型是否原生支持 4 档思考深度（`low / medium / high / xhigh`）。
- * 基于 `agy` 实测：仅 `neon` 与 `hydrogen` 系列（非 Orchestrator）支持 4 档，其余支持思考的模型为 3 档。
+ * 基于 `agy` 实测：`neon` 与 `hydrogen` 系列（非 Orchestrator）支持 4 档，其余支持思考的模型为 3 档。
  */
 export function modelSupportsFourThoughtLevels(
   modelId: string | null | undefined,
@@ -482,9 +501,11 @@ export function resolveThoughtLevelsForModel(
 
   const baseList = isCustomModelId(targetId)
     ? DEFAULT_FULL_THOUGHT_LEVELS
-    : modelSupportsFourThoughtLevels(targetId)
-      ? DEFAULT_FOUR_THOUGHT_LEVELS
-      : DEFAULT_THREE_THOUGHT_LEVELS;
+    : modelSupportsFiveThoughtLevels(targetId)
+      ? DEFAULT_FIVE_THOUGHT_LEVELS
+      : modelSupportsFourThoughtLevels(targetId)
+        ? DEFAULT_FOUR_THOUGHT_LEVELS
+        : DEFAULT_THREE_THOUGHT_LEVELS;
 
   return baseList.map((entry) => ({
     value: entry.value,
@@ -1210,4 +1231,96 @@ export async function applyModelSelection(
     appliedModelId: selection.modelId,
     appliedThoughtLevel: resolvedThought.value,
   };
+}
+
+/**
+ * Aligns with Tern `model.rs` (`spelled` + `saved_model`): resolves a raw `settings.json`
+ * `model` string such as `"Orchestrator (Neon)"` or `"Gemini 4 Neon (XHigh)"` strictly
+ * against server-advertised models and thought levels without hardcoding a catalog.
+ */
+export function resolveSavedAgyModel(
+  saved: string,
+  availableModels: readonly ConfigOptionChoice[],
+  availableThoughtLevels: readonly ConfigOptionChoice[] = [],
+): { readonly modelId?: string; readonly thoughtLevel?: string } | null {
+  const trimmed = saved.trim();
+  if (!trimmed || availableModels.length === 0) return null;
+
+  const matchModel = (query: string): ConfigOptionChoice | undefined => {
+    const q = query.trim().toLowerCase();
+    if (!q) return undefined;
+    const exact = availableModels.find(
+      (m) => m.value.toLowerCase() === q || m.name.toLowerCase() === q,
+    );
+    if (exact) return exact;
+
+    const shortenedMatches = availableModels.filter((m) => {
+      const stripped = m.name.replace(/^(?:gemini|claude|google)\s+/i, "").trim().toLowerCase();
+      return stripped.length > 0 && stripped === q;
+    });
+    return shortenedMatches.length === 1 ? shortenedMatches[0] : undefined;
+  };
+
+  // 1. Try full verbatim match first so "Orchestrator (Neon)" keeps "(Neon)" intact.
+  const exactFull = matchModel(trimmed);
+  if (exactFull) {
+    return { modelId: exactFull.value };
+  }
+
+  // 2. Otherwise split trailing "(<effort>)" only when it names a known thought level.
+  const effortMatch = /^(.*?)\s*\(([^()]+)\)$/.exec(trimmed);
+  if (!effortMatch) return null;
+  const prefix = effortMatch[1]?.trim() ?? "";
+  const rawEffort = effortMatch[2]?.trim().toLowerCase() ?? "";
+  const normalizedEffort = rawEffort === "extra" ? "xhigh" : rawEffort;
+
+  const advertisedLevels = new Set(
+    availableThoughtLevels.map((l) => l.value.toLowerCase()),
+  );
+  const knownEffortSet = new Set<string>(KNOWN_THOUGHT_LEVELS);
+  if (!advertisedLevels.has(normalizedEffort) && !knownEffortSet.has(normalizedEffort)) {
+    return null;
+  }
+
+  const baseModel = matchModel(prefix);
+  if (!baseModel) return null;
+
+  const matchedLevel = availableThoughtLevels.find(
+    (l) => l.value.toLowerCase() === normalizedEffort || l.name.toLowerCase() === rawEffort,
+  );
+  return {
+    modelId: baseModel.value,
+    thoughtLevel: matchedLevel ? matchedLevel.value : normalizedEffort,
+  };
+}
+
+/**
+ * Aligns with OMP `agyModelValue`: when an account lacks a separate `thought_level`
+ * config option and advertises effort-suffixed model IDs (e.g. `gemini-4-hydrogen-high`),
+ * pick the matching suffixed model ID.
+ */
+export function resolveAgyModelValue(
+  baseModelId: string,
+  effort: string | undefined,
+  advertisedModelIds: readonly string[],
+  hasThoughtLevelOption: boolean,
+): string {
+  if (hasThoughtLevelOption || advertisedModelIds.includes(baseModelId)) {
+    return baseModelId;
+  }
+  const normalizedEffort = effort?.trim().toLowerCase();
+  if (normalizedEffort) {
+    const exactSuffixed = advertisedModelIds.find(
+      (id) => id.toLowerCase() === `${baseModelId.toLowerCase()}-${normalizedEffort}`,
+    );
+    if (exactSuffixed) return exactSuffixed;
+  }
+  const prefix = `${baseModelId.toLowerCase()}-`;
+  const levelSet = new Set<string>(KNOWN_THOUGHT_LEVELS);
+  const fallbackSuffixed = advertisedModelIds.find((id) => {
+    const lower = id.toLowerCase();
+    if (!lower.startsWith(prefix)) return false;
+    return levelSet.has(lower.slice(prefix.length));
+  });
+  return fallbackSuffixed ?? baseModelId;
 }

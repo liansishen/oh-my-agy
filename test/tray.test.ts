@@ -1954,13 +1954,13 @@ describe('ComposerView working phase intent & AppController Fleet Tray integrati
     ]);
   });
 
-  test('formatTrayAgentStats uses 512k window for Gemini models and preserves 200k for Claude', () => {
+  test('formatTrayAgentStats uses 1M window for Gemini/Claude 5.5 and 131k for GPT-OSS', () => {
     const geminiStats = formatTrayAgentStats(
       {
         conversationId: 'conv-gemini',
         model: 'gemini-4-neon',
-        contextTokens: 256_000,
-        totalTokens: 256_000,
+        contextTokens: 500_000,
+        totalTokens: 500_000,
         toolCount: 0,
         recentTools: [],
         spans: [],
@@ -1972,10 +1972,44 @@ describe('ComposerView working phase intent & AppController Fleet Tray integrati
     );
     expect(geminiStats).toBe('50%');
 
+    const claude55Stats = formatTrayAgentStats(
+      {
+        conversationId: 'conv-claude-55',
+        model: 'claude-opus-5-5',
+        contextTokens: 250_000,
+        totalTokens: 250_000,
+        toolCount: 0,
+        recentTools: [],
+        spans: [],
+        isWaitingOnOwnWork: false,
+        revision: 1,
+      },
+      undefined,
+      undefined,
+    );
+    expect(claude55Stats).toBe('25%');
+
+    const gptOssStats = formatTrayAgentStats(
+      {
+        conversationId: 'conv-gpt-oss',
+        model: 'gpt-oss-120b-medium',
+        contextTokens: 65_536,
+        totalTokens: 65_536,
+        toolCount: 0,
+        recentTools: [],
+        spans: [],
+        isWaitingOnOwnWork: false,
+        revision: 1,
+      },
+      undefined,
+      undefined,
+    );
+    expect(gptOssStats).toBe('50%');
+
     const claudeStats = formatTrayAgentStats(
       {
         conversationId: 'conv-claude',
-        model: 'claude-sonnet-4-6',
+        model: 'claude-sonnet-4-5',
         contextTokens: 100_000,
         totalTokens: 100_000,
         toolCount: 0,
