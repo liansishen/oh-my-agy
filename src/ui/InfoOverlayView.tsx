@@ -1046,6 +1046,22 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
               ...(hasUsage && usageText
                 ? [{ k: [{ t: tr('overlay.context.acpReported'), s: 'muted' as const }], v: [{ t: usageText, s: 'mono' as const }] }]
                 : []),
+              ...((state.sessionMetrics?.totalCacheWriteTokens ?? 0) > 0
+                ? [
+                    {
+                      k: [{ t: isZh ? '缓存写入' : 'Cache write', s: 'muted' as const }],
+                      v: [{ t: formatCompactTokens(state.sessionMetrics!.totalCacheWriteTokens!), s: 'mono' as const }],
+                    },
+                  ]
+                : []),
+              ...((state.sessionMetrics?.totalThoughtTokens ?? 0) > 0
+                ? [
+                    {
+                      k: [{ t: isZh ? '思考输出' : 'Thought tokens', s: 'muted' as const }],
+                      v: [{ t: formatCompactTokens(state.sessionMetrics!.totalThoughtTokens!), s: 'mono' as const }],
+                    },
+                  ]
+                : []),
             ]}
           />
 
