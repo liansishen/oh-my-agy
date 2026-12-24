@@ -1663,7 +1663,7 @@ function selectActiveQuotaGroup(
     const byThirdParty = metered.find(g => /claude|gpt/i.test(g.name));
     if (byThirdParty) return byThirdParty;
   }
-  if (/(gemini|orchestrator|neon|carbon|argon|hydrogen|flash)/.test(combined)) {
+  if (/(gemini|orchestrator|neon|carbon|argon|hydrogen|helium|flash)/.test(combined)) {
     const byGemini = metered.find(g => /gemini/i.test(g.name));
     if (byGemini) return byGemini;
   }
@@ -1713,6 +1713,40 @@ function buildQuotaStatusSegment(params: {
     params.currentModelName,
   );
   if (!group) return null;
+  const bucket5h = group.buckets.find(
+    b => b.window === '5h' && typeof b.remainingPercent === 'number',
+  );
+  const bucket7d = group.buckets.find(
+    b => (b.window === '7d' || b.window === 'weekly') && typeof b.remainingPercent === 'number',
+  );
+  if (params.showQuota && bucket5h && bucket7d) {
+    const minFrac = Math.min(
+      bucket5h.remainingFraction ?? 1,
+      bucket7d.remainingFraction ?? 1,
+    );
+    const tone: ModeSemanticTone = minFrac <= 0.3 ? 'warning' : 'success';
+    const parts: string[] = [
+      `5h ${Math.round(bucket5h.remainingPercent!)}%`,
+      `7d ${Math.round(bucket7d.remainingPercent!)}%`,
+    ];
+    const r5 =
+      bucket5h.resetAtMs !== undefined || bucket5h.resetTime
+        ? formatQuotaResetCountdown(bucket5h)
+        : undefined;
+    const r7 =
+      bucket7d.resetAtMs !== undefined || bucket7d.resetTime
+        ? formatQuotaResetCountdown(bucket7d)
+        : undefined;
+    const titleParts = [`${group.name}:`];
+    if (r5 && r5 !== '—') titleParts.push(`5h resets ${r5}`);
+    if (r7 && r7 !== '—') titleParts.push(`7d resets ${r7}`);
+    return {
+      text: parts.join(' · '),
+      tone,
+      title: `${titleParts.join(' ')} — `,
+    };
+  }
+
   const bucket = selectPrimaryQuotaBucket(group);
   if (!bucket) return null;
 
