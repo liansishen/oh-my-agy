@@ -10,6 +10,7 @@ import {
   runFallbackAgy,
   runPlainRepl,
 } from '../app/fallback';
+import { runAgyBinaryCommand } from '../ecosystem/agy_binary';
 import { cleanupStaleWindowsBackup, runUpdateCommand } from '../app/updater';
 import { loadConfig } from '../config/config';
 import { formatMessage, resolveLocale } from '../i18n';
@@ -19,6 +20,9 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
 
   if (argv[0] === 'update') {
     return runUpdateCommand(argv.slice(1));
+  }
+  if (argv[0] === 'agy') {
+    return runAgyBinaryCommand(argv.slice(1));
   }
 
   let cli;
