@@ -474,6 +474,14 @@ const TOOL_VERBS: Readonly<Record<string, string>> = {
   write: 'Write',
   search: 'Search',
   web: 'Web',
+  web_search: 'Web search',
+  image: 'Image',
+  plan_mode: 'Plan',
+  proc: 'Proc',
+  agent_control: 'Agent',
+  define_subagent: 'Define subagent',
+  resources: 'Resources',
+  resource: 'Read resource',
   todo: 'Todo',
   task: 'Task',
 };
@@ -508,7 +516,14 @@ function resolveToolFrame(
     return 'inline';
   }
   const name = tool.displayName.toLowerCase();
-  if (name === 'edit' || name === 'write' || name === 'todo' || name === 'task') {
+  if (
+    name === 'edit' ||
+    name === 'write' ||
+    name === 'todo' ||
+    name === 'task' ||
+    name === 'plan_mode' ||
+    name === 'image'
+  ) {
     return 'card';
   }
   return 'inline';
@@ -757,7 +772,7 @@ function renderBashRunBody(
         ? 'awaiting approval'
         : tool.status === 'cancelled'
           ? 'cancelled'
-          : tool.exitCode !== undefined
+          : tool.exitCode !== undefined && tool.exitCode !== 0
             ? `exit ${tool.exitCode}`
             : tool.timedOut
               ? 'timed out'
@@ -827,6 +842,23 @@ function renderToolBody(
     return hasRunContent ? [renderBashRunBody(tool, toolPreviewLines, turnStatus, now)] : [];
   }
 
+  if (tool.displayName === 'define_subagent') {
+    const trimmed = tool.outputText.trim();
+    if (trimmed === '' || trimmed === '{}') {
+      return [];
+    }
+  }
+
+  if (tool.displayName === 'image' && tool.imageBlobId) {
+    return [
+      <image
+        key="img"
+        blob={tool.imageBlobId}
+        alt={tool.target ?? 'Generated image'}
+      />,
+    ];
+  }
+
   const children: JSX.Element[] = [];
 
   if (tool.diffs.length > 0) {
@@ -844,7 +876,13 @@ function renderToolBody(
   }
 
   if (tool.outputText.length > 0) {
-    if (tool.displayName === 'read') {
+    if (
+      tool.displayName === 'plan_mode' ||
+      tool.displayName === 'web_search' ||
+      tool.displayName === 'agent_control'
+    ) {
+      children.push(<md key="out" text={tool.outputText} />);
+    } else if (tool.displayName === 'read') {
       const parsed = parseReadToolOutput(tool.outputText);
       const fileRow = renderToolFileRow(tool);
       if (fileRow) children.push(fileRow);
@@ -1216,7 +1254,7 @@ function renderToolItem(
       intent={tool.intent}
       href={href}
       meta={meta}
-      exit={tool.exitCode}
+      exit={tool.exitCode !== 0 ? tool.exitCode : undefined}
       status={effectiveStatus}
       age={toolAge}
       took={toolTook}
