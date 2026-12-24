@@ -1,4 +1,4 @@
-import { lstatSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, statSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
@@ -77,6 +77,7 @@ import {
   normalizeUsageIndicators,
   parseAutoCompactOverride,
   parseOrchestratorModelSpec,
+  resolveAgyAppDataDir,
   resolveAgyBrainDir,
   saveAgySettings,
   type AgyUsageIndicator,
@@ -115,6 +116,18 @@ import {
   supportsAgyUsageJson,
   type ExecCommandFn,
 } from '../ecosystem/cli';
+import {
+  checkUnseenAgyNews,
+  formatAgyReleaseNotesMarkdown,
+  loadAgyReleaseNotes,
+  recordAgySeenVersion,
+  type AgyNewsFetchImpl,
+} from '../ecosystem/agy_news';
+import {
+  isTrajectoryHidden,
+  querySessionVisibilityIndex,
+  readAnnotationTitle,
+} from '../state/agy_subagent_db';
 import { nextCodePointOffset, prevCodePointOffset } from '../editor/draft';
 import { extractFileMentions } from '../editor/trigger';
 import { WorkspaceFileIndexer } from '../filesearch/indexer';
@@ -194,6 +207,7 @@ import {
   type SubagentViewerDetail,
 } from '../state/store';
 import {
+  loadSubagentTranscriptTurns,
   SubagentActivityWatcher,
   type WatchedConversationTarget,
   type WatchedJobLogTarget,
@@ -419,6 +433,10 @@ export interface AppControllerOptions {
   readonly agySettingsPath?: string;
   /** Optional override for local workspace skills dir (for offline deterministic tests). */
   readonly workspaceSkillsDir?: string;
+  /** Optional injected fetcher for `agy` official release notes (for offline tests). */
+  readonly newsFetcher?: AgyNewsFetchImpl;
+  /** Optional override base dir for `cache/news` and `state/versions/agy` (for offline tests). */
+  readonly newsBaseDir?: string;
   /** Optional override for global skills dir (for offline deterministic tests). */
   readonly globalSkillsDir?: string;
   /** Optional override for `~/.agents/skills` global skills dir (for offline deterministic tests). */
@@ -829,6 +847,9 @@ export class AppController {
   readonly #globalSkillsDir?: string;
   readonly #agentsGlobalSkillsDir?: string;
   readonly #dataDir?: string;
+  readonly #newsFetcher?: AgyNewsFetchImpl;
+  readonly #newsBaseDir?: string;
+  #agyNewsChecked = false;
   readonly #gitExec?: GitExecFn;
   readonly #backgroundDoneGraceMs: number;
   readonly #backgroundWakeupGraceMs: number;
@@ -968,6 +989,8 @@ export class AppController {
     this.#globalSkillsDir = options.globalSkillsDir;
     this.#agentsGlobalSkillsDir = options.agentsGlobalSkillsDir;
     this.#dataDir = options.dataDir;
+    this.#newsFetcher = options.newsFetcher;
+    this.#newsBaseDir = options.newsBaseDir;
     this.#gitExec = options.gitExec;
     this.#backgroundDoneGraceMs = Math.max(
       0,
@@ -1069,6 +1092,7 @@ export class AppController {
       this.store.setBeeBlobs(initialBeeBlobs);
     }
     this.store.transcript.setPreferNativeSteps(this.#getEffectiveTodoProvider() === 'native');
+    this.store.setActiveTodoProvider(this.#getEffectiveTodoProvider());
 
     this.#enhancedPaste = new EnhancedPasteController({
       write: data => {
@@ -1748,6 +1772,7 @@ export class AppController {
         this.scheduler.renderNow();
       }
       this.store.transcript.setPreferNativeSteps(this.#getEffectiveTodoProvider() === 'native');
+    this.store.setActiveTodoProvider(this.#getEffectiveTodoProvider());
 
       const initialOutcome = await this.#openInitialSession(
         client,
@@ -1822,6 +1847,8 @@ export class AppController {
           await this.#openPicker('resume', '');
         } else if (this.#cli.initialPrompt) {
           await this.submitInput(this.#cli.initialPrompt);
+        } else if (initialOutcome.kind === 'new') {
+          void this.#maybeCheckAgyWhatsNew();
         }
       }
     } catch (err) {
@@ -1914,6 +1941,7 @@ export class AppController {
               this.#lifecycle.provider = sessionTodoProvider;
             }
             this.store.transcript.setPreferNativeSteps(sessionTodoProvider === 'native');
+            this.store.setActiveTodoProvider(sessionTodoProvider);
             try {
               this.#lastAutoSessionTitle = null;
               const forked = await client.forkSession({
@@ -2083,6 +2111,7 @@ export class AppController {
       this.#lifecycle.provider = sessionTodoProvider;
     }
     this.store.transcript.setPreferNativeSteps(sessionTodoProvider === 'native');
+    this.store.setActiveTodoProvider(sessionTodoProvider);
     try {
       this.#lastAutoSessionTitle = null;
       const created = await client.newSession({
@@ -2211,6 +2240,7 @@ export class AppController {
       this.#lifecycle.provider = sessionTodoProvider;
     }
     this.store.transcript.setPreferNativeSteps(sessionTodoProvider === 'native');
+    this.store.setActiveTodoProvider(sessionTodoProvider);
     const isLoadAborted = (): boolean =>
       this.#shuttingDown ||
       loadEpoch !== this.#lifecycle.epoch ||
@@ -3596,6 +3626,18 @@ export class AppController {
         await this.#acceptCompletion('enter');
         return;
       }
+    }
+
+    // Priority 4b: Escape exits in-place read-only subagent focus view
+    if (
+      state.focusedSubagent &&
+      name === 'escape' &&
+      !key.ctrl &&
+      !key.alt &&
+      !key.meta
+    ) {
+      this.#exitSubagentFocus();
+      return;
     }
 
     // Priority 5: Permission approval shortcuts ONLY when draft is empty (DESIGN.md 4.3.2 #5)
@@ -5477,6 +5519,12 @@ export class AppController {
       rewindSession: async (turnNumber?: number) => {
         await this.#handleRewindCommand(turnNumber);
       },
+      moveCwd: async (rawPath: string) => {
+        await this.#moveSessionToDir(rawPath);
+      },
+      showChangelog: async () => {
+        await this.#handleChangelogCommand();
+      },
       openHelp: () => {
         this.#pickerLoadToken += 1;
         this.store.openHelp();
@@ -7168,6 +7216,17 @@ export class AppController {
         });
         this.store.updateTapeView(tapeView);
       }
+      if (state.focusedSubagent) {
+        const refreshedTurns = loadSubagentTranscriptTurns(state.focusedSubagent.conversationId, {
+          baseBrainDir: this.#baseBrainDir,
+        });
+        if (refreshedTurns.length > 0 && refreshedTurns.length !== state.focusedSubagent.turns.length) {
+          this.store.setFocusedSubagent({
+            ...state.focusedSubagent,
+            turns: refreshedTurns,
+          });
+        }
+      }
     } else {
       if (state.traySnapshot !== null) {
         this.store.setTraySnapshot(null);
@@ -7308,6 +7367,24 @@ export class AppController {
       return;
     }
 
+    if (act === 'focus:Main') {
+      this.#exitSubagentFocus();
+      return;
+    }
+
+    if (act.startsWith('focus:')) {
+      const targetName = act.slice('focus:'.length);
+      if (targetName) {
+        const match = this.store.getState().traySnapshot?.items.find(
+          i => i.item === 'agent' && (i.name === targetName || i.ref === targetName),
+        );
+        if (match && !this.#focusSubagentTranscript(match.ref)) {
+          this.#openSubagentOverlay(match.ref);
+        }
+      }
+      return;
+    }
+
     if (act === 'tray.open' || act === 'tray.thread') {
       this.#closeTape(false);
       this.#trayMemory.peekRef = undefined;
@@ -7315,7 +7392,9 @@ export class AppController {
       if (ref.startsWith('job:')) {
         this.#openInfoOverlay('jobs', { selectedJobId: ref.slice('job:'.length) });
       } else if (ref.startsWith('subagent:') || ref.startsWith('swarm:')) {
-        this.#openSubagentOverlay(ref);
+        if (!this.#focusSubagentTranscript(ref)) {
+          this.#openSubagentOverlay(ref);
+        }
       } else if (ref === 'done') {
         this.#trayMemory.peekRef = 'done';
         this.#refreshTray(false);
@@ -7496,29 +7575,45 @@ export class AppController {
     }
 
     try {
+      const appDataDir = this.#baseBrainDir
+        ? path.dirname(this.#baseBrainDir)
+        : resolveAgyAppDataDir({ env: this.#env });
+      const visibilityIndex = querySessionVisibilityIndex(appDataDir);
+      const isHiddenSession = (sessionId: string): boolean => {
+        const indexed = visibilityIndex.get(sessionId);
+        if (indexed !== undefined) return indexed.hidden;
+        return isTrajectoryHidden(appDataDir, sessionId);
+      };
+      const resolveFallbackTitle = (sessionId: string): string =>
+        visibilityIndex.get(sessionId)?.title ??
+        readAnnotationTitle(appDataDir, sessionId) ??
+        '';
+
       const mergeWithPreviews = (
         remote: readonly SessionSummary[],
         previewMap: ReadonlyMap<string, SessionAnchorRecord>,
       ): ResumeSessionEntry[] =>
-        remote.map(s => {
-          const cached: SessionAnchorRecord | undefined = previewMap.get(s.sessionId);
-          const rawCwd = s.cwd || cached?.cwd || '';
-          return {
-            sessionId: s.sessionId,
-            cwd: rawCwd,
-            displayCwd: normalizeDisplayPath(rawCwd),
-            title:
-              cached?.titleSource === 'user' && cached.title.trim().length > 0
-                ? cached.title.trim()
-                : (s.title ?? '').trim() || cached?.title || '',
-            updatedAt: s.updatedAt || cached?.updatedAt || '',
-            ...(cached?.model ? { model: cached.model } : {}),
-            ...(cached?.thoughtLevel ? { thoughtLevel: cached.thoughtLevel } : {}),
-            ...(cached?.mode ? { mode: cached.mode } : {}),
-            ...(cached?.turnCount !== undefined ? { turnCount: cached.turnCount } : {}),
-            ...(cached?.preview && cached.preview.length > 0 ? { preview: cached.preview } : {}),
-          };
-        });
+        remote
+          .filter(s => !isHiddenSession(s.sessionId))
+          .map(s => {
+            const cached: SessionAnchorRecord | undefined = previewMap.get(s.sessionId);
+            const rawCwd = s.cwd || cached?.cwd || '';
+            return {
+              sessionId: s.sessionId,
+              cwd: rawCwd,
+              displayCwd: normalizeDisplayPath(rawCwd),
+              title:
+                cached?.titleSource === 'user' && cached.title.trim().length > 0
+                  ? cached.title.trim()
+                  : (s.title ?? '').trim() || cached?.title || resolveFallbackTitle(s.sessionId),
+              updatedAt: s.updatedAt || cached?.updatedAt || '',
+              ...(cached?.model ? { model: cached.model } : {}),
+              ...(cached?.thoughtLevel ? { thoughtLevel: cached.thoughtLevel } : {}),
+              ...(cached?.mode ? { mode: cached.mode } : {}),
+              ...(cached?.turnCount !== undefined ? { turnCount: cached.turnCount } : {}),
+              ...(cached?.preview && cached.preview.length > 0 ? { preview: cached.preview } : {}),
+            };
+          });
 
       let previewMapReady: Map<string, SessionAnchorRecord> | null = null;
 
@@ -7556,12 +7651,13 @@ export class AppController {
       if (previewMap.size > 0) {
         const cachedEntries: ResumeSessionEntry[] = [];
         for (const cached of previewMap.values()) {
+          if (isHiddenSession(cached.sessionId)) continue;
           const rawCwd = cached.cwd || '';
           cachedEntries.push({
             sessionId: cached.sessionId,
             cwd: rawCwd,
             displayCwd: normalizeDisplayPath(rawCwd),
-            title: (cached.title ?? '').trim(),
+            title: (cached.title ?? '').trim() || resolveFallbackTitle(cached.sessionId),
             updatedAt: cached.updatedAt || '',
             ...(cached.model ? { model: cached.model } : {}),
             ...(cached.thoughtLevel ? { thoughtLevel: cached.thoughtLevel } : {}),
@@ -8702,6 +8798,7 @@ export class AppController {
         this.#lifecycle.provider = sessionTodoProvider;
       }
       this.store.transcript.setPreferNativeSteps(sessionTodoProvider === 'native');
+      this.store.setActiveTodoProvider(sessionTodoProvider);
       const created = await client.newSession({
         cwd: state.cwd,
         ...bootstrapOptions,
@@ -9607,9 +9704,9 @@ export class AppController {
         ...this.#config,
         ui: { ...this.#config.ui, todo_provider: next },
       };
-      this.store.transcript.setPreferNativeSteps(
-        this.#getActiveOrPendingTodoProvider() === 'native'
-      );
+      const activeOrPendingProvider = this.#getActiveOrPendingTodoProvider();
+      this.store.transcript.setPreferNativeSteps(activeOrPendingProvider === 'native');
+      this.store.setActiveTodoProvider(activeOrPendingProvider);
       if (next === 'off') {
         this.#clearTodoAutoClearTimer();
       } else {
@@ -9842,9 +9939,9 @@ export class AppController {
       this.store.setCollapseCompacted(this.#config.ui.collapse_compacted);
       this.store.setToolDisplayMode(this.#config.ui.tool_display);
       this.store.setQueuedMessagesBehavior(this.#config.ui.queued_messages);
-      this.store.transcript.setPreferNativeSteps(
-        this.#getActiveOrPendingTodoProvider() === 'native'
-      );
+      const activeOrPendingProvider = this.#getActiveOrPendingTodoProvider();
+      this.store.transcript.setPreferNativeSteps(activeOrPendingProvider === 'native');
+      this.store.setActiveTodoProvider(activeOrPendingProvider);
       this.store.approvals.setAutoAllowTools(this.#config.approval.auto_allow_tools);
       this.#recreateOscWriter();
       const ok = await this.#saveConfigSafe();
@@ -9902,6 +9999,208 @@ export class AppController {
     if (kind === 'usage') {
       void this.#loadUsageQuota(usageToken);
     }
+  }
+
+  #exitSubagentFocus(): void {
+    if (!this.store.getState().focusedSubagent) return;
+    this.store.setFocusedSubagent(null);
+    this.scheduler.renderNow();
+    this.syncFocus();
+  }
+
+  #focusSubagentTranscript(ref: string): boolean {
+    const state = this.store.getState();
+    const turns = this.store.transcript.turns;
+    const jobs = this.store.transcript.getBackgroundJobsSnapshot();
+    const isSwarmRef = ref.startsWith('swarm:');
+    const swarmMemberName = isSwarmRef ? ref.slice('swarm:'.length) : undefined;
+    const dedupKey = ref.startsWith('subagent:')
+      ? ref.slice('subagent:'.length)
+      : (swarmMemberName ?? ref);
+
+    let trayAgent: TrayAgentItem | undefined;
+    for (const item of state.traySnapshot?.items ?? []) {
+      if (item.item === 'agent' && (item.ref === ref || item.name === ref)) {
+        trayAgent = item;
+        break;
+      }
+    }
+    const swarmSnap = isSwarmRef ? state.swarmSnapshot : undefined;
+    const swarmMember =
+      swarmSnap && swarmMemberName ? swarmSnap.memberByName[swarmMemberName] : undefined;
+    let transcriptAgent: SubagentEntry | undefined;
+    if (!isSwarmRef) {
+      for (let ti = turns.length - 1; ti >= 0 && !transcriptAgent; ti--) {
+        for (const ag of turns[ti]!.agents) {
+          if (ag.kind === 'subagent' && (ag.conversationId ?? ag.id) === dedupKey) {
+            transcriptAgent = ag;
+            break;
+          }
+        }
+      }
+    }
+    const transcriptJob = isSwarmRef
+      ? undefined
+      : jobs.all.find(
+          j => j.agentKind === 'subagent' && (j.conversationId ?? j.id) === dedupKey,
+        );
+
+    const conversationId =
+      trayAgent?.conversationId ??
+      swarmMember?.conversationId ??
+      transcriptAgent?.conversationId ??
+      transcriptJob?.conversationId;
+    if (!conversationId) return false;
+
+    const childTurns = loadSubagentTranscriptTurns(conversationId, {
+      baseBrainDir: this.#baseBrainDir,
+    });
+    if (childTurns.length === 0) return false;
+
+    const name =
+      trayAgent?.name ??
+      swarmMember?.name ??
+      swarmMemberName ??
+      transcriptAgent?.name ??
+      transcriptJob?.title ??
+      'subagent';
+    const status: SubagentViewerDetail['status'] =
+      trayAgent?.status ??
+      (transcriptAgent?.status === 'running'
+        ? 'running'
+        : transcriptAgent?.status === 'failed'
+          ? 'failed'
+          : transcriptAgent?.status === 'aborted'
+            ? 'stopped'
+            : 'done');
+    const model =
+      trayAgent?.model ||
+      formatTrayModelLabel(swarmMember?.model || transcriptAgent?.model || transcriptJob?.model);
+    const agentType =
+      trayAgent?.type || swarmMember?.role || transcriptAgent?.agentType || transcriptJob?.agentType;
+    const task = trayAgent?.task || transcriptAgent?.task || transcriptJob?.title;
+
+    this.store.setFocusedSubagent({
+      ref: trayAgent?.ref ?? ref,
+      name,
+      conversationId,
+      status,
+      ...(model ? { model } : {}),
+      ...(agentType ? { agentType } : {}),
+      ...(task ? { task } : {}),
+      turns: childTurns,
+    });
+    this.scheduler.renderNow();
+    this.syncFocus();
+    return true;
+  }
+
+  async #moveSessionToDir(rawPath: string): Promise<void> {
+    const trimmed = rawPath.trim();
+    const state = this.store.getState();
+    if (!trimmed) {
+      this.store.pushToast(`Current directory: ${state.displayCwd}`, 'info', { ttl: 2600 });
+      this.scheduler.renderNow();
+      return;
+    }
+    const expanded = trimmed.startsWith('~')
+      ? path.join(homedir(), trimmed.slice(1).replace(/^[\\/]+/, ''))
+      : trimmed;
+    const resolved = path.resolve(state.cwd, expanded);
+    if (resolved === state.cwd) return;
+
+    if (state.isStreaming) {
+      this.store.pushToast(
+        'Stop the current turn (Esc) before moving to another folder.',
+        'warning',
+      );
+      this.scheduler.renderNow();
+      return;
+    }
+    if (state.connectionStatus === 'initializing') {
+      this.store.pushToast('Wait for the session to open before moving.', 'warning');
+      this.scheduler.renderNow();
+      return;
+    }
+    let isDir = false;
+    try {
+      isDir = existsSync(resolved) && statSync(resolved).isDirectory();
+    } catch {
+      isDir = false;
+    }
+    if (!isDir) {
+      this.store.pushToast(`Directory not found: ${resolved}`, 'error');
+      this.scheduler.renderNow();
+      return;
+    }
+
+    this.store.setCwd(resolved);
+    this.#acpClient?.setCwd(resolved);
+    this.osc.setWorkingDirectory(resolved);
+    void this.#refreshGitStatus({ force: true });
+
+    const client = this.#acpClient;
+    const sessionId = state.sessionId;
+    if (client && this.#isAcpClientLive(client) && sessionId) {
+      try {
+        await this.#loadSessionWithReplay(client, sessionId, resolved, state.sessionTitle ?? undefined);
+      } catch {
+        await this.#startNewSession();
+      }
+    }
+    await this.#persistSessionAnchorAndOsc().catch(() => {});
+    this.store.pushToast(`Moved workspace to ${normalizeDisplayPath(resolved)}`, 'info', {
+      ttl: 2400,
+    });
+    this.scheduler.renderNow();
+  }
+
+  async #maybeCheckAgyWhatsNew(): Promise<void> {
+    if (this.#agyNewsChecked || this.#shuttingDown) return;
+    if (this.#newsFetcher === undefined && this.#acpSpawn !== undefined) return;
+    const version = this.store.getState().agentVersion ?? this.store.getState().agentInfo?.version;
+    if (!version) return;
+    this.#agyNewsChecked = true;
+    try {
+      const notes = await checkUnseenAgyNews({
+        currentVersion: version,
+        baseDir: this.#newsBaseDir,
+        fetchImpl: this.#newsFetcher,
+      });
+      if (!notes || this.#shuttingDown) return;
+      if (this.store.transcript.turns.length > 0 || !this.store.draft.isEmpty()) {
+        return;
+      }
+      const md = formatAgyReleaseNotesMarkdown(notes, `What's new in agy v${notes.version}`);
+      this.store.transcript.addInfoNotice(md, 'info');
+      recordAgySeenVersion(notes.version, this.#newsBaseDir);
+      this.scheduler.renderNow();
+    } catch {
+      // silent background check failure
+    }
+  }
+
+  async #handleChangelogCommand(): Promise<void> {
+    const version = this.store.getState().agentVersion ?? this.store.getState().agentInfo?.version;
+    if (!version) {
+      this.store.pushToast('agy version is not available yet.', 'warning');
+      this.scheduler.renderNow();
+      return;
+    }
+    const res = await loadAgyReleaseNotes({
+      currentVersion: version,
+      baseDir: this.#newsBaseDir,
+      fetchImpl: this.#newsFetcher,
+    });
+    if (res.ok) {
+      this.store.transcript.addInfoNotice(formatAgyReleaseNotesMarkdown(res.notes), 'info');
+    } else {
+      this.store.transcript.addInfoNotice(
+        `Unable to load release notes for agy v${version}: ${res.error}`,
+        'info',
+      );
+    }
+    this.scheduler.renderNow();
   }
 
   #openSubagentOverlay(ref: string): void {
@@ -10400,6 +10699,7 @@ export class AppController {
       todoProvider,
     };
     this.store.transcript.setPreferNativeSteps(todoProvider === 'native');
+    this.store.setActiveTodoProvider(todoProvider);
     if (todoProvider === 'mcp') {
       this.#todoServer?.seedSession(sessionId, this.store.transcript.todoPhases);
       this.#todoServer?.commitSessionRoute(epoch, sessionId);
@@ -10441,8 +10741,17 @@ export class AppController {
     if (!server) {
       return { mcpServers: [], ...extraDirProp, todoProvider: nonMcpProvider };
     }
+    const candidateServers = [server.openSessionRoute(epoch)];
+    const { kept, skipped } = client.filterMcpServersByCapabilities(candidateServers);
+    if (skipped.length > 0) {
+      this.store.traffic.recordSystem(
+        `Skipped unsupported MCP server(s): ${skipped.join(', ')}`,
+      );
+      server.revokeSessionRoute();
+      return { mcpServers: [], ...extraDirProp, todoProvider: nonMcpProvider };
+    }
     return {
-      mcpServers: [server.openSessionRoute(epoch)],
+      mcpServers: kept,
       ...extraDirProp,
       _meta: {
         antigravity: {
@@ -13358,6 +13667,17 @@ export class AppController {
           },
           onTrayAction: (act, ref) => {
             this.#handleTrayAction(act, ref);
+          },
+          onMoveSession: dir => {
+            void this.#moveSessionToDir(dir);
+          },
+          onFocusSubagent: ref => {
+            if (!this.#focusSubagentTranscript(ref)) {
+              this.#openSubagentOverlay(ref);
+            }
+          },
+          onExitSubagentFocus: () => {
+            this.#exitSubagentFocus();
           },
           onOpenGit: () => {
             void this.#openGitOverlay();

@@ -1001,7 +1001,7 @@ describe('ComposerView working phase intent & AppController Fleet Tray integrati
       const peekEvNodes = [...wire.values()].filter(n => n.p['role'] === 'omp.tray.ev.text');
       expect(peekEvNodes.some(n => String(n.p['text']).includes('router.ts:1-20'))).toBe(true);
 
-      // Opening the Swarm card (`tray.open`) opens the read-only subagent detail overlay rather than Swarm Board
+      // Opening the Swarm card (`tray.open`) enters in-place read-only subagent focus view when transcript exists
       host.input.emitTspEvent({
         ev: 'action',
         sf: 'oma',
@@ -1009,18 +1009,15 @@ describe('ComposerView working phase intent & AppController Fleet Tray integrati
         act: 'tray.open',
         value: 'swarm:alpha',
       });
-      await waitFor(() => harness.controller.store.getState().infoOverlay?.kind === 'subagent');
+      await waitFor(() => harness.controller.store.getState().focusedSubagent?.name === 'alpha');
       expect(harness.controller.store.getState().swarmBoardOpen).toBe(false);
-      const alphaDetail = harness.controller.store.getState().infoOverlay?.subagentDetail;
-      expect(alphaDetail?.ref).toBe('swarm:alpha');
-      expect(alphaDetail?.name).toBe('alpha');
-      expect(alphaDetail?.agentType).toBe('worker');
-      expect(alphaDetail?.task).toContain('Go!');
-      expect(alphaDetail?.tail.some(ev => ev.text.includes('router.ts:1-20'))).toBe(true);
+      wire = harness.replayWire();
+      expect(wire.get('dock.composer.focus')?.p['role']).toBe('omp.composer.focus');
+      expect(wire.get('dock.composer.focus.agent')?.p['text']).toBe('alpha');
 
-      // Close detail overlay via Esc, verify flat `act=ref` fallback (`tray.peek=swarm:beta`) also expands Peek inline
+      // Close focused view via Esc, verify flat `act=ref` fallback (`tray.peek=swarm:beta`) also expands Peek inline
       host.input.emit('\x1b');
-      await waitFor(() => harness.controller.store.getState().infoOverlay === null);
+      await waitFor(() => harness.controller.store.getState().focusedSubagent === null);
       host.input.emitTspEvent({
         ev: 'action',
         sf: 'oma',

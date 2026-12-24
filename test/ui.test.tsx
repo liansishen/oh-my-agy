@@ -13202,18 +13202,9 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     promptResolver!({ stopReason: 'end_turn' });
     promptResolver = null;
     await waitFor(() => !ctx.controller.store.getState().isStreaming);
-    await waitFor(() => ctx.replayWire().has('dock.activity.todo') && ctx.replayWire().get('main.t0-tc-native-steps')?.p['target'] === '1/2');
+    await waitFor(() => ctx.replayWire().has('dock.activity.todo'));
     expect(ctx.replayWire().has('main.plan')).toBe(false);
-    const nativeStepsNode = ctx.replayWire().get('main.t0-tc-native-steps');
-    expect(nativeStepsNode?.p['role']).toBe('omp.tool.todo');
-    expect(nativeStepsNode?.p['status']).toBe('done');
-    expect(nativeStepsNode?.p['collapsed']).toBe(true);
-    expect(nativeStepsNode?.p['frame']).toBe('inline');
-
-    ctx.testHost!.input.emitTspEvent({ ev: 'toggle', sf: 'oma', id: 'main.t0-tc-native-steps', collapsed: false });
-    await waitFor(() => ctx.replayWire().get('main.t0-tc-native-steps')?.p['collapsed'] === false);
-    expect(ctx.replayWire().get('main.t0-tc-native-steps')?.p['frame']).toBe('card');
-    expect(ctx.replayWire().get('main.t0-tc-native-steps.checklist')?.p['mode']).toBe('full');
+    expect(ctx.replayWire().has('main.t0-tc-native-steps')).toBe(false);
 
     await ctx.controller.submitInput('/todo');
     const latestNotice = ctx.controller.store.transcript.turns.flatMap(t => t.notices).at(-1);
@@ -13305,8 +13296,9 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     promptResolver!({ stopReason: 'end_turn' });
     promptResolver = null;
     await waitFor(() => !ctx.controller.store.getState().isStreaming);
-    await waitFor(() => ctx.replayWire().get('main.t1-tc-resumed-native-steps')?.p['target'] === '1/2');
+    await waitFor(() => ctx.replayWire().has('dock.activity.todo'));
     expect(ctx.replayWire().has('main.plan')).toBe(false);
+    expect(ctx.replayWire().has('main.t1-tc-resumed-native-steps')).toBe(false);
 
     const hudPhases = ctx.replayWire().get('dock.activity.todo')?.p['phases'] as Array<{ title: string; items: Array<{ text: string; status: string }> }>;
     expect(hudPhases).toHaveLength(1);
@@ -14087,6 +14079,7 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
       lineCount: 3,
       totalLines: 100,
       hasLineNumbers: true,
+      truncationNotice: 'Showing lines 42-44 of 100',
     });
 
     const parsedPlain = parseReadToolOutput('alpha\nbeta\n');
