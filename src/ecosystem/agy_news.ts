@@ -295,7 +295,7 @@ async function fetchChangelogText(
   fetchImpl: AgyNewsFetchImpl,
 ): Promise<string> {
   const res = await fetchImpl(url, {
-    headers: { 'User-Agent': 'oma/0.6.0-dev' },
+    headers: { 'User-Agent': 'oma/0.6.0' },
     signal: AbortSignal.timeout(NEWS_TIMEOUT_MS),
   });
   if (!res.ok) {

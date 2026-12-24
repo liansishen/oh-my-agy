@@ -457,7 +457,7 @@ describe('U-07 ~ U-14: Transcript roles, write_file diff, expired, reads, ask.fo
       TranscriptView({
         state: store.getState(),
         turns: store.transcript.turns,
-        version: '0.6.0-dev',
+        version: '0.6.0',
         toolPreviewLines: 10,
         now: 2000,
         callbacks: noopTranscriptCallbacks(),
@@ -497,7 +497,7 @@ describe('U-07 ~ U-14: Transcript roles, write_file diff, expired, reads, ask.fo
       TranscriptView({
         state: store.getState(),
         turns: store.transcript.turns,
-        version: '0.6.0-dev',
+        version: '0.6.0',
         toolPreviewLines: 10,
         now: 2000,
         callbacks: {
@@ -710,7 +710,7 @@ describe('U-19 ~ U-27: Usage, Picker/Popup, Ask/Permission, PlanReview, SecretPa
         state: store.getState(),
         info,
         turns: [],
-        version: '0.6.0-dev',
+        version: '0.6.0',
         callbacks: { onClose: () => {} },
       }),
     );
@@ -919,7 +919,7 @@ describe('U-19 ~ U-27: Usage, Picker/Popup, Ask/Permission, PlanReview, SecretPa
       draft: store.draft.getState(),
       turns: [],
       plan: null,
-      version: '0.6.0-dev',
+      version: '0.6.0',
       commands: [],
       trafficEntries: [],
       toolPreviewLines: 5,
@@ -940,7 +940,7 @@ describe('U-19 ~ U-27: Usage, Picker/Popup, Ask/Permission, PlanReview, SecretPa
       draft: store.draft.getState(),
       turns: [],
       plan: null,
-      version: '0.6.0-dev',
+      version: '0.6.0',
       commands: [],
       trafficEntries: [],
       toolPreviewLines: 5,
@@ -1052,7 +1052,7 @@ describe('U-19 ~ U-27: Usage, Picker/Popup, Ask/Permission, PlanReview, SecretPa
             state: store.getState(),
             info: loginInfo,
             turns: [],
-            version: '0.6.0-dev',
+            version: '0.6.0',
             callbacks: { onClose: () => {} },
           }),
         ),
@@ -1068,7 +1068,7 @@ describe('U-19 ~ U-27: Usage, Picker/Popup, Ask/Permission, PlanReview, SecretPa
             state: store.getState(),
             info: sessInfo,
             turns: [],
-            version: '0.6.0-dev',
+            version: '0.6.0',
             callbacks: { onClose: () => {} },
           }),
         ),
@@ -1091,7 +1091,7 @@ describe('U-19 ~ U-27: Usage, Picker/Popup, Ask/Permission, PlanReview, SecretPa
         state: store.getState(),
         info: mcpInfo,
         turns: [],
-        version: '0.6.0-dev',
+        version: '0.6.0',
         callbacks: {
           onClose: () => {},
           onUpdateMcpAddDraft: p => {
