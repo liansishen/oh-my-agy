@@ -8,9 +8,12 @@ import type { AppState } from '../state/store';
 import { transformAgentEmbedsInMarkdown } from './agent_embed';
 import { WELCOME_LOGO_HEIGHT, WELCOME_LOGO_WIDTH } from './assets';
 import { isChecklistStatusFinished, isTodoTaskFinished, mapTodoPhasesToChecklist } from '../state/todo';
+import { formatMultimodalReadDetail } from '../state/subagent_watcher';
 import {
+  buildSnippetDiffsFromEditInput,
   collapseSingleLine,
   estimateTokensFromText,
+  extractWriteContentFromInput,
   formatFullLocalTime,
   formatTurnTime,
   type ActiveQuestionCard,
@@ -67,6 +70,7 @@ export interface TranscriptViewProps {
   readonly totalCompactedTurnCount?: number;
   readonly hasCompactedHistory?: boolean;
   readonly compactedHistoryExpanded?: boolean;
+  readonly readOnlySubagent?: boolean;
   readonly now?: number;
   readonly callbacks: TranscriptCallbacks;
 }
@@ -327,6 +331,7 @@ function computeCompletedTurnMemoKey(
     state.showThinking ? '1' : '0',
     state.expandAllTools ? '1' : '0',
     state.toolDisplayMode,
+    state.activeTodoProvider ?? '',
     state.hour12 ? '1' : '0',
     state.locale ?? 'en',
     state.displayCwd,
@@ -553,14 +558,38 @@ export interface ParsedReadToolOutput {
   readonly lineCount: number;
   readonly totalLines?: number;
   readonly hasLineNumbers: boolean;
+  readonly truncationNotice?: string;
+  readonly cleared?: boolean;
+}
+
+function asInputRecord(raw: unknown): Record<string, unknown> | null {
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed.startsWith('{')) return null;
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : null;
+    } catch {
+      return null;
+    }
+  }
+  return typeof raw === 'object' && raw !== null && !Array.isArray(raw)
+    ? (raw as Record<string, unknown>)
+    : null;
 }
 
 /**
- * Parse `agy` `read_file` tool output by stripping optional `Created At` / `Completed At` /
- * `Showing lines ...` metadata headers and consecutive `<line>: ` prefixes while preserving
- * the starting line number and accurate line count.
+ * Parse `agy` `read_file` tool output by stripping optional `Step Id` / `Created At` /
+ * `Completed At` / `Showing lines ...` metadata headers, `CLEARED` sentinel, and
+ * consecutive `<line>: ` prefixes while preserving starting line number, line count,
+ * and unasked truncation notices.
  */
-export function parseReadToolOutput(rawOutput: string): ParsedReadToolOutput {
+export function parseReadToolOutput(
+  rawOutput: string,
+  rawInput?: unknown,
+): ParsedReadToolOutput {
   if (!rawOutput) {
     return { codeText: '', startLine: 1, lineCount: 0, hasLineNumbers: false };
   }
@@ -571,6 +600,9 @@ export function parseReadToolOutput(rawOutput: string): ParsedReadToolOutput {
   }
 
   let idx = 0;
+  if (idx < lines.length && /^Step Id:\s*\d+\s*$/i.test(lines[idx]!)) {
+    idx++;
+  }
   if (idx < lines.length && /^Created At:\s*/i.test(lines[idx]!)) {
     idx++;
   }
@@ -578,19 +610,47 @@ export function parseReadToolOutput(rawOutput: string): ParsedReadToolOutput {
     idx++;
   }
 
+  let truncationNotice: string | undefined;
+  let bodyEnd = lines.length;
+  if (bodyEnd > idx && lines[bodyEnd - 1]!.startsWith('[File truncated')) {
+    truncationNotice = lines[bodyEnd - 1]!.replace(/^\[|\]$/g, '').trim();
+    bodyEnd -= 1;
+  }
+
+  const remainderTrimmed = lines.slice(idx, bodyEnd).join('\n').trim();
+  if (remainderTrimmed === 'CLEARED') {
+    return {
+      codeText: '',
+      startLine: 1,
+      lineCount: 0,
+      hasLineNumbers: false,
+      cleared: true,
+      truncationNotice: '(output cleared by Antigravity)',
+    };
+  }
+
   let headerStartLine: number | undefined;
+  let headerEndLine: number | undefined;
   let totalLines: number | undefined;
-  if (idx < lines.length) {
+  let showingHeaderRaw: string | undefined;
+  if (idx < bodyEnd) {
     const showingMatch = /^Showing lines?\s+(\d+)(?:\s*[-–]\s*(\d+))?(?:\s+of\s+(\d+))?\b/i.exec(
       lines[idx]!
     );
     if (showingMatch) {
+      showingHeaderRaw = lines[idx]!.trim();
       const parsedStart = Number.parseInt(showingMatch[1]!, 10);
       if (Number.isFinite(parsedStart) && parsedStart >= 1) {
         headerStartLine = parsedStart;
       }
+      if (showingMatch[2]) {
+        const parsedEnd = Number.parseInt(showingMatch[2]!, 10);
+        if (Number.isFinite(parsedEnd) && parsedEnd >= 1) {
+          headerEndLine = parsedEnd;
+        }
+      }
       if (showingMatch[3]) {
-        const parsedTotal = Number.parseInt(showingMatch[3], 10);
+        const parsedTotal = Number.parseInt(showingMatch[3]!, 10);
         if (Number.isFinite(parsedTotal) && parsedTotal >= 1) {
           totalLines = parsedTotal;
         }
@@ -599,7 +659,23 @@ export function parseReadToolOutput(rawOutput: string): ParsedReadToolOutput {
     }
   }
 
-  const bodyLines = lines.slice(idx);
+  if (showingHeaderRaw && totalLines !== undefined && !truncationNotice) {
+    const isWholeFile =
+      headerStartLine === 1 &&
+      (headerEndLine !== undefined ? headerEndLine >= totalLines : false);
+    const inputRec = asInputRecord(rawInput);
+    const askedRange = Boolean(
+      inputRec &&
+        ['StartLine', 'EndLine', 'startLine', 'endLine', 'offset', 'limit'].some(
+          key => inputRec[key] !== undefined && inputRec[key] !== null,
+        ),
+    );
+    if (!isWholeFile && !askedRange) {
+      truncationNotice = showingHeaderRaw;
+    }
+  }
+
+  const bodyLines = lines.slice(idx, bodyEnd);
   if (bodyLines.length === 0) {
     return {
       codeText: '',
@@ -607,6 +683,7 @@ export function parseReadToolOutput(rawOutput: string): ParsedReadToolOutput {
       lineCount: 0,
       ...(totalLines !== undefined ? { totalLines } : {}),
       hasLineNumbers: false,
+      ...(truncationNotice ? { truncationNotice } : {}),
     };
   }
 
@@ -644,6 +721,7 @@ export function parseReadToolOutput(rawOutput: string): ParsedReadToolOutput {
       lineCount: strippedLines.length,
       ...(totalLines !== undefined ? { totalLines } : {}),
       hasLineNumbers: true,
+      ...(truncationNotice ? { truncationNotice } : {}),
     };
   }
 
@@ -653,15 +731,32 @@ export function parseReadToolOutput(rawOutput: string): ParsedReadToolOutput {
     lineCount: bodyLines.length,
     ...(totalLines !== undefined ? { totalLines } : {}),
     hasLineNumbers: false,
+    ...(truncationNotice ? { truncationNotice } : {}),
   };
+}
+
+export function resolveEffectiveToolDiffs(tool: ToolCallItem): readonly ToolDiffItem[] {
+  if (tool.diffs.length > 0) return tool.diffs;
+  if (tool.displayName === 'edit') {
+    return buildSnippetDiffsFromEditInput(tool);
+  }
+  return [];
+}
+
+function countContentLines(content: string): number {
+  if (content.length === 0) return 0;
+  const normalized = content.replace(/\r\n/g, '\n');
+  const trimmedTrailing = normalized.endsWith('\n') ? normalized.slice(0, -1) : normalized;
+  return trimmedTrailing.length === 0 ? 0 : trimmedTrailing.split('\n').length;
 }
 
 function computeToolMeta(tool: ToolCallItem): readonly (readonly SpanData[])[] | undefined {
   const meta: Array<readonly SpanData[]> = [];
-  if (tool.diffs.length > 0) {
+  const effectiveDiffs = resolveEffectiveToolDiffs(tool);
+  if (effectiveDiffs.length > 0) {
     let added = 0;
     let removed = 0;
-    for (const d of tool.diffs) {
+    for (const d of effectiveDiffs) {
       const stats = getDiffLineStats(d);
       added += stats.added;
       removed += stats.removed;
@@ -671,15 +766,31 @@ function computeToolMeta(tool: ToolCallItem): readonly (readonly SpanData[])[] |
     if (added > 0 && removed > 0) spans.push({ t: ' ' });
     if (removed > 0) spans.push({ t: `−${removed}`, s: 'del mono' });
     if (spans.length > 0) meta.push(spans);
-  } else if (tool.displayName === 'read' && tool.outputText.length > 0) {
-    const parsed = parseReadToolOutput(tool.outputText);
-    if (parsed.lineCount > 0) {
-      meta.push([
-        {
-          t: `${parsed.lineCount} ${parsed.lineCount === 1 ? 'line' : 'lines'}`,
-          s: 'muted mono',
-        },
-      ]);
+  } else if (tool.displayName === 'write') {
+    const writeContent = extractWriteContentFromInput(tool.rawInput, tool.args);
+    if (writeContent !== undefined && writeContent.length > 0) {
+      const lines = countContentLines(writeContent);
+      if (lines > 0) {
+        meta.push([
+          { t: `${lines} ${lines === 1 ? 'line' : 'lines'}`, s: 'muted mono' },
+        ]);
+      }
+    }
+  } else if (tool.displayName === 'read') {
+    const mmDetail = formatMultimodalReadDetail(asInputRecord(tool.rawInput ?? tool.args));
+    if (mmDetail) {
+      meta.push([{ t: mmDetail, s: 'muted mono' }]);
+    }
+    if (tool.outputText.length > 0) {
+      const parsed = parseReadToolOutput(tool.outputText, tool.rawInput ?? tool.args);
+      if (parsed.lineCount > 0) {
+        meta.push([
+          {
+            t: `${parsed.lineCount} ${parsed.lineCount === 1 ? 'line' : 'lines'}`,
+            s: 'muted mono',
+          },
+        ]);
+      }
     }
   }
   if (tool.backgroundRunning) {
@@ -861,8 +972,9 @@ function renderToolBody(
 
   const children: JSX.Element[] = [];
 
-  if (tool.diffs.length > 0) {
-    tool.diffs.forEach((d, idx) => {
+  const effectiveDiffs = resolveEffectiveToolDiffs(tool);
+  if (effectiveDiffs.length > 0) {
+    effectiveDiffs.forEach((d, idx) => {
       children.push(
         <diff
           key={`diff-${idx}`}
@@ -873,6 +985,24 @@ function renderToolBody(
         />
       );
     });
+  } else if (tool.displayName === 'write') {
+    const writeContent = extractWriteContentFromInput(tool.rawInput, tool.args);
+    if (writeContent !== undefined && writeContent.length > 0) {
+      const lowerTarget = (tool.target ?? '').toLowerCase();
+      if (lowerTarget.endsWith('.mmd') || lowerTarget.endsWith('.mermaid')) {
+        children.push(<md key="write-figure" text={`\`\`\`mermaid\n${writeContent}\n\`\`\``} />);
+      } else {
+        children.push(
+          node('code', {
+            key: 'write-out',
+            text: writeContent,
+            path: tool.target,
+            numbers: true,
+            preview: { lines: Math.min(toolPreviewLines, 8) },
+          }),
+        );
+      }
+    }
   }
 
   if (tool.outputText.length > 0) {
@@ -883,7 +1013,7 @@ function renderToolBody(
     ) {
       children.push(<md key="out" text={tool.outputText} />);
     } else if (tool.displayName === 'read') {
-      const parsed = parseReadToolOutput(tool.outputText);
+      const parsed = parseReadToolOutput(tool.outputText, tool.rawInput ?? tool.args);
       const fileRow = renderToolFileRow(tool);
       if (fileRow) children.push(fileRow);
       if (parsed.codeText.length > 0) {
@@ -896,6 +1026,16 @@ function renderToolBody(
             ...(parsed.startLine > 1 ? { start: parsed.startLine } : {}),
             preview: { lines: toolPreviewLines },
           })
+        );
+      }
+      if (parsed.truncationNotice) {
+        children.push(
+          <text
+            key="notice"
+            role="omp.tool.notice"
+            spans={[{ t: parsed.truncationNotice, s: 'dim' }]}
+            wrap="word"
+          />
         );
       }
     } else {
@@ -1011,8 +1151,9 @@ function renderToolItem(
   turnStatus: TranscriptTurn['status'],
   now: number,
   callbacks: TranscriptCallbacks,
-  nodeKey: string = tool.toolCallId
-): JSX.Element {
+  nodeKey: string = tool.toolCallId,
+  hideSuccessfulUpdateSteps = false,
+): JSX.Element | null {
   const isAsk = tool.status === 'ask';
   const isBgRunning = Boolean(tool.backgroundRunning);
   const effectiveStatus = isBgRunning ? 'running' : tool.status;
@@ -1143,6 +1284,9 @@ function renderToolItem(
 
   if (tool.isUpdateSteps) {
     const isFailedCall = tool.acpStatus === 'failed';
+    if (hideSuccessfulUpdateSteps && !isFailedCall && !isAsk) {
+      return null;
+    }
     const entries = isFailedCall ? undefined : tool.updateStepsEntries;
     const hasEntries = Boolean(entries && entries.length > 0);
     const failedCount = entries ? entries.filter(e => e.status === 'blocked').length : 0;
@@ -1799,6 +1943,8 @@ function renderTurnFooterNodes(
  */
 export function TranscriptView(props: TranscriptViewProps): JSX.Element {
   const { state, turns, version, toolPreviewLines, evictedNodeIds, callbacks } = props;
+  const readOnlySubagent = Boolean(props.readOnlySubagent);
+  const hideSuccessfulUpdateSteps = state.activeTodoProvider === 'native';
   const locale = state.locale ?? 'en';
   const isZh = locale === 'zh-CN';
   const tr = createTranslator(locale);
@@ -1836,7 +1982,7 @@ export function TranscriptView(props: TranscriptViewProps): JSX.Element {
 
   return (
     <col role="omp.transcript">
-      {turns.length === 0 && !hasCompactedHistory ? (
+      {turns.length === 0 && !hasCompactedHistory && !readOnlySubagent ? (
         <card key="welcome" role="omp.welcome">
           <row key="lockup" align="center" gap="md" role="omp.welcome.lockup">
             {state.welcomeLogoBlobId ? (
@@ -1992,6 +2138,7 @@ export function TranscriptView(props: TranscriptViewProps): JSX.Element {
                     { id: 'edit-resend', label: tr('transcript.menu.editResend'), icon: 'pencil' },
                     { id: 'retry-turn', label: tr('transcript.menu.retryTurn'), icon: 'restart' },
                     ...(state.supportsFork &&
+                    !readOnlySubagent &&
                     turn.status !== 'streaming' &&
                     turn.forkMessageId &&
                     callbacks.onForkTurn
@@ -2068,7 +2215,8 @@ export function TranscriptView(props: TranscriptViewProps): JSX.Element {
             if (isEvicted(nodeKey)) return;
             const isFinalAssistantGroup = groupIdx === lastAssistantGroupIdx;
             const canForkAssistant = Boolean(
-              isFinalAssistantGroup &&
+              !readOnlySubagent &&
+                isFinalAssistantGroup &&
                 turn.status !== 'streaming' &&
                 state.supportsFork &&
                 turn.forkMessageId &&
@@ -2222,18 +2370,22 @@ export function TranscriptView(props: TranscriptViewProps): JSX.Element {
             if (isEvicted(nodeKey)) return;
             turnNodes.push(
               <col key={nodeKey} role="omp.activity" hidden>
-                {group.tools.map(tool =>
-                  renderToolItem(
-                    tool,
-                    [],
-                    toolPreviewLines,
-                    state.expandAllTools,
-                    state.toolDisplayMode,
-                    turn.status,
-                    now,
-                    callbacks
+                {group.tools
+                  .map(tool =>
+                    renderToolItem(
+                      tool,
+                      [],
+                      toolPreviewLines,
+                      state.expandAllTools,
+                      state.toolDisplayMode,
+                      turn.status,
+                      now,
+                      callbacks,
+                      undefined,
+                      hideSuccessfulUpdateSteps,
+                    )
                   )
-                )}
+                  .filter((n): n is JSX.Element => n !== null)}
               </col>
             );
             return;
@@ -2284,8 +2436,11 @@ export function TranscriptView(props: TranscriptViewProps): JSX.Element {
                       state.toolDisplayMode,
                       turn.status,
                       now,
-                      callbacks
+                      callbacks,
+                      undefined,
+                      hideSuccessfulUpdateSteps,
                     );
+                    if (!toolNode) return [];
                     const step = stepTelemetryByToolId.get(tool.toolCallId);
                     if (!step) {
                       return [toolNode];
@@ -2312,19 +2467,20 @@ export function TranscriptView(props: TranscriptViewProps): JSX.Element {
             const relatedAgents = turn.agents.filter(
               a => a.toolCallId === group.tool.toolCallId
             );
-            turnNodes.push(
-              renderToolItem(
-                group.tool,
-                relatedAgents,
-                toolPreviewLines,
-                state.expandAllTools,
-                state.toolDisplayMode,
-                turn.status,
-                now,
-                callbacks,
-                nodeKey
-              )
+            const renderedTool = renderToolItem(
+              group.tool,
+              relatedAgents,
+              toolPreviewLines,
+              state.expandAllTools,
+              state.toolDisplayMode,
+              turn.status,
+              now,
+              callbacks,
+              nodeKey,
+              hideSuccessfulUpdateSteps,
             );
+            if (!renderedTool) return;
+            turnNodes.push(renderedTool);
             const step = stepTelemetryByToolId.get(group.tool.toolCallId);
             if (step) {
               const stepKey = `${turnPrefix}step-usage-${step.stepOrdinal}`;
@@ -2368,14 +2524,14 @@ export function TranscriptView(props: TranscriptViewProps): JSX.Element {
         return turnNodes;
       })}
 
-      {state.activeQuestion
+      {!readOnlySubagent && state.activeQuestion
         ? renderQuestionMetaBanner(state.activeQuestion, state.queuedQuestionCount, locale)
         : null}
-      {state.activeQuestion
+      {!readOnlySubagent && state.activeQuestion
         ? renderQuestionCard(state.activeQuestion, state.queuedQuestionCount, callbacks, locale)
         : null}
 
-      {state.authRequired ? (
+      {!readOnlySubagent && state.authRequired ? (
         <card
           key="auth-required"
           head={tr('transcript.auth.head')}
@@ -2423,7 +2579,7 @@ export function TranscriptView(props: TranscriptViewProps): JSX.Element {
         </card>
       ) : null}
 
-      {state.crashError ? (
+      {!readOnlySubagent && state.crashError ? (
         <card
           key="crash-banner"
           role="omp.error"

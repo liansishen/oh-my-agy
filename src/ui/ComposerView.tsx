@@ -133,6 +133,9 @@ export interface ComposerCallbacks {
   readonly onOpenJobs?: (jobId?: string) => void;
   readonly onOpenGit?: () => void;
   readonly onTrayAction?: (act: string, ref: string) => void;
+  readonly onMoveSession?: (dir: string) => void;
+  readonly onFocusSubagent?: (nameOrRef: string) => void;
+  readonly onExitSubagentFocus?: () => void;
   readonly onEditQueuedMessage?: (id: string) => void;
   readonly onSteerQueuedMessage?: (id: string) => void;
   readonly onCancelQueuedCompaction?: (id: string) => void;
@@ -201,6 +204,7 @@ export interface StreamingWorkingPhaseOptions {
   readonly jobLines?: readonly JobLineItem[];
   readonly isSwarmWorking?: boolean;
   readonly swarmWorkingCount?: number;
+  readonly activePlanStep?: string;
   readonly now?: number;
 }
 
@@ -314,7 +318,7 @@ export function resolveStreamingWorkingPhase(
   }
 
   return {
-    label: 'Working…',
+    label: options?.activePlanStep?.trim() || 'Working…',
     startedAt: latestEndedAt ?? workingStartedAt ?? activeTurn.startedAt,
   };
 }
@@ -552,6 +556,11 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
   const swarmWorkingNames = state.swarmWorkingNames ?? [];
   const swarmWorkingCount =
     state.swarmSnapshot?.counts.workingMembers ?? swarmWorkingNames.length;
+  const activePlanStep =
+    plan?.phases
+      ?.flatMap(p => p.items)
+      .find(item => item.status === 'active')?.text ??
+    plan?.entries.find(item => item.status === 'active')?.text;
   const streamingPhase =
     !hasPendingApproval && state.isStreaming
       ? resolveStreamingWorkingPhase(activeTurn, workingStartedAt, {
@@ -559,6 +568,7 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
           jobLines: state.jobLines,
           isSwarmWorking,
           swarmWorkingCount,
+          activePlanStep,
           now,
         })
       : undefined;
@@ -1087,7 +1097,65 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
         role="omp.editor"
         folded={hasActiveQuestion ? true : undefined}
         tone={state.isStreaming || hasActiveBgTasks ? 'pending' : undefined}
+        onAction={{
+          'session.move': ev => {
+            const dir = typeof ev.value === 'string' ? ev.value : '';
+            callbacks.onMoveSession?.(dir);
+          },
+          'focus:Main': () => callbacks.onExitSubagentFocus?.(),
+          ...Object.fromEntries(
+            (tray?.items ?? [])
+              .filter(item => item.item === 'agent')
+              .map(item => [`focus:${item.name}`, () => callbacks.onFocusSubagent?.(item.ref)]),
+          ),
+        }}
       >
+        {state.focusedSubagent ? (
+          <row key="focus" role="omp.composer.focus" gap="xs" align="center">
+            <icon key="eye" name="eye" />
+            <row
+              key="main"
+              gap="xs"
+              align="center"
+              actions={{ click: 'focus:Main' }}
+              onClick={() => callbacks.onExitSubagentFocus?.()}
+            >
+              <text key="label" text="Main" wrap="none" />
+              <icon key="arrow" name="chevron-right" tone="muted" />
+            </row>
+            <text
+              key="agent"
+              role="omp.composer.agent"
+              text={state.focusedSubagent.name}
+              wrap="none"
+              truncate="end"
+              grow={1}
+            />
+            {state.focusedSubagent.model ? (
+              <badge key="model" text={state.focusedSubagent.model} tone="muted" />
+            ) : null}
+            <badge
+              key="status"
+              text={state.focusedSubagent.status}
+              tone={
+                state.focusedSubagent.status === 'failed'
+                  ? 'error'
+                  : state.focusedSubagent.status === 'running'
+                    ? 'warning'
+                    : 'muted'
+              }
+            />
+            <button
+              key="back"
+              text="Back"
+              size="sm"
+              keys={['escape']}
+              actions={{ click: 'focus:Main' }}
+              onClick={() => callbacks.onExitSubagentFocus?.()}
+            />
+          </row>
+        ) : (
+        <>
         <meter
           key="context"
           role="omp.composer.context"
@@ -1427,6 +1495,8 @@ export function ComposerView(props: ComposerViewProps): JSX.Element {
             ))}
           </html.div>
         ) : null}
+        </>
+        )}
       </col>
     </col>
   );

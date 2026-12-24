@@ -318,7 +318,7 @@ function buildPeekButtons(
     buttons.push(
       <PeekButton
         nodeKey="open"
-        text="Open"
+        text="Open transcript"
         actName="tray.open"
         refValue={item.ref}
         keys={['enter']}

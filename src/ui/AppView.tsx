@@ -188,14 +188,15 @@ export function buildAppView(props: AppViewProps): ViewInput {
   const main: JSX.Element = (
     <TranscriptView
       state={state}
-      turns={transcriptTurns ?? turns}
+      turns={state.focusedSubagent ? state.focusedSubagent.turns : (transcriptTurns ?? turns)}
       version={version}
       toolPreviewLines={toolPreviewLines}
-      evictedNodeIds={evictedNodeIds}
-      hiddenCompactedTurnCount={hiddenCompactedTurnCount}
-      totalCompactedTurnCount={totalCompactedTurnCount}
-      hasCompactedHistory={hasCompactedHistory}
-      compactedHistoryExpanded={compactedHistoryExpanded}
+      evictedNodeIds={state.focusedSubagent ? undefined : evictedNodeIds}
+      hiddenCompactedTurnCount={state.focusedSubagent ? 0 : hiddenCompactedTurnCount}
+      totalCompactedTurnCount={state.focusedSubagent ? 0 : totalCompactedTurnCount}
+      hasCompactedHistory={state.focusedSubagent ? false : hasCompactedHistory}
+      compactedHistoryExpanded={state.focusedSubagent ? false : compactedHistoryExpanded}
+      readOnlySubagent={Boolean(state.focusedSubagent)}
       now={now}
       callbacks={callbacks.transcript}
     />
