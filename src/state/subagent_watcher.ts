@@ -6,9 +6,18 @@
  * monitoring 4-10 parallel Swarm workers stays lightweight and non-blocking.
  */
 
+import * as fsSync from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { resolveAgyAppDataDir } from '../config/agy_settings';
+import {
+  classifyChildProgress,
+  isSafeSubagentPath,
+  queryChildConversations,
+  verifySubagentLaunch,
+  type ChildProgressStatus,
+} from './agy_subagent_db';
 import {
   extractTokenFields,
   getTranscriptPath,
@@ -78,6 +87,8 @@ export interface SubagentToolEvent {
 
 export interface SubagentTranscriptSnapshot {
   readonly conversationId: string;
+  readonly launchToolCallId?: string;
+  readonly authoritativeStatus?: ChildProgressStatus;
   readonly firstTimestampMs?: number;
   readonly lastActivityMs?: number;
   readonly model?: string;
@@ -107,6 +118,13 @@ export interface WatchedJobLogTarget {
 
 export interface SubagentActivityWatcherOptions {
   readonly pathOpts?: TranscriptPathOptions;
+  readonly parentSessionId?: string | null;
+  readonly appDataDir?: string;
+  readonly onAuthoritativeChild?: (event: {
+    readonly childSessionId: string;
+    readonly toolCallId: string;
+    readonly status: ChildProgressStatus;
+  }) => void;
   readonly intervalMs?: number;
   readonly now?: () => number;
   readonly onChange: () => void;
@@ -609,6 +627,8 @@ function parseGenericCompletedAt(raw: Record<string, unknown>, content: string):
 interface MutableConversationState {
   readonly conversationId: string;
   readonly filePath: string;
+  launchToolCallId?: string;
+  authoritativeStatus?: ChildProgressStatus;
   active: boolean;
   byteOffset: number;
   lastMtimeMs: number | null;
@@ -640,6 +660,9 @@ interface MutableJobLogState {
 
 export class SubagentActivityWatcher {
   private readonly _pathOpts: TranscriptPathOptions;
+  private _parentSessionId: string | null;
+  private readonly _appDataDir: string;
+  private readonly _onAuthoritativeChild?: SubagentActivityWatcherOptions['onAuthoritativeChild'];
   private readonly _intervalMs: number;
   private readonly _now: () => number;
   private readonly _onChange: () => void;
@@ -657,6 +680,12 @@ export class SubagentActivityWatcher {
 
   constructor(options: SubagentActivityWatcherOptions) {
     this._pathOpts = options.pathOpts ?? {};
+    this._parentSessionId = options.parentSessionId ?? null;
+    this._appDataDir =
+      options.appDataDir ??
+      options.pathOpts?.appDataDir ??
+      resolveAgyAppDataDir({ geminiDir: options.pathOpts?.geminiDir });
+    this._onAuthoritativeChild = options.onAuthoritativeChild;
     this._intervalMs = Math.max(
       MIN_POLL_INTERVAL_MS,
       options.intervalMs ?? DEFAULT_POLL_INTERVAL_MS,
@@ -801,13 +830,14 @@ export class SubagentActivityWatcher {
       let changed = false;
       do {
         this._refreshQueued = false;
+        const dbChanged = this.pollAuthoritativeDb();
         const convList = Array.from(this._conversations.values());
         const logList = Array.from(this._jobLogs.values());
         const results = await Promise.all([
           ...convList.map(c => this.pollConversation(c)),
           ...logList.map(l => this.pollJobLog(l)),
         ]);
-        if (results.some(Boolean)) {
+        if (dbChanged || results.some(Boolean)) {
           changed = true;
         }
       } while (this._refreshQueued && !this._disposed);
@@ -852,6 +882,103 @@ export class SubagentActivityWatcher {
       clearInterval(this._timer);
       this._timer = undefined;
     }
+  }
+
+  setParentSessionId(parentSessionId: string | null): void {
+    this._parentSessionId = parentSessionId?.trim() || null;
+  }
+
+  private pollAuthoritativeDb(): boolean {
+    if (!this._parentSessionId || !this._appDataDir) return false;
+    const children = queryChildConversations(this._appDataDir, this._parentSessionId);
+    if (!children || children.length === 0) return false;
+    let changed = false;
+    for (const row of children) {
+      const existing = this._conversations.get(row.conversationId);
+      const launchCallId =
+        existing?.launchToolCallId ??
+        verifySubagentLaunch(this._appDataDir, this._parentSessionId, row.conversationId) ??
+        undefined;
+      if (!launchCallId) continue;
+      let steps: Array<{ type?: string; status?: string; tool_calls?: unknown[] }> = [];
+      if (
+        isSafeSubagentPath(this._appDataDir, [
+          'brain',
+          row.conversationId,
+          '.system_generated',
+          'logs',
+        ])
+      ) {
+        const logPath = path.join(
+          this._appDataDir,
+          'brain',
+          row.conversationId,
+          '.system_generated',
+          'logs',
+          'transcript.jsonl',
+        );
+        try {
+          const st = fsSync.lstatSync(logPath);
+          if (st.isFile() && !st.isSymbolicLink() && st.size <= 4 * 1024 * 1024) {
+            const raw = fsSync.readFileSync(logPath, 'utf8');
+            for (const line of raw.split(/\r?\n/)) {
+              const trimmed = line.trim();
+              if (!trimmed) continue;
+              try {
+                const parsed: unknown = JSON.parse(trimmed);
+                if (isPlainObject(parsed)) {
+                  steps.push(parsed as { type?: string; status?: string; tool_calls?: unknown[] });
+                }
+              } catch {
+                // ignore malformed trailing line
+              }
+            }
+          }
+        } catch {
+          // ignore missing log file
+        }
+      }
+      const status = classifyChildProgress(steps, row.status, row.notFullyIdle, row.killed);
+      if (existing) {
+        if (existing.launchToolCallId !== launchCallId || existing.authoritativeStatus !== status) {
+          existing.launchToolCallId = launchCallId;
+          existing.authoritativeStatus = status;
+          existing.revision += 1;
+          existing.cachedSnapshot = undefined;
+          changed = true;
+        }
+        if (status === 'running' && !existing.active) {
+          existing.active = true;
+          changed = true;
+        }
+      } else {
+        this._conversations.set(row.conversationId, {
+          conversationId: row.conversationId,
+          filePath: getTranscriptPath(row.conversationId, this._pathOpts),
+          launchToolCallId: launchCallId,
+          authoritativeStatus: status,
+          active: status === 'running',
+          byteOffset: 0,
+          lastMtimeMs: null,
+          pendingBytes: Buffer.alloc(0),
+          skippingOversizedLine: false,
+          discardPartialFirstLine: false,
+          atStartOfFile: true,
+          totalTokens: 0,
+          toolCount: 0,
+          spans: [],
+          openIndices: [],
+          revision: 1,
+        });
+        changed = true;
+      }
+      this._onAuthoritativeChild?.({
+        childSessionId: row.conversationId,
+        toolCallId: launchCallId,
+        status,
+      });
+    }
+    return changed;
   }
 
   private async pollConversation(state: MutableConversationState): Promise<boolean> {
@@ -1216,6 +1343,8 @@ export class SubagentActivityWatcher {
 
     return {
       conversationId: state.conversationId,
+      ...(state.launchToolCallId !== undefined ? { launchToolCallId: state.launchToolCallId } : {}),
+      ...(state.authoritativeStatus !== undefined ? { authoritativeStatus: state.authoritativeStatus } : {}),
       ...(state.firstTimestampMs !== undefined ? { firstTimestampMs: state.firstTimestampMs } : {}),
       ...(state.lastActivityMs !== undefined ? { lastActivityMs: state.lastActivityMs } : {}),
       ...(state.model !== undefined ? { model: state.model } : {}),
