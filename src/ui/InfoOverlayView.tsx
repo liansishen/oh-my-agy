@@ -24,6 +24,7 @@ import {
   formatContextUsage,
   type AppState,
   type InfoOverlayState,
+  type McpAddDraftState,
 } from '../state/store';
 import {
   TRAY_GLYPHS,
@@ -50,6 +51,10 @@ export interface InfoOverlayCallbacks {
   readonly onStopJob?: () => void;
   readonly onDetachJob?: (jobId: string) => void;
   readonly onRefreshUsage?: () => void;
+  readonly onStartLogin?: () => void;
+  readonly onUpdateMcpAddDraft?: (patch: Partial<McpAddDraftState>) => void;
+  readonly onSubmitMcpAdd?: () => void;
+  readonly onOpenSessionInfo?: () => void;
 }
 
 function getInfoLocale(state: AppState): SupportedLocale {
@@ -394,6 +399,7 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
         anchor="center"
         size="lg"
         modal
+        lightDismiss={true}
         role="omp.overlay.subagent"
         head={detail.name}
         icon="agent"
@@ -457,6 +463,7 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
           anchor="center"
           size="lg"
           modal
+          lightDismiss={true}
           role="omp.overlay.jobs"
           head={tr('overlay.jobs.head')}
           foot={renderCloseFooter(callbacks.onClose)}
@@ -606,6 +613,7 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
         anchor="center"
         size="lg"
         modal
+        lightDismiss={true}
         role="omp.overlay.jobs"
         head={tr('overlay.jobs.head')}
         meta={summaryText}
@@ -788,6 +796,7 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
         anchor="center"
         size="md"
         modal
+        lightDismiss={false}
         tone="warning"
         role="omp.overlay.logout"
         head={isZh ? tr('overlay.logout.head') : 'Sign out of Antigravity?'}
@@ -847,6 +856,256 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
     );
   }
 
+  if (info.kind === 'login') {
+    const locale = getInfoLocale(state);
+    const isZh = locale === 'zh-CN';
+    return (
+      <overlay
+        key="info"
+        anchor="center"
+        size="md"
+        modal
+        lightDismiss={false}
+        role="omp.overlay.login"
+        head={isZh ? '登录 Antigravity' : 'Sign in to Antigravity'}
+        icon="signIn"
+        foot={
+          <row key="actions" role="omp.actions" gap="sm" justify="end">
+            <button
+              key="cancel"
+              role="omp.btn"
+              keys={['escape']}
+              onClick={() => callbacks.onClose()}
+            >
+              {isZh ? '取消' : 'Cancel'}
+            </button>
+            <button
+              key="start"
+              role="omp.btn"
+              variant="primary"
+              icon="signIn"
+              onClick={() => callbacks.onStartLogin?.()}
+            >
+              {isZh ? '开始登录' : 'Start login'}
+            </button>
+          </row>
+        }
+      >
+        <col key="login-body" gap="sm">
+          <text
+            key="status"
+            wrap="word"
+            text={
+              info.loginStatus ||
+              info.message ||
+              (isZh
+                ? '使用 Antigravity CLI 完成账号授权后即可继续对话。'
+                : 'Complete authentication via the Antigravity CLI to continue.')
+            }
+          />
+          {info.loginUrl && isSafeHttpsUrl(info.loginUrl) ? (
+            <text
+              key="url"
+              role="omp.login.url"
+              spans={[{ t: info.loginUrl, s: 'link', href: info.loginUrl }]}
+              wrap="word"
+            />
+          ) : null}
+        </col>
+      </overlay>
+    );
+  }
+
+  if (info.kind === 'mcp_add') {
+    const locale = getInfoLocale(state);
+    const isZh = locale === 'zh-CN';
+    const draft: McpAddDraftState = info.mcpAddDraft ?? {
+      name: '',
+      transport: 'stdio',
+      command: '',
+      url: '',
+      args: '',
+    };
+    const spliceField = (
+      prev: string,
+      ev: { readonly from: number; readonly to: number; readonly len: number; readonly text: string },
+    ): string | null => {
+      if (ev.len !== prev.length) return null;
+      return prev.slice(0, ev.from) + ev.text.replace(/[\r\n]/g, '') + prev.slice(ev.to);
+    };
+    return (
+      <overlay
+        key="info"
+        anchor="center"
+        size="md"
+        modal
+        lightDismiss={false}
+        role="omp.overlay.mcpAdd"
+        head={isZh ? '添加 MCP 服务' : 'Add MCP server'}
+        icon="mcp"
+        foot={
+          <row key="actions" role="omp.actions" gap="sm" justify="end">
+            <button key="cancel" role="omp.btn" keys={['escape']} onClick={() => callbacks.onClose()}>
+              {isZh ? '取消' : 'Cancel'}
+            </button>
+            <button
+              key="save"
+              role="omp.btn"
+              variant="primary"
+              keys={['enter']}
+              onClick={() => callbacks.onSubmitMcpAdd?.()}
+            >
+              {isZh ? '添加' : 'Add'}
+            </button>
+          </row>
+        }
+      >
+        <col key="mcp-add-body" gap="sm">
+          <text
+            key="title"
+            role="omp.mcpAdd.title"
+            spans={[{ t: isZh ? '配置新的 MCP 服务连接' : 'Configure a new MCP server', s: 'strong' }]}
+          />
+          <text
+            key="lead"
+            role="omp.mcpAdd.lead"
+            spans={[{ t: isZh ? '支持 stdio 命令与 HTTP 端点。' : 'Supports stdio commands and HTTP endpoints.', s: 'muted' }]}
+          />
+          <row key="field-name" role="omp.form.field" gap="sm" align="center">
+            <text key="lbl" text={isZh ? '名称' : 'Name'} wrap="none" />
+            <input
+              key="name"
+              text={draft.name}
+              placeholder="my-server"
+              onEdit={ev => {
+                const next = spliceField(draft.name, ev);
+                if (next !== null) callbacks.onUpdateMcpAddDraft?.({ name: next, error: undefined });
+              }}
+            />
+          </row>
+          <row key="field-transport" role="omp.form.field" gap="sm" align="center">
+            <text key="lbl" text={isZh ? '协议' : 'Transport'} wrap="none" />
+            <text key="tag" role="omp.mcpAdd.tag" spans={[{ t: draft.transport, s: 'accent mono' }]} />
+            <button
+              key="toggle"
+              role="omp.btn"
+              size="sm"
+              text={draft.transport === 'stdio' ? '→ http' : '→ stdio'}
+              onClick={() =>
+                callbacks.onUpdateMcpAddDraft?.({
+                  transport: draft.transport === 'stdio' ? 'http' : 'stdio',
+                })
+              }
+            />
+          </row>
+          {draft.transport === 'stdio' ? (
+            <row key="field-cmd" role="omp.form.field" gap="sm" align="center">
+              <text key="lbl" text={isZh ? '命令' : 'Command'} wrap="none" />
+              <input
+                key="cmd"
+                text={draft.command}
+                placeholder="npx -y @modelcontextprotocol/server-filesystem"
+                onEdit={ev => {
+                  const next = spliceField(draft.command, ev);
+                  if (next !== null) {
+                    callbacks.onUpdateMcpAddDraft?.({ command: next, error: undefined });
+                  }
+                }}
+              />
+            </row>
+          ) : (
+            <row key="field-url" role="omp.form.field" gap="sm" align="center">
+              <text key="lbl" text="URL" wrap="none" />
+              <input
+                key="url"
+                text={draft.url}
+                placeholder="https://example.com/mcp"
+                onEdit={ev => {
+                  const next = spliceField(draft.url, ev);
+                  if (next !== null) callbacks.onUpdateMcpAddDraft?.({ url: next, error: undefined });
+                }}
+              />
+            </row>
+          )}
+          <text
+            key="note"
+            role="omp.mcpAdd.note"
+            spans={[{ t: isZh ? '保存后将写入 agy MCP 配置并自动刷新列表。' : 'Saved to agy MCP configuration and refreshed automatically.', s: 'dim' }]}
+            wrap="word"
+          />
+          {draft.error ? (
+            <text key="err" role="omp.mcpAdd.error" spans={[{ t: draft.error, s: 'error' }]} wrap="word" />
+          ) : null}
+        </col>
+      </overlay>
+    );
+  }
+
+  if (info.kind === 'session_info') {
+    const locale = getInfoLocale(state);
+    const isZh = locale === 'zh-CN';
+    const metrics = state.sessionMetrics;
+    const totalTokens = (metrics?.totalInputTokens ?? 0) + (metrics?.totalOutputTokens ?? 0);
+    const features = [
+      state.supportsAside ? 'aside' : null,
+      state.supportsTray ? 'tray' : null,
+      state.supportsJobs ? 'jobs' : null,
+      state.supportsInlineSurface ? 'inline' : null,
+      state.supportsWindowedPicker ? 'window' : null,
+      state.supportsPickerTap ? 'picker-tap' : null,
+      state.supportsAnnotate ? 'annotate' : null,
+      state.supportsLinks ? 'links' : null,
+    ].filter(Boolean);
+    return (
+      <overlay
+        key="info"
+        anchor="center"
+        size="lg"
+        modal
+        lightDismiss={true}
+        role="omp.overlay.sessionInfo"
+        head={isZh ? '会话信息' : 'Session info'}
+        icon="info"
+        meta={state.sessionId || undefined}
+        foot={renderCloseFooter(callbacks.onClose)}
+      >
+        <col key="info-body" gap="md">
+          <section key="meta" role="omp.info.group" head={isZh ? '会话元数据' : 'Session'}>
+            <kv
+              key="kv"
+              role="omp.info.kv"
+              layout="grid"
+              items={[
+                { k: [{ t: 'ID', s: 'muted' }], v: [{ t: state.sessionId || '(none)', s: 'mono dim' }] },
+                { k: [{ t: isZh ? '目录' : 'CWD', s: 'muted' }], v: [{ t: state.displayCwd, s: 'path' }] },
+                { k: [{ t: isZh ? '模型' : 'Model', s: 'muted' }], v: [{ t: state.controls.currentModelName || state.controls.currentModelId || '—', s: 'mono' }] },
+                { k: [{ t: isZh ? '宿主特性' : 'Features', s: 'muted' }], v: [{ t: features.join(', ') || 'baseline', s: 'mono dim' }] },
+              ]}
+            />
+          </section>
+          <section key="tokens" role="omp.info.group" head={isZh ? '用量统计' : 'Token totals'}>
+            <row key="nums" role="omp.info.nums" gap="md" align="center">
+              <row key="in-field" role="omp.info.field" gap="xs">
+                <text key="lbl" role="omp.info.label" spans={[{ t: 'in', s: 'muted' }]} />
+                <text key="val" spans={[{ t: String(metrics?.totalInputTokens ?? 0), s: 'mono' }]} />
+              </row>
+              <row key="out-field" role="omp.info.field" gap="xs">
+                <text key="lbl" role="omp.info.label" spans={[{ t: 'out', s: 'muted' }]} />
+                <text key="val" spans={[{ t: String(metrics?.totalOutputTokens ?? 0), s: 'mono' }]} />
+              </row>
+              <text key="total" role="omp.info.total" spans={[{ t: `total ${totalTokens}`, s: 'strong mono' }]} />
+            </row>
+            <text
+              key="note"
+              role="omp.info.note"
+              spans={[{ t: isZh ? `共 ${turns.length} 轮对话` : `${turns.length} turns in session`, s: 'dim' }]}
+            />
+          </section>
+        </col>
+      </overlay>
+    );
+  }
+
   if (info.kind === 'context') {
     const locale = getInfoLocale(state);
     const isZh = locale === 'zh-CN';
@@ -901,6 +1160,7 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
         anchor="center"
         size="lg"
         modal
+        lightDismiss={true}
         role="omp.overlay.context"
         head={tr('overlay.context.head')}
         icon="context"
@@ -1271,23 +1531,23 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
       return (
         <card
           key={`group-${gIdx}-${sanitizeQuotaKey(group.name)}`}
-          role="oma.usage.group"
+          role="omp.usage.provider"
           head={group.name}
           icon={groupIcon}
           end={groupBadge}
         >
-          <col key="body" role="oma.usage.group.body" gap="sm">
+          <col key="body" role="omp.usage.windows" gap="sm">
             {isInformationalOnly && group.description ? (
               <text
                 key="info-desc"
-                role="oma.usage.info"
+                role="omp.usage.footnote"
                 wrap="word"
                 spans={[{ t: group.description, s: 'muted' }]}
               />
             ) : modelsText ? (
               <text
                 key="models"
-                role="oma.usage.models"
+                role="omp.usage.provider.meta"
                 wrap="word"
                 spans={[{ t: modelsText, s: 'muted' }]}
               />
@@ -1306,7 +1566,7 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
               const reset = formatQuotaResetDisplay(bucket, now);
               const resetNode =
                 reset.kind === 'scheduled' ? (
-                  <row key="reset" role="oma.usage.reset" gap="xs" align="center">
+                  <row key="reset" role="omp.usage.reset" gap="xs" align="center">
                     <icon key="ico" name="clock" tone="muted" />
                     <text
                       key="txt"
@@ -1320,7 +1580,7 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
                     />
                   </row>
                 ) : reset.kind === 'raw' ? (
-                  <row key="reset" role="oma.usage.reset" gap="xs" align="center">
+                  <row key="reset" role="omp.usage.reset" gap="xs" align="center">
                     <icon key="ico" name="clock" tone="muted" />
                     <text
                       key="txt"
@@ -1332,7 +1592,7 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
                     />
                   </row>
                 ) : reset.kind === 'refreshing' ? (
-                  <row key="reset" role="oma.usage.reset" gap="xs" align="center">
+                  <row key="reset" role="omp.usage.reset" gap="xs" align="center">
                     <icon key="ico" name="clock" tone="info" />
                     <text
                       key="txt"
@@ -1341,12 +1601,12 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
                     />
                   </row>
                 ) : reset.kind === 'full' ? (
-                  <row key="reset" role="oma.usage.reset" gap="xs" align="center">
+                  <row key="reset" role="omp.usage.reset" gap="xs" align="center">
                     <icon key="ico" name="check" tone="success" />
                     <text key="txt" wrap="none" spans={[{ t: tr('overlay.usage.full'), s: 'success' }]} />
                   </row>
                 ) : (
-                  <row key="reset" role="oma.usage.reset" gap="xs" align="center">
+                  <row key="reset" role="omp.usage.reset" gap="xs" align="center">
                     <text key="txt" wrap="none" spans={[{ t: '—', s: 'muted mono' }]} />
                   </row>
                 );
@@ -1354,12 +1614,12 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
               return (
                 <col
                   key={`bucket-${bIdx}-${sanitizeQuotaKey(bucket.id || bucket.name)}`}
-                  role="oma.usage.bucket"
+                  role="omp.usage.window"
                   gap="xs"
                 >
                   <row
                     key="head"
-                    role="oma.usage.bucket.head"
+                    role="omp.usage.head"
                     justify="between"
                     align="center"
                     gap="sm"
@@ -1374,7 +1634,7 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
                   {hasFraction ? (
                     <meter
                       key="bar"
-                      role="oma.usage.meter"
+                      role="omp.usage.pct"
                       value={bucket.remainingFraction!}
                       style="bar"
                       size="md"
@@ -1388,7 +1648,7 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
                   ) : hasAmount ? (
                     <text
                       key="amount"
-                      role="oma.usage.amount"
+                      role="omp.usage.pct"
                       wrap="none"
                       spans={[
                         {
@@ -1404,7 +1664,7 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
                   ) : (
                     <text
                       key="unavailable"
-                      role="oma.usage.unavailable"
+                      role="omp.usage.empty.body"
                       wrap="none"
                       spans={[{ t: tr('overlay.usage.unavailable'), s: 'muted' }]}
                     />
@@ -1440,6 +1700,7 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
         anchor="center"
         size="lg"
         modal
+        lightDismiss={true}
         role="omp.overlay.usage"
         head={tr('overlay.usage.head')}
         icon="stats"
@@ -1454,11 +1715,13 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
         }
         foot={renderCloseFooter(callbacks.onClose, refreshButton)}
       >
-        <col key="usage-body" role="oma.usage.body" gap="md">
-          <stats key="tiles" items={statItems} />
-          <section key="quota" role="oma.usage.section" head={tr('overlay.usage.section')}>
+        <col key="usage-body" role="omp.usage.report" gap="md">
+          <row key="stats-row" role="omp.usage.stats">
+            <stats key="tiles" items={statItems} />
+          </row>
+          <section key="quota" role="omp.usage.section" head={tr('overlay.usage.section')}>
             {groupCards.length > 0 ? (
-              <col key="quota-groups" role="oma.usage.groups" gap="sm">
+              <col key="quota-groups" role="omp.usage.windows" gap="sm">
                 {groupCards}
                 {info.quotaLoading ? (
                   <row key="quota-refreshing" gap="xs" align="center">
@@ -1487,7 +1750,7 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
                 ) : null}
               </col>
             ) : info.quotaLoading ? (
-              <card key="quota-loading" role="oma.usage.state">
+              <card key="quota-loading" role="omp.usage.empty.title">
                 <row key="inner" gap="sm" align="center">
                   <spinner key="sp" tone="accent" />
                   <text
@@ -1505,7 +1768,7 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
                 </row>
               </card>
             ) : (
-              <card key="quota-error" role="oma.usage.state" tone="warning">
+              <card key="quota-error" role="omp.usage.empty.body" tone="warning">
                 <row key="inner" gap="sm" align="center">
                   <icon key="ico" name="warn" tone="warning" />
                   <text
@@ -1527,7 +1790,9 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
             )}
           </section>
           <rule key="sep" />
-          <kv key="details" role="oma.usage.details" layout="grid" items={detailItems} />
+          <row key="details-foot" role="omp.usage.activity.foot">
+            <kv key="details" layout="grid" items={detailItems} />
+          </row>
         </col>
       </overlay>
     );
@@ -1615,17 +1880,34 @@ export function InfoOverlayView(props: InfoOverlayViewProps): JSX.Element {
     </button>
   ) : undefined;
 
+  const statusFooterExtra = (
+    <row key="status-extras" gap="xs" align="center">
+      {callbacks.onOpenSessionInfo ? (
+        <button
+          key="open-info"
+          role="omp.btn"
+          icon="info"
+          onClick={() => callbacks.onOpenSessionInfo?.()}
+        >
+          {isZh ? '会话详情' : 'Info'}
+        </button>
+      ) : null}
+      {settingsButton ?? null}
+    </row>
+  );
+
   return (
     <overlay
       key="info"
       anchor="center"
       size="lg"
       modal
+      lightDismiss={true}
       role="omp.overlay.status"
       head={isZh ? tr('overlay.status.head') : 'Session status'}
       icon="activity"
       meta={state.tier?.name ?? `${agyName} ${agyVersion}`}
-      foot={renderCloseFooter(callbacks.onClose, settingsButton)}
+      foot={renderCloseFooter(callbacks.onClose, statusFooterExtra)}
     >
       <col key="status-body" gap="sm">
         <kv key="kv" layout="grid" items={statusItems} />

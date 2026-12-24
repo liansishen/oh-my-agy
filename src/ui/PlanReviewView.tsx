@@ -30,6 +30,7 @@ export interface PlanReviewCallbacks {
   readonly onApprove: (choiceId: string) => void;
   readonly onRefine: () => void;
   readonly onSelectModel: (modelId: string) => void;
+  readonly onSelectEffortLevel?: (level: string) => void;
   readonly onOpenSave: () => void;
   readonly onSaveEdit: (ev: EditEvent) => void;
   readonly onSaveUndo: (ev: UndoEvent) => void;
@@ -43,6 +44,8 @@ export interface PlanReviewViewProps {
   readonly planReview: PlanReviewOverlayState;
   readonly approvalChoices: readonly PlanReviewChoice[];
   readonly modelOptions: readonly PlanReviewModelOption[];
+  readonly effortLevels?: readonly string[];
+  readonly selectedEffortLevel?: string;
   readonly supportsDoc: boolean;
   readonly callbacks: PlanReviewCallbacks;
 }
@@ -229,54 +232,93 @@ export function PlanReviewView(props: PlanReviewViewProps): JSX.Element {
     }
     footerElements.push(
       <row key="dock" role="omp.plan.dock" gap="sm" align="center">
-        {(canApprove || hasFeedback) && (
-          <buttons key="approve" role="omp.plan.approve" variant="split">
-            <button
-              key="main"
-              text={hasFeedback ? tr('plan.refine') : tr('plan.approve')}
-              variant="primary"
-              keys={['enter']}
-              onClick={() => {
-                if (hasFeedback) {
-                  callbacks.onRefine();
-                } else if (primaryChoice) {
-                  callbacks.onApprove(primaryChoice.id);
-                }
-              }}
-            />
-            {canApprove && (
-              <menu
-                key="more"
-                trigger="primary"
-                icon="chev"
-                title={isZh ? '批准选项' : 'Approve options'}
-                align="start"
-                items={approveMenuItems}
-                onAction={approveMenuHandlers}
+        <row key="options" role="omp.plan.options" gap="sm" align="center">
+          {(canApprove || hasFeedback) && (
+            <buttons key="approve" role="omp.plan.approve" variant="split">
+              <button
+                key="main"
+                text={hasFeedback ? tr('plan.refine') : tr('plan.approve')}
+                variant="primary"
+                keys={['enter']}
+                onClick={() => {
+                  if (hasFeedback) {
+                    callbacks.onRefine();
+                  } else if (primaryChoice) {
+                    callbacks.onApprove(primaryChoice.id);
+                  }
+                }}
               />
-            )}
-          </buttons>
-        )}
-        {planReview.kind === 'plan_review' && modelOptions.length >= 2 && activeModel && (
-          <menu
-            key="model"
-            role="omp.plan.model"
-            text={activeModel.label}
-            caret
-            title={isZh ? '执行该计划的模型' : 'Model that executes the plan'}
-            items={modelMenuItems}
-            onAction={modelMenuHandlers}
-          />
-        )}
+              {canApprove && (
+                <menu
+                  key="more"
+                  trigger="primary"
+                  icon="chev"
+                  title={isZh ? '批准选项' : 'Approve options'}
+                  align="start"
+                  items={approveMenuItems}
+                  onAction={approveMenuHandlers}
+                />
+              )}
+            </buttons>
+          )}
+          {planReview.kind === 'plan_review' && modelOptions.length >= 2 && activeModel && (
+            <menu
+              key="model"
+              role="omp.plan.model"
+              text={activeModel.label}
+              caret
+              title={isZh ? '执行该计划的模型' : 'Model that executes the plan'}
+              items={modelMenuItems}
+              onAction={modelMenuHandlers}
+            />
+          )}
+          {planReview.kind === 'plan_review' &&
+          props.effortLevels &&
+          props.effortLevels.length > 1 ? (
+            <row key="effort" gap="xs" align="center">
+              <slider
+                key="slider"
+                role="omp.plan.slider"
+                input={true}
+                min={0}
+                max={props.effortLevels.length - 1}
+                step={1}
+                value={Math.max(
+                  0,
+                  props.effortLevels.indexOf(props.selectedEffortLevel ?? props.effortLevels[0]!)
+                )}
+                onInput={ev => {
+                  if (typeof ev.value === 'number' && props.effortLevels) {
+                    const nextLevel = props.effortLevels[Math.round(ev.value)];
+                    if (nextLevel) callbacks.onSelectEffortLevel?.(nextLevel);
+                  }
+                }}
+                onChange={ev => {
+                  if (typeof ev.value === 'number' && props.effortLevels) {
+                    const nextLevel = props.effortLevels[Math.round(ev.value)];
+                    if (nextLevel) callbacks.onSelectEffortLevel?.(nextLevel);
+                  }
+                }}
+              />
+              <text
+                key="label"
+                spans={[{ t: props.selectedEffortLevel ?? props.effortLevels[0]!, s: 'muted mono' }]}
+                wrap="none"
+              />
+            </row>
+          ) : null}
+        </row>
         <spacer grow={1} />
-        <button key="save" role="omp.btn" text={tr('common.save')} onClick={callbacks.onOpenSave} />
-        <button
-          key="cancel"
-          role="omp.btn"
-          text={planReview.kind === 'plan_review' ? tr('common.cancel') : tr('common.close')}
-          keys={['esc']}
-          onClick={callbacks.onCancel}
-        />
+        <row key="tools" role="omp.plan.tools" gap="xs" align="center">
+          <button key="save" role="omp.btn" text={tr('common.save')} onClick={callbacks.onOpenSave} />
+          <button
+            key="cancel"
+            role="omp.btn"
+            text={planReview.kind === 'plan_review' ? tr('common.cancel') : tr('common.close')}
+            keys={['esc']}
+            onClick={callbacks.onCancel}
+          />
+        </row>
       </row>,
     );
 
@@ -306,6 +348,13 @@ export function PlanReviewView(props: PlanReviewViewProps): JSX.Element {
     }
   }
 
+  const noteItems = planReview.sections.flatMap(section =>
+    section.annotations.map(note => ({
+      sectionTitle: section.title || '(untitled)',
+      text: note.quote ? `"${note.quote}" — ${note.note}` : note.note,
+    }))
+  );
+
   return (
     <overlay
       key="planReview"
@@ -313,6 +362,7 @@ export function PlanReviewView(props: PlanReviewViewProps): JSX.Element {
       size="lg"
       anchor="center"
       modal
+      lightDismiss={false}
       head={title}
       meta={headMeta}
     >
@@ -337,6 +387,21 @@ export function PlanReviewView(props: PlanReviewViewProps): JSX.Element {
         ) : (
           docColumn
         )}
+        {noteItems.length > 0 ? (
+          <col key="feedback" role="omp.plan.feedback" gap="xs">
+            {noteItems.map((entry, idx) => (
+              <text
+                key={`note-${idx}`}
+                role="omp.plan.note"
+                spans={[
+                  { t: `${entry.sectionTitle}: `, s: 'strong muted' },
+                  { t: entry.text, s: 'warning' },
+                ]}
+                wrap="word"
+              />
+            ))}
+          </col>
+        ) : null}
         {footerElements}
       </col>
     </overlay>

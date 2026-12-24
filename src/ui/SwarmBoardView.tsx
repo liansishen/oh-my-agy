@@ -241,6 +241,7 @@ export function SwarmBoardView(props: SwarmBoardViewProps): JSX.Element {
         anchor="center"
         size="lg"
         modal
+        lightDismiss={true}
         role="oma.overlay.swarm"
         head={tr('swarm.head')}
         icon="users"
@@ -342,6 +343,7 @@ export function SwarmBoardView(props: SwarmBoardViewProps): JSX.Element {
       anchor="center"
       size="lg"
       modal
+      lightDismiss={true}
       role="oma.overlay.swarm"
       head={snapshot.title || tr('swarm.head')}
       icon="users"
