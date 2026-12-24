@@ -4523,14 +4523,13 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
         (controller.store.getState().sessionMetrics?.currentTps ?? 0) > 0
     );
     await waitFor(() => {
-      const tps = replayCurrentWireNodes().get('dock.composer.bar.extras.tps');
+      const tps = replayCurrentWireNodes().get('dock.composer.bar.rate');
       return Boolean(tps && tps.p['tone'] === 'info');
     });
     current = replayCurrentWireNodes();
-    const liveTpsSeg = current.get('dock.composer.bar.extras.tps');
-    expect(liveTpsSeg?.p['side']).toBe('right');
-    expect(liveTpsSeg?.p['priority']).toBe(5);
-    expect(liveTpsSeg?.p['icon']).toBe('bolt');
+    const liveTpsSeg = current.get('dock.composer.bar.rate');
+    expect(liveTpsSeg?.p['role']).toBe('omp.composer.rate');
+    expect(liveTpsSeg?.p['composerPart']).toBe('rate');
     expect(liveTpsSeg?.p['tone']).toBe('info');
     expect(JSON.stringify(liveTpsSeg?.p['spans'])).toContain('"s":"info"');
     expect(JSON.stringify(liveTpsSeg?.p['spans'])).toContain(' tok/s');
@@ -4548,7 +4547,7 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     );
     await waitFor(() => {
       const nodes = replayCurrentWireNodes();
-      const tps = nodes.get('dock.composer.bar.extras.tps');
+      const tps = nodes.get('dock.composer.bar.rate');
       const tok = nodes.get('dock.composer.bar.extras.tokens');
       return (
         !nodes.has('dock.composer.bar.extras.git') &&
@@ -4559,7 +4558,7 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     });
     current = replayCurrentWireNodes();
     expect(current.has('dock.composer.bar.extras.git')).toBe(false);
-    expect(current.get('dock.composer.bar.extras.tps')?.p['spans']).toEqual([
+    expect(current.get('dock.composer.bar.rate')?.p['spans']).toEqual([
       { t: '250 tok/s', s: 'muted' },
     ]);
     expect(current.get('dock.composer.bar.extras.tokens')?.p['spans']).toEqual([
@@ -4581,7 +4580,7 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     await waitFor(() => {
       const nodes = replayCurrentWireNodes();
       return (
-        !nodes.has('dock.composer.bar.extras.tps') &&
+        !nodes.has('dock.composer.bar.rate') &&
         !nodes.has('dock.composer.bar.extras.tokens')
       );
     });
@@ -13874,8 +13873,8 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     const firstOverlayJson = overlayWireJson();
     expect(firstOverlayJson).toContain('"k":"meter"');
     expect(firstOverlayJson).toContain('"k":"card"');
-    expect(firstOverlayJson).toContain('"role":"oma.usage.group"');
-    expect(firstOverlayJson).toContain('"role":"oma.usage.bucket"');
+    expect(firstOverlayJson).toContain('"role":"omp.usage.provider"');
+    expect(firstOverlayJson).toContain('"role":"omp.usage.window"');
     expect(firstOverlayJson).toContain('Model quota');
     expect(firstOverlayJson).toContain('Gemini Models');
     expect(firstOverlayJson).toContain('Gemini 4 Neon · Gemini 4 Carbon');
@@ -15482,7 +15481,7 @@ describe('UI + Controller + Real @stencil-hq/tern Session/Surface E2E', () => {
     await ctx.controller.submitInput('/usage');
     await waitFor(() => ctx.controller.store.getState().infoOverlay?.kind === 'usage');
     const unavailableNodes = Array.from(replayWire(host).values()).filter(
-      n => n.p['role'] === 'oma.usage.unavailable',
+      n => n.p['role'] === 'omp.usage.empty.body',
     );
     expect(unavailableNodes.length).toBe(1);
     await ctx.controller.handleKey({
@@ -16213,10 +16212,10 @@ describe('agy 1.5.29 adaptation & UX parity', () => {
     await ctx.controller.submitInput('/usage');
     await waitFor(() => ctx.controller.store.getState().infoOverlay?.kind === 'usage');
     const usageAmountNodes = Array.from(replayWire(host).values()).filter(
-      n => n.p['role'] === 'oma.usage.amount',
+      n => n.p['role'] === 'omp.usage.pct' && JSON.stringify(n.p).includes('remaining'),
     );
     const usageUnavailableNodes = Array.from(replayWire(host).values()).filter(
-      n => n.p['role'] === 'oma.usage.unavailable',
+      n => n.p['role'] === 'omp.usage.empty.body',
     );
     expect(usageAmountNodes.length).toBe(1);
     expect(JSON.stringify(usageAmountNodes[0]?.p)).toContain('12 remaining');
@@ -16463,7 +16462,7 @@ describe('agy 1.5.30 adaptation', () => {
     await waitFor(() => ctx.controller.store.getState().infoOverlay?.kind === 'usage');
     const usageWireNodes = Array.from(replayWire(host).values());
     const infoNodes = usageWireNodes.filter(
-      n => n.p['role'] === 'oma.usage.info',
+      n => n.p['role'] === 'omp.usage.footnote',
     );
     expect(infoNodes.length).toBe(1);
     expect(JSON.stringify(infoNodes[0]?.p)).toContain('Shared pool across workspace users.');

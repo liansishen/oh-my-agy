@@ -4,6 +4,7 @@ import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import {
   connect,
+  node,
   type ActionEvent,
   type EditEvent,
   type ErrorEvent,
@@ -100,6 +101,7 @@ import {
 } from '../config/config';
 import { createTranslator, normalizeLocalePreference } from '../i18n';
 import {
+  addMcpServer,
   checkAgyAuthStatus,
   convertAcpQuotaStatusToSnapshot,
   exportTranscriptMarkdown,
@@ -281,6 +283,8 @@ import {
   type Osc5522InputSplitter,
 } from '../termio/enhanced_paste';
 import {
+  buildSecretPasteSummary,
+  detectSecretsInPaste,
   extractCandidateFilePathsFromText,
   extractImagePastePathsFromText,
   isImageFilePath,
@@ -309,8 +313,10 @@ import {
   resolveStreamingWorkingPhase,
 } from '../ui/ComposerView';
 import { computePickerData } from '../ui/PickerView';
+import { buildRewindView } from '../ui/RewindView';
 import { RenderScheduler } from '../ui/scheduler';
 import { computeSettingsData, SETTINGS_PAGES } from '../ui/SettingsView';
+import { TranscriptView } from '../ui/TranscriptView';
 import {
   OMA_VERSION,
   resolveResumeTarget,
@@ -948,6 +954,10 @@ export class AppController {
   #trayMemory = new TrayMemory();
   #subagentWatcher: SubagentActivityWatcher;
   #tapeTimer: ReturnType<typeof setInterval> | undefined = undefined;
+  #inPlaceSurface: Surface | null = null;
+  #inPlaceKind: 'subagent' | 'rewind' | null = null;
+  #lastIdleEscapeAt = 0;
+  #pendingTrayModelRefs: string[] = [];
   #replayDrainActive = false;
   #replayDrainResolve: (() => void) | null = null;
   #replayDrainReject: ((err: Error) => void) | null = null;
@@ -1073,6 +1083,11 @@ export class AppController {
       supportsAside: this.session.caps.features.includes('aside'),
       supportsTray: this.session.caps.features.includes('tray'),
       supportsJobs: this.session.caps.features.includes('jobs'),
+      supportsInlineSurface: this.session.caps.features.includes('inline'),
+      supportsWindowedPicker: this.session.caps.features.includes('window'),
+      supportsPickerTap: this.session.caps.features.includes('picker-tap'),
+      supportsAnnotate: this.session.caps.features.includes('annotate'),
+      supportsLinks: this.session.caps.features.includes('links'),
       supportsPrefs:
         this.session.caps.kinds.length === 0 || this.session.caps.kinds.includes('prefs'),
       welcomeLogoBlobId: initialWelcomeLogoBlobId,
@@ -1331,7 +1346,7 @@ export class AppController {
         if (this.#shuttingDown) break;
         if (input.type === 'key') {
           await this.handleKey(input.key);
-        } else {
+        } else if (input.type === 'event') {
           await this.handleTspEvent(input.event);
         }
       }
@@ -1434,7 +1449,8 @@ export class AppController {
         this.scheduler.dispose();
         this.#fileIndexer.dispose();
 
-        // 5. Close TSP session (flushes final frame, restores raw mode & terminal modes)
+        // 5. Close in-place surface & TSP session (flushes final frame, restores raw mode & terminal modes)
+        await this.#closeInPlaceSurface();
         await this.session.close().catch(() => {});
       } finally {
         // 6. Always restore native terminal cursor before guarding output against late writes
@@ -3305,6 +3321,13 @@ export class AppController {
       this.store.setSupportsAside(event.features.includes('aside'));
       this.store.setSupportsTray(nextSupportsTray);
       this.store.setSupportsJobs(nextSupportsJobs);
+      this.store.setTernHostFeatures({
+        inline: event.features.includes('inline'),
+        window: event.features.includes('window'),
+        pickerTap: event.features.includes('picker-tap'),
+        annotate: event.features.includes('annotate'),
+        links: event.features.includes('links'),
+      });
       if (!nextSupportsTray && !nextSupportsJobs) {
         this.#subagentWatcher.reset();
       }
@@ -3352,6 +3375,11 @@ export class AppController {
       this.scheduler.renderNow();
       return;
     }
+    if (event.ev === 'checkout') {
+      this.store.setHostCheckoutShown(event.shown);
+      this.scheduler.renderNow();
+      return;
+    }
     if (event.ev === 'action') {
       const actionEv = event as ActionEvent;
       let act = actionEv.act;
@@ -3363,11 +3391,27 @@ export class AppController {
           act = act.slice(0, eq);
         }
       }
+      if (act === 'link') {
+        this.#handleLinkAction(ref);
+        return;
+      }
+      if (act === 'rewind.undo') {
+        this.#handleUndoRewind();
+        return;
+      }
       if (
         act === 'tray.open' ||
         act === 'tray.peek' ||
         act === 'tray.thread' ||
         act === 'tray.dismiss' ||
+        act === 'tray.stop' ||
+        act === 'tray.kill' ||
+        act === 'tray.model' ||
+        act === 'tray.batch.stop' ||
+        act === 'tray.batch.kill' ||
+        act === 'tray.batch.model' ||
+        act === 'tray.dismiss_all' ||
+        act === 'tray.retry' ||
         act === 'fleet.tape' ||
         act === 'agents.open' ||
         act === 'jobs.open'
@@ -3448,6 +3492,7 @@ export class AppController {
       !state.isBusy &&
       !state.picker &&
       !state.planReview &&
+      !state.rewindOverlay &&
       !state.tapeOpen &&
       !state.swarmBoardOpen &&
       !state.gitOverlay &&
@@ -3481,6 +3526,12 @@ export class AppController {
       return;
     }
 
+    // Priority 2a++: Rewind inline/screen surface (`omp.rewind`)
+    if (state.rewindOverlay) {
+      await this.#handleRewindKey(key);
+      return;
+    }
+
     // Priority 2b: Dedicated native `agy`-style Swarm Board overlay
     if (state.swarmBoardOpen) {
       await this.#handleSwarmBoardKey(key);
@@ -3495,7 +3546,7 @@ export class AppController {
 
     // Priority 2c: Modal info overlay (`/status`, `/context`, `/usage`, `/jobs`, `/logout`)
     if (state.infoOverlay) {
-      if (name === 'escape' || name === 'q') {
+      if (name === 'escape' || (name === 'q' && state.infoOverlay.kind !== 'mcp_add')) {
         this.#closeInfoOverlay();
         return;
       }
@@ -3571,6 +3622,11 @@ export class AppController {
           } else {
             this.#closeInfoOverlay();
           }
+        } else if (state.infoOverlay.kind === 'mcp_add') {
+          await this.#submitMcpAddOverlay();
+        } else if (state.infoOverlay.kind === 'login') {
+          this.#closeInfoOverlay();
+          await this.#handleAuthLogin();
         } else {
           this.#closeInfoOverlay();
         }
@@ -3817,6 +3873,21 @@ export class AppController {
         this.store.pushToast('Cancelled attachment upload', 'info', { ttl: 1500 });
         this.scheduler.renderNow();
         return;
+      }
+      if (
+        !state.isBusy &&
+        !this.store.approvals.hasPending() &&
+        !state.activeQuestion &&
+        this.store.draft.isEmpty() &&
+        this.store.transcript.turns.some(t => Boolean(t.user))
+      ) {
+        const now = this.#now();
+        if (now - this.#lastIdleEscapeAt <= 450) {
+          this.#lastIdleEscapeAt = 0;
+          this.#openRewindSurface();
+          return;
+        }
+        this.#lastIdleEscapeAt = now;
       }
       await this.cancelPendingAndTurn();
       return;
@@ -4701,6 +4772,25 @@ export class AppController {
       | { action: 'decline' }
       | { action: 'cancel' }
   ): void {
+    const card = this.store.getState().activeQuestion;
+    if (result.action === 'accept' && card) {
+      for (const item of card.items) {
+        const raw = result.content[item.id];
+        const answer = Array.isArray(raw)
+          ? raw.map(String).join(', ')
+          : raw === undefined
+            ? ''
+            : String(raw);
+        const note = card.otherDrafts[item.id]?.trim();
+        this.store.transcript.recordAnsweredQuestion({
+          id: `${String(card.requestId)}:${item.id}`,
+          prompt: item.prompt || item.id,
+          answer: answer || note || '(skipped)',
+          ...(note && answer && note !== answer ? { note } : {}),
+          at: this.#now(),
+        });
+      }
+    }
     const resolved = this.store.resolveActiveQuestion(result);
     if (!resolved) return;
     if (this.store.getState().activeQuestion) {
@@ -5127,6 +5217,17 @@ export class AppController {
       }
     }
 
+    const secretMatches = detectSecretsInPaste(rawText);
+    if (secretMatches.length > 0) {
+      const summary = buildSecretPasteSummary(rawText, secretMatches);
+      this.store.setPendingSecretPaste({
+        rawText,
+        ...summary,
+      });
+      this.scheduler.renderNow();
+      return true;
+    }
+
     if (shouldCollapsePaste(rawText)) {
       const att = this.#collapseLargePaste(rawText);
       const label =
@@ -5377,7 +5478,23 @@ export class AppController {
       return;
     }
 
-    await this.#sendPromptToAcp(text, pendingAttachments, {
+    const targetAgent = isolated ? null : this.store.getState().composerTargetAgent;
+    const finalText =
+      targetAgent && text.length > 0 && !text.startsWith('@')
+        ? `@${targetAgent.name} ${text}`
+        : text;
+    if (targetAgent) {
+      this.store.transcript.appendFleetSent({
+        id: `sent-${this.#now()}-${targetAgent.name}`,
+        ref: targetAgent.ref,
+        to: targetAgent.name,
+        text,
+        at: this.#now(),
+      });
+      this.store.setComposerTargetAgent(null);
+    }
+
+    await this.#sendPromptToAcp(finalText, pendingAttachments, {
       preserveDraft: isolated,
       mode: deliveryMode,
     });
@@ -5432,6 +5549,9 @@ export class AppController {
       },
       openStatus: () => {
         this.#openInfoOverlay('status');
+      },
+      openSessionInfo: () => {
+        this.#openInfoOverlay('session_info');
       },
       openContext: () => {
         this.#openInfoOverlay('context');
@@ -5517,6 +5637,10 @@ export class AppController {
         });
       },
       rewindSession: async (turnNumber?: number) => {
+        if (turnNumber === undefined) {
+          this.#openRewindSurface();
+          return;
+        }
         await this.#handleRewindCommand(turnNumber);
       },
       moveCwd: async (rawPath: string) => {
@@ -7356,6 +7480,87 @@ export class AppController {
       return;
     }
 
+    if (act === 'tray.dismiss_all') {
+      for (const item of this.store.getState().traySnapshot?.items ?? []) {
+        if (item.item === 'done') {
+          this.#trayMemory.dismissed.add('done');
+          for (const entry of item.entries) {
+            this.#trayMemory.dismissed.add(entry.id);
+          }
+        } else if (item.status === 'done' || item.status === 'failed' || item.status === 'stopped') {
+          this.#trayMemory.dismissed.add(item.ref);
+        }
+      }
+      this.#trayMemory.peekRef = undefined;
+      this.#refreshTray(false);
+      this.scheduler.renderNow();
+      return;
+    }
+
+    if (act === 'tray.stop' || act === 'tray.kill') {
+      if (this.store.getState().isStreaming || this.store.getState().isBusy) {
+        void this.cancelPendingAndTurn();
+      }
+      if (act === 'tray.kill' && ref) {
+        this.#trayMemory.dismissed.add(ref);
+      }
+      this.#refreshTray(false);
+      this.store.pushToast(
+        act === 'tray.kill' ? `Killed ${ref || 'job'}` : `Stopped ${ref || 'job'}`,
+        'info',
+        { ttl: 2000 },
+      );
+      this.scheduler.renderNow();
+      return;
+    }
+
+    if (act === 'tray.batch.stop' || act === 'tray.batch.kill') {
+      const refs = ref.split(',').map(s => s.trim()).filter(Boolean);
+      if (this.store.getState().isStreaming || this.store.getState().isBusy) {
+        void this.cancelPendingAndTurn();
+      }
+      if (act === 'tray.batch.kill') {
+        for (const r of refs) {
+          this.#trayMemory.dismissed.add(r);
+        }
+      }
+      this.#refreshTray(false);
+      this.store.pushToast(
+        `${act === 'tray.batch.kill' ? 'Killed' : 'Stopped'} ${refs.length || 1} item${refs.length === 1 ? '' : 's'}`,
+        'info',
+        { ttl: 2000 },
+      );
+      this.scheduler.renderNow();
+      return;
+    }
+
+    if (act === 'tray.model') {
+      this.#pendingTrayModelRefs = ref ? [ref] : [];
+      void this.#openPicker('model', '');
+      return;
+    }
+
+    if (act === 'tray.batch.model') {
+      this.#pendingTrayModelRefs = ref.split(',').map(s => s.trim()).filter(Boolean);
+      void this.#openPicker('model', '');
+      return;
+    }
+
+    if (act === 'tray.retry') {
+      if (ref) {
+        this.#trayMemory.dismissed.delete(ref);
+      }
+      const turns = this.store.transcript.turns;
+      if (!this.store.getState().isStreaming && turns.length > 0) {
+        this.store.pushToast(`Retrying ${ref || 'last turn'}…`, 'info', { ttl: 2000 });
+        void this.#retryTurn(turns.length - 1);
+      } else {
+        this.store.pushToast('Retry unavailable while busy', 'info', { ttl: 1800 });
+        this.scheduler.renderNow();
+      }
+      return;
+    }
+
     if (act === 'tray.peek') {
       if (ref && this.store.getState().tapeOpen) {
         this.#closeTape(false);
@@ -7954,6 +8159,10 @@ export class AppController {
 
   async #handleMcpCommand(args?: string): Promise<void> {
     const trimmed = args?.trim() ?? '';
+    if (/^add$/i.test(trimmed)) {
+      this.#openInfoOverlay('mcp_add');
+      return;
+    }
     const subMatch = /^(enable|disable|remove)\s+(\S+)$/i.exec(trimmed);
     if (subMatch) {
       const verb = subMatch[1]!.toLowerCase();
@@ -8126,6 +8335,16 @@ export class AppController {
       } else {
         await this.#applyModelQuery(itemId, desiredModelThinking);
       }
+      if (this.#pendingTrayModelRefs.length > 0) {
+        const refs = this.#pendingTrayModelRefs;
+        this.#pendingTrayModelRefs = [];
+        this.store.pushToast(
+          `Model switch queued for ${refs.join(', ')} (applies to next turn)`,
+          'info',
+          { ttl: 2600 },
+        );
+        this.scheduler.renderNow();
+      }
     } else if (kind === 'planner' || kind === 'executor') {
       await this.#applyOrchestratorRoleModel(kind, itemId, selectedRoleThinking);
     } else if (kind === 'thought') {
@@ -8217,11 +8436,19 @@ export class AppController {
       this.scheduler.renderNow();
       return;
     }
+    const undoSnapshot = {
+      sessionId: state.sessionId,
+      draftText: this.store.draft.text,
+      createdAt: this.#now(),
+      label: plan.promptText.slice(0, 48),
+    };
+    this.store.setUndoRewindSnapshot(undoSnapshot);
     if (plan.kind === 'start') {
       this.#pendingRewindContext = null;
       await this.#startNewSession();
     } else if (plan.kind === 'at') {
       this.#pendingRewindContext = null;
+      this.store.transcript.markTurnsRewoundFrom(plan.turnIndex, true);
       await this.#forkSessionFromTurn(Math.max(0, plan.turnIndex - 1), plan.messageId, {
         messageFingerprint: plan.messageFingerprint,
         messageOccurrence: plan.messageOccurrence,
@@ -8232,10 +8459,342 @@ export class AppController {
     }
     this.store.draft.setText(plan.promptText);
     this.store.pushToast('Prompt restored to composer — edit and send to continue', 'info', {
-      ttl: 3000,
+      ttl: 6000,
+      action: 'rewind.undo',
+      label: 'Undo',
     });
     this.scheduler.renderNow();
     this.syncFocus();
+  }
+
+  #handleUndoRewind(): void {
+    const snap = this.store.getState().undoRewindSnapshot;
+    if (!snap) return;
+    this.store.draft.setText(snap.draftText);
+    this.store.transcript.markTurnsRewoundFrom(0, false);
+    this.store.setUndoRewindSnapshot(null);
+    this.store.pushToast('Rewind undone — draft restored', 'info', { ttl: 2400 });
+    this.scheduler.renderNow();
+    this.syncFocus();
+  }
+
+  #handleLinkAction(href: string): void {
+    const trimmed = href.trim();
+    if (!trimmed) return;
+    if (trimmed.startsWith('conversation://')) {
+      const id = trimmed.slice('conversation://'.length).trim();
+      if (!id) return;
+      if (!this.#focusSubagentTranscript(`subagent:${id}`)) {
+        this.#openSubagentOverlay(`subagent:${id}`);
+      }
+      return;
+    }
+    if (trimmed.startsWith('oma://command/')) {
+      const rawCmd = trimmed.slice('oma://command/'.length).trim();
+      if (!rawCmd) return;
+      let decoded = rawCmd;
+      try {
+        decoded = decodeURIComponent(rawCmd);
+      } catch {
+        decoded = rawCmd;
+      }
+      void this.submitInput(decoded.startsWith('/') ? decoded : `/${decoded}`, {
+        isolated: true,
+      });
+    }
+  }
+
+  async #closeInPlaceSurface(): Promise<void> {
+    const surface = this.#inPlaceSurface;
+    this.#inPlaceSurface = null;
+    this.#inPlaceKind = null;
+    if (!surface) return;
+    await surface.close({ keep: false }).catch(() => {});
+  }
+
+  #openRewindSurface(): void {
+    const state = this.store.getState();
+    const promptTurns = this.store.transcript.turns.filter(t => Boolean(t.user));
+    if (promptTurns.length === 0) {
+      this.store.pushToast('No prompt found to rewind to', 'warning', { ttl: 2000 });
+      this.scheduler.renderNow();
+      return;
+    }
+    this.store.setRewindOverlay({
+      cursor: Math.max(0, promptTurns.length - 1),
+      filterOpen: false,
+      query: '',
+      branchIndex: 0,
+    });
+    if (this.#inPlaceKind !== 'rewind') {
+      void this.#closeInPlaceSurface();
+      this.#inPlaceSurface = this.session.open({
+        id: 'rewind',
+        mode: 'screen',
+        ...(state.supportsInlineSurface ? { inPlace: true } : {}),
+        font: 'sans',
+        role: 'omp.rewind',
+        title: 'Rewind',
+      });
+      this.#inPlaceKind = 'rewind';
+    }
+    this.#renderRewindSurface();
+  }
+
+  #closeRewindSurface(): void {
+    if (!this.store.getState().rewindOverlay && this.#inPlaceKind !== 'rewind') return;
+    this.store.setRewindOverlay(null);
+    if (this.#inPlaceKind === 'rewind') {
+      void this.#closeInPlaceSurface();
+    }
+    this.scheduler.renderNow();
+    this.syncFocus();
+  }
+
+  #renderRewindSurface(): void {
+    const state = this.store.getState();
+    const rewind = state.rewindOverlay;
+    if (!rewind || !this.#inPlaceSurface || this.#inPlaceKind !== 'rewind') return;
+    const view = buildRewindView({
+      locale: state.locale,
+      turns: this.store.transcript.turns,
+      rewind,
+      callbacks: {
+        onPick: idx => {
+          const cur = this.store.getState().rewindOverlay;
+          if (!cur) return;
+          this.store.setRewindOverlay({ ...cur, cursor: idx });
+          this.#renderRewindSurface();
+        },
+        onConfirm: turnIndex => {
+          this.#closeRewindSurface();
+          void this.#handleRewindCommand(turnIndex + 1);
+        },
+        onCancel: () => {
+          this.#closeRewindSurface();
+        },
+        onFilterEdit: ev => {
+          const cur = this.store.getState().rewindOverlay;
+          if (!cur || ev.len !== cur.query.length) return;
+          const next =
+            cur.query.slice(0, ev.from) + ev.text.replace(/[\r\n]/g, '') + cur.query.slice(ev.to);
+          this.store.setRewindOverlay({ ...cur, query: next, cursor: 0 });
+          this.#renderRewindSurface();
+        },
+        onFilterUndo: () => {},
+      },
+    });
+    this.#inPlaceSurface.render(view);
+  }
+
+  async #handleRewindKey(key: Key): Promise<void> {
+    const state = this.store.getState();
+    const rewind = state.rewindOverlay;
+    if (!rewind) return;
+    const name = key.name.toLowerCase();
+    const query = rewind.query.trim().toLowerCase();
+    const promptTurns = this.store.transcript.turns.filter(t => {
+      if (!t.user) return false;
+      if (!query) return true;
+      return (
+        t.user.text.toLowerCase().includes(query) ||
+        t.assistantText.toLowerCase().includes(query)
+      );
+    });
+    if (name === 'escape') {
+      if (rewind.filterOpen) {
+        this.store.setRewindOverlay({ ...rewind, filterOpen: false, query: '', cursor: 0 });
+        this.#renderRewindSurface();
+        return;
+      }
+      this.#closeRewindSurface();
+      return;
+    }
+    if (name === 'up' || (name === 'k' && !rewind.filterOpen && !key.ctrl && !key.alt && !key.meta)) {
+      this.store.setRewindOverlay({ ...rewind, cursor: Math.max(0, rewind.cursor - 1) });
+      this.#renderRewindSurface();
+      return;
+    }
+    if (name === 'down' || (name === 'j' && !rewind.filterOpen && !key.ctrl && !key.alt && !key.meta)) {
+      this.store.setRewindOverlay({
+        ...rewind,
+        cursor: Math.min(Math.max(0, promptTurns.length - 1), rewind.cursor + 1),
+      });
+      this.#renderRewindSurface();
+      return;
+    }
+    if (name === 'left' || name === 'right') {
+      this.store.setRewindOverlay({ ...rewind, branchIndex: 0 });
+      this.#renderRewindSurface();
+      return;
+    }
+    if (name === 'f' && !rewind.filterOpen && !key.ctrl && !key.alt && !key.meta) {
+      this.store.setRewindOverlay({ ...rewind, filterOpen: true });
+      this.#renderRewindSurface();
+      return;
+    }
+    if (name === 'enter') {
+      const safeIdx =
+        promptTurns.length === 0
+          ? -1
+          : Math.max(0, Math.min(promptTurns.length - 1, rewind.cursor));
+      const picked = safeIdx >= 0 ? promptTurns[safeIdx] : undefined;
+      this.#closeRewindSurface();
+      if (picked) {
+        await this.#handleRewindCommand(picked.index + 1);
+      }
+      return;
+    }
+    if (rewind.filterOpen && !key.ctrl && !key.alt && !key.meta) {
+      if (name === 'backspace') {
+        if (rewind.query.length > 0) {
+          this.store.setRewindOverlay({
+            ...rewind,
+            query: rewind.query.slice(0, prevCodePointOffset(rewind.query, rewind.query.length)),
+            cursor: 0,
+          });
+          this.#renderRewindSurface();
+        }
+        return;
+      }
+      if (key.text && key.text.length > 0) {
+        this.store.setRewindOverlay({
+          ...rewind,
+          query: rewind.query + key.text.replace(/[\r\n]/g, ''),
+          cursor: 0,
+        });
+        this.#renderRewindSurface();
+      }
+    }
+  }
+
+  #renderInPlaceSubagent(): void {
+    const state = this.store.getState();
+    const focused = state.focusedSubagent;
+    if (!focused || !this.#inPlaceSurface || this.#inPlaceKind !== 'subagent') return;
+    const main = TranscriptView({
+      state,
+      turns: focused.turns,
+      version: OMA_VERSION,
+      toolPreviewLines: this.#config.ui.tool_preview_lines,
+      readOnlySubagent: true,
+      now: this.#now(),
+      callbacks: {
+        onToggleThought: (id, open) => {
+          this.store.transcript.toggleThought(id, open);
+          this.#renderInPlaceSubagent();
+        },
+        onToggleTool: (id, collapsed) => {
+          this.store.transcript.toggleTool(id, collapsed);
+          this.#renderInPlaceSubagent();
+        },
+        onToggleNotice: (id, collapsed) => {
+          this.store.transcript.toggleNotice(id, collapsed);
+          this.#renderInPlaceSubagent();
+        },
+        onToggleAgent: (id, collapsed) => {
+          this.store.transcript.toggleAgent(id, collapsed);
+          this.#renderInPlaceSubagent();
+        },
+        onApproveTool: () => {},
+        onCopyMessage: text => {
+          void this.#copyTextWithToast(text, 'Copied message to clipboard');
+        },
+        onCopyAnswer: text => {
+          void this.#copyTextWithToast(text, 'Copied answer to clipboard');
+        },
+        onQuestionChange: () => {},
+        onQuestionOtherEdit: () => {},
+        onQuestionOtherFocus: () => {},
+        onQuestionSubmit: () => {},
+        onQuestionDecline: () => {},
+        onQuestionCancel: () => {},
+        onRetryCrash: () => {},
+        onLoginAuth: () => {},
+        onDismissAuth: () => {},
+        onLinkAction: href => {
+          this.#handleLinkAction(href);
+        },
+      },
+    });
+    const dock = node(
+      'row',
+      {
+        key: 'bar',
+        role: 'omp.actions',
+        gap: 'sm',
+        align: 'center',
+      },
+      [
+        node('text', {
+          key: 'title',
+          spans: [
+            { t: focused.name, s: 'strong' },
+            { t: ` · ${focused.status}`, s: 'muted' },
+          ],
+        }),
+        node('spacer', { key: 'fill', grow: 1 }),
+        node('button', {
+          key: 'exit',
+          role: 'omp.btn',
+          size: 'sm',
+          keys: ['escape'],
+          text: 'Back to Main',
+          onClick: () => {
+            this.#exitSubagentFocus();
+          },
+        }),
+      ],
+    );
+    this.#inPlaceSurface.render({ main, dock });
+  }
+
+  async #submitMcpAddOverlay(): Promise<void> {
+    const overlay = this.store.getState().infoOverlay;
+    if (!overlay || overlay.kind !== 'mcp_add') return;
+    const draft = overlay.mcpAddDraft ?? {
+      name: '',
+      transport: 'stdio' as const,
+      command: '',
+      url: '',
+      args: '',
+    };
+    const name = draft.name.trim();
+    const commandOrUrl = (draft.transport === 'http' ? draft.url : draft.command).trim();
+    if (!name || !commandOrUrl) {
+      this.store.updateInfoOverlayMcpAddDraft({
+        error:
+          draft.transport === 'http'
+            ? 'Name and URL are required'
+            : 'Name and command are required',
+      });
+      this.scheduler.renderNow();
+      return;
+    }
+    const extraArgs = draft.args
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean);
+    const res = await addMcpServer(
+      this.#resolveAgyBin(),
+      {
+        name,
+        type: draft.transport === 'http' ? 'http' : 'stdio',
+        commandOrUrl,
+        ...(extraArgs.length > 0 ? { args: extraArgs } : {}),
+      },
+      { execCommand: this.#ecosystemRunner, cwd: this.store.getState().cwd },
+    );
+    if (!res.ok) {
+      this.store.updateInfoOverlayMcpAddDraft({
+        error: res.error ?? `Failed to add MCP server "${name}"`,
+      });
+      this.scheduler.renderNow();
+      return;
+    }
+    this.#closeInfoOverlay();
+    this.store.pushToast(`Added MCP server "${name}"`, 'success');
+    await this.#openPicker('mcp', '');
   }
 
   async #forkSessionFromTurn(
@@ -9982,7 +10541,15 @@ export class AppController {
   }
 
   #openInfoOverlay(
-    kind: 'status' | 'context' | 'usage' | 'logout_confirm' | 'jobs',
+    kind:
+      | 'status'
+      | 'context'
+      | 'usage'
+      | 'logout_confirm'
+      | 'jobs'
+      | 'login'
+      | 'mcp_add'
+      | 'session_info',
     options: { readonly selectedJobId?: string } = {},
   ): void {
     this.#pickerLoadToken += 1;
@@ -9994,6 +10561,16 @@ export class AppController {
       ...(options.selectedJobId !== undefined ? { selectedJobId: options.selectedJobId } : {}),
       ...(kind === 'usage' ? { quotaLoading: true } : {}),
     });
+    if (kind === 'mcp_add') {
+      this.store.updateInfoOverlayMcpAddDraft({
+        name: '',
+        transport: 'stdio',
+        command: '',
+        url: '',
+        args: '',
+        error: undefined,
+      });
+    }
     this.scheduler.renderNow();
     this.syncFocus();
     if (kind === 'usage') {
@@ -10002,8 +10579,11 @@ export class AppController {
   }
 
   #exitSubagentFocus(): void {
-    if (!this.store.getState().focusedSubagent) return;
+    if (!this.store.getState().focusedSubagent && this.#inPlaceKind !== 'subagent') return;
     this.store.setFocusedSubagent(null);
+    if (this.#inPlaceKind === 'subagent') {
+      void this.#closeInPlaceSurface();
+    }
     this.scheduler.renderNow();
     this.syncFocus();
   }
@@ -10090,6 +10670,22 @@ export class AppController {
       ...(task ? { task } : {}),
       turns: childTurns,
     });
+    if (this.store.getState().supportsInlineSurface) {
+      if (this.#inPlaceKind !== 'subagent') {
+        void this.#closeInPlaceSurface();
+        this.#inPlaceSurface = this.session.open({
+          id: 'subagent',
+          mode: 'screen',
+          inPlace: true,
+          font: 'sans',
+          chat: true,
+          role: 'omp.session',
+          title: name,
+        });
+        this.#inPlaceKind = 'subagent';
+      }
+      this.#renderInPlaceSubagent();
+    }
     this.scheduler.renderNow();
     this.syncFocus();
     return true;
@@ -13459,6 +14055,9 @@ export class AppController {
             this.store.updatePlanReview(prev => ({ ...prev, selectedModelId: modelId }));
             this.scheduler.renderNow();
           },
+          onSelectEffortLevel: level => {
+            void this.#applyThoughtLevel(level, false);
+          },
           onOpenSave: () => {
             this.store.updatePlanReview(prev => ({
               ...prev,
@@ -13516,6 +14115,33 @@ export class AppController {
           onToggleAgent: (agentId, collapsed) => {
             this.store.transcript.toggleAgent(agentId, collapsed);
             this.scheduler.renderNow();
+          },
+          onToggleAnsweredQuestion: (id, collapsed) => {
+            if (this.store.transcript.toggleAnsweredQuestion(id, collapsed)) {
+              this.scheduler.renderNow();
+            }
+          },
+          onToggleIrcMessage: (id, collapsed) => {
+            if (this.store.transcript.toggleIrcMessage(id, collapsed)) {
+              this.scheduler.renderNow();
+            }
+          },
+          onTrayAction: (act, ref) => {
+            this.#handleTrayAction(act, ref);
+          },
+          onLinkAction: href => {
+            this.#handleLinkAction(href);
+          },
+          onAddAnnotation: (turnIndex, quote, at, note) => {
+            const id = `ann-${this.#now()}-${Math.random().toString(36).slice(2, 6)}`;
+            if (this.store.transcript.addTurnAnnotation(turnIndex, { id, quote, at, note })) {
+              this.scheduler.renderNow();
+            }
+          },
+          onRemoveAnnotation: (turnIndex, commentId) => {
+            if (this.store.transcript.removeTurnAnnotation(turnIndex, commentId)) {
+              this.scheduler.renderNow();
+            }
           },
           onApproveTool: (toolCallId, action) => {
             this.handleApprovalDecision(action, toolCallId);
@@ -13679,6 +14305,21 @@ export class AppController {
           onExitSubagentFocus: () => {
             this.#exitSubagentFocus();
           },
+          onClearComposerTarget: () => {
+            this.store.setComposerTargetAgent(null);
+            this.scheduler.renderNow();
+          },
+          onConfirmSecretPaste: mode => {
+            const pending = this.store.getState().pendingSecretPaste;
+            this.store.setPendingSecretPaste(null);
+            if (pending && mode !== 'cancel') {
+              const textToInsert = mode === 'redacted' ? pending.redactedText : pending.rawText;
+              this.store.draft.insertText(textToInsert, { coalesce: false, recordUndo: true });
+              this.#refreshCompletion();
+            }
+            this.scheduler.renderNow();
+            this.syncFocus(true);
+          },
           onOpenGit: () => {
             void this.#openGitOverlay();
           },
@@ -13778,6 +14419,14 @@ export class AppController {
           },
           onRefreshAgents: () => {
             void this.#loadAgentsPickerItems(++this.#pickerLoadToken);
+          },
+          onRange: (from, to) => {
+            this.store.setPickerWindow(from, Math.max(20, to - from));
+            this.scheduler.renderNow();
+          },
+          onOpenMcpAdd: () => {
+            void this.#closePicker({ commitModelThinking: false });
+            this.#openInfoOverlay('mcp_add');
           },
           onCloseHelp: () => {
             this.store.closeHelp();
@@ -13946,6 +14595,20 @@ export class AppController {
           },
           onRefreshUsage: () => {
             void this.#loadUsageQuota(++this.#usageQuotaLoadToken);
+          },
+          onStartLogin: () => {
+            this.#closeInfoOverlay();
+            void this.#handleAuthLogin();
+          },
+          onUpdateMcpAddDraft: patch => {
+            this.store.updateInfoOverlayMcpAddDraft(patch);
+            this.scheduler.renderNow();
+          },
+          onSubmitMcpAdd: () => {
+            void this.#submitMcpAddOverlay();
+          },
+          onOpenSessionInfo: () => {
+            this.#openInfoOverlay('session_info');
           },
         },
       },
