@@ -1,4 +1,6 @@
+import { createHash } from 'node:crypto';
 import { hostname as osHostname } from 'node:os';
+import * as path from 'node:path';
 import type { TermOutput } from '@stencil-hq/tern';
 
 const ESC = '\x1b';
@@ -85,13 +87,39 @@ export function resolveOsc7501Brief(
 
 export type OscBlockedKind = 'permission' | 'question' | 'auth' | (string & {});
 
+export interface Osc7501Meta {
+  readonly model?: string;
+  readonly tokens?: number;
+}
+
 export type Osc7501Status =
-  | { readonly state: 'idle'; readonly title?: string; readonly msg?: string }
-  | { readonly state: 'working'; readonly title?: string; readonly msg?: string }
-  | { readonly state: 'blocked'; readonly kind: OscBlockedKind; readonly title?: string; readonly msg?: string }
-  | { readonly state: 'done'; readonly title?: string; readonly msg?: string }
-  | { readonly state: 'error'; readonly title?: string; readonly msg?: string }
+  | { readonly state: 'idle'; readonly title?: string; readonly msg?: string; readonly model?: string; readonly tokens?: number }
+  | { readonly state: 'working'; readonly title?: string; readonly msg?: string; readonly model?: string; readonly tokens?: number }
+  | { readonly state: 'blocked'; readonly kind: OscBlockedKind; readonly title?: string; readonly msg?: string; readonly model?: string; readonly tokens?: number }
+  | { readonly state: 'done'; readonly title?: string; readonly msg?: string; readonly model?: string; readonly tokens?: number }
+  | { readonly state: 'error'; readonly title?: string; readonly msg?: string; readonly model?: string; readonly tokens?: number }
   | { readonly state: 'clear' };
+
+const OSC7501_MAX_MODEL_CHARS = 96;
+const OSC7577_MAX_BYTES = 4096;
+
+/**
+ * Sanitizes a model name for OSC 7501 `:model=<value>` (aligned with Tern `osc.rs`):
+ * keeps `[A-Za-z0-9_.+-/]`, maps spaces and `:` to `-`, caps at 96 chars.
+ */
+export function sanitizeOsc7501Model(model: string | null | undefined): string | undefined {
+  if (!model) return undefined;
+  let out = '';
+  for (const ch of model.trim()) {
+    if (/[A-Za-z0-9_.+\-/]/.test(ch)) {
+      out += ch;
+    } else if (ch === ' ' || ch === ':') {
+      out += '-';
+    }
+    if (out.length >= OSC7501_MAX_MODEL_CHARS) break;
+  }
+  return out.length > 0 ? out : undefined;
+}
 
 const OSC7501_MAX_TITLE_CHARS = 120;
 const OSC7501_MAX_MSG_CHARS = 120;
@@ -216,50 +244,146 @@ export function encodeOsc7501(status: Osc7501Status): string {
   const titleSuffix = safeTitle.length > 0 ? `:title=${safeTitle}` : '';
   const safeMsg = extractOsc7501PlainTextPreview(status.msg);
   const msgSuffix = safeMsg.length > 0 ? `:msg=${safeMsg}` : '';
+  const safeModel = sanitizeOsc7501Model(status.model);
+  const modelSuffix = safeModel ? `:model=${safeModel}` : '';
+  const tokensNum =
+    status.state !== 'idle' &&
+    typeof status.tokens === 'number' &&
+    Number.isFinite(status.tokens) &&
+    status.tokens > 0
+      ? Math.trunc(status.tokens)
+      : undefined;
+  const tokensSuffix = tokensNum !== undefined ? `:tokens=${tokensNum}` : '';
   switch (status.state) {
     case 'idle':
-      return `${ESC}]7501;state=idle${titleSuffix}${msgSuffix}${ST}`;
+      return `${ESC}]7501;state=idle${titleSuffix}${msgSuffix}${modelSuffix}${ST}`;
     case 'working':
-      return `${ESC}]7501;state=working${titleSuffix}${msgSuffix}${ST}`;
+      return `${ESC}]7501;state=working${titleSuffix}${msgSuffix}${modelSuffix}${tokensSuffix}${ST}`;
     case 'blocked': {
       const kind = sanitizeOscToken(status.kind) || 'permission';
-      return `${ESC}]7501;state=blocked:kind=${kind}${titleSuffix}${msgSuffix}${ST}`;
+      return `${ESC}]7501;state=blocked:kind=${kind}${titleSuffix}${msgSuffix}${modelSuffix}${tokensSuffix}${ST}`;
     }
     case 'done':
-      return `${ESC}]7501;state=done${titleSuffix}${msgSuffix}${ST}`;
+      return `${ESC}]7501;state=done${titleSuffix}${msgSuffix}${modelSuffix}${tokensSuffix}${ST}`;
     case 'error':
-      return `${ESC}]7501;state=error${titleSuffix}${msgSuffix}${ST}`;
+      return `${ESC}]7501;state=error${titleSuffix}${msgSuffix}${modelSuffix}${tokensSuffix}${ST}`;
   }
 }
 
-export function encodeOsc7501Idle(title?: string): string {
-  return encodeOsc7501(title !== undefined ? { state: 'idle', title } : { state: 'idle' });
+export function encodeOsc7501Idle(title?: string, meta?: Osc7501Meta): string {
+  return encodeOsc7501({
+    state: 'idle',
+    ...(title !== undefined ? { title } : {}),
+    ...(meta?.model !== undefined ? { model: meta.model } : {}),
+  });
 }
 
-export function encodeOsc7501Working(title?: string): string {
-  return encodeOsc7501(title !== undefined ? { state: 'working', title } : { state: 'working' });
+export function encodeOsc7501Working(title?: string, meta?: Osc7501Meta): string {
+  return encodeOsc7501({
+    state: 'working',
+    ...(title !== undefined ? { title } : {}),
+    ...(meta?.model !== undefined ? { model: meta.model } : {}),
+    ...(meta?.tokens !== undefined ? { tokens: meta.tokens } : {}),
+  });
 }
 
-export function encodeOsc7501Blocked(kind: OscBlockedKind = 'permission', title?: string): string {
-  return encodeOsc7501(
-    title !== undefined ? { state: 'blocked', kind, title } : { state: 'blocked', kind },
-  );
+export function encodeOsc7501Blocked(
+  kind: OscBlockedKind = 'permission',
+  title?: string,
+  meta?: Osc7501Meta,
+): string {
+  return encodeOsc7501({
+    state: 'blocked',
+    kind,
+    ...(title !== undefined ? { title } : {}),
+    ...(meta?.model !== undefined ? { model: meta.model } : {}),
+    ...(meta?.tokens !== undefined ? { tokens: meta.tokens } : {}),
+  });
 }
 
-export function encodeOsc7501Done(title?: string, msg?: string): string {
+export function encodeOsc7501Done(title?: string, msg?: string, meta?: Osc7501Meta): string {
   return encodeOsc7501({
     state: 'done',
     ...(title !== undefined ? { title } : {}),
     ...(msg !== undefined ? { msg } : {}),
+    ...(meta?.model !== undefined ? { model: meta.model } : {}),
+    ...(meta?.tokens !== undefined ? { tokens: meta.tokens } : {}),
   });
 }
 
-export function encodeOsc7501Error(title?: string): string {
-  return encodeOsc7501(title !== undefined ? { state: 'error', title } : { state: 'error' });
+export function encodeOsc7501Error(title?: string, meta?: Osc7501Meta): string {
+  return encodeOsc7501({
+    state: 'error',
+    ...(title !== undefined ? { title } : {}),
+    ...(meta?.model !== undefined ? { model: meta.model } : {}),
+    ...(meta?.tokens !== undefined ? { tokens: meta.tokens } : {}),
+  });
 }
 
 export function encodeOsc7501Clear(): string {
   return encodeOsc7501({ state: 'clear' });
+}
+
+function hasControlChars(text: string): boolean {
+  return /[\x00-\x1f\x7f]/.test(text);
+}
+
+function signOsc7577(body: string, token: string): string {
+  const mac = createHash('sha256').update(`${body}:${token}`, 'utf8').digest('hex');
+  return `${ESC}]7577;${body}:mac=${mac}${ST}`;
+}
+
+/**
+ * Encodes a Tern-signed OSC 7577 resume record (`SHA-256(body + ":" + token)`).
+ */
+export function encodeOsc7577Resume(opts: {
+  readonly pid?: number;
+  readonly timeSec?: number;
+  readonly exe?: string;
+  readonly sessionId: string;
+  readonly cwd?: string;
+  readonly token: string;
+}): string | null {
+  const pid = opts.pid ?? process.pid;
+  const timeSec = opts.timeSec ?? Math.floor(Date.now() / 1000);
+  if (!pid || !timeSec || !opts.token || !opts.sessionId || hasControlChars(opts.sessionId)) {
+    return null;
+  }
+  const exe =
+    opts.exe && path.isAbsolute(opts.exe) && !hasControlChars(opts.exe)
+      ? opts.exe
+      : 'oma';
+  const target = `agy:${opts.sessionId}`;
+  const b64 = (s: string): string => Buffer.from(s, 'utf8').toString('base64');
+  let body = `pid=${pid}:time=${timeSec}:argv=${b64(exe)},${b64('--resume')},${b64(target)}`;
+  if (opts.cwd && path.isAbsolute(opts.cwd) && !hasControlChars(opts.cwd)) {
+    body += `:cwd=${b64(opts.cwd)}`;
+  }
+  const seq = signOsc7577(body, opts.token);
+  return Buffer.byteLength(seq, 'utf8') <= OSC7577_MAX_BYTES ? seq : null;
+}
+
+/**
+ * Encodes a Tern-signed OSC 7577 clear record on clean user-initiated quit.
+ */
+export function encodeOsc7577Clear(opts: {
+  readonly pid?: number;
+  readonly timeSec?: number;
+  readonly token: string;
+}): string | null {
+  const pid = opts.pid ?? process.pid;
+  const timeSec = opts.timeSec ?? Math.floor(Date.now() / 1000);
+  if (!pid || !timeSec || !opts.token) {
+    return null;
+  }
+  return signOsc7577(`pid=${pid}:time=${timeSec}:clear=1`, opts.token);
+}
+
+/**
+ * Encodes Tern's `OSC 1337;SetUserVar=tern_acp_session=base64("agy:<id>")`.
+ */
+export function encodeOsc1337TernAcpSession(sessionId: string): string {
+  return encodeOsc1337UserVar('tern_acp_session', sessionId ? `agy:${sessionId}` : '');
 }
 
 /**
@@ -386,6 +510,7 @@ export class OscWriter {
   #cursorHiddenDesired = false;
   #lastCursorHideAt = -Infinity;
   #conversationTitle: string | undefined;
+  #statusMeta: Osc7501Meta = {};
   #lastOsc7501Status: Osc7501Status | undefined;
 
   constructor(output: TermOutput, options: OscWriterOptions = {}) {
@@ -411,21 +536,52 @@ export class OscWriter {
   }
 
   #withEffectiveTitle(status: Osc7501Status): Osc7501Status {
-    if (status.state === 'clear' || this.#osc7501Brief) {
+    if (status.state === 'clear') {
+      return { state: 'clear' };
+    }
+    const effectiveModel = status.model ?? this.#statusMeta.model;
+    const effectiveTokens = status.tokens ?? this.#statusMeta.tokens;
+    const metaPart: Osc7501Meta = {
+      ...(effectiveModel !== undefined ? { model: effectiveModel } : {}),
+      ...(effectiveTokens !== undefined ? { tokens: effectiveTokens } : {}),
+    };
+    if (this.#osc7501Brief) {
       if (status.state === 'blocked') {
-        return { state: 'blocked', kind: status.kind };
+        return { state: 'blocked', kind: status.kind, ...metaPart };
       }
-      return { state: status.state };
+      return { state: status.state, ...metaPart };
     }
     const effectiveTitle = status.title ?? this.#conversationTitle;
     const msgPart = status.msg !== undefined ? { msg: status.msg } : {};
-    if (effectiveTitle === undefined) {
-      return status;
-    }
+    const titlePart = effectiveTitle !== undefined ? { title: effectiveTitle } : {};
     if (status.state === 'blocked') {
-      return { state: 'blocked', kind: status.kind, title: effectiveTitle, ...msgPart };
+      return { state: 'blocked', kind: status.kind, ...titlePart, ...msgPart, ...metaPart };
     }
-    return { state: status.state, title: effectiveTitle, ...msgPart };
+    return { state: status.state, ...titlePart, ...msgPart, ...metaPart };
+  }
+
+  setStatusMeta(meta: Osc7501Meta): void {
+    this.#statusMeta = {
+      ...(meta.model !== undefined ? { model: meta.model } : this.#statusMeta.model !== undefined ? { model: this.#statusMeta.model } : {}),
+      ...(meta.tokens !== undefined ? { tokens: meta.tokens } : this.#statusMeta.tokens !== undefined ? { tokens: this.#statusMeta.tokens } : {}),
+    };
+  }
+
+  setTernAcpSession(sessionId: string): boolean {
+    if (!this.#reopenAnchor || !sessionId) return false;
+    return this.#emit(encodeOsc1337TernAcpSession(sessionId));
+  }
+
+  setOsc7577Resume(sessionId: string, cwd: string | undefined, token: string | undefined): boolean {
+    if (!token || !sessionId) return false;
+    const seq = encodeOsc7577Resume({ sessionId, cwd, token, exe: process.execPath });
+    return seq ? this.#emit(seq) : false;
+  }
+
+  clearOsc7577Resume(token: string | undefined): boolean {
+    if (!token) return false;
+    const seq = encodeOsc7577Clear({ token });
+    return seq ? this.#emit(seq) : false;
   }
 
   setConversationTitle(title: string | null | undefined): boolean {

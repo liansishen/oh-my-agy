@@ -143,6 +143,9 @@ export const TERMINAL_FEATURES = [
    'flow',
    'font',
    'pace',
+   'window',
+   'picker-tap',
+   'inline',
 ] as const;
 
 /** A terminal feature of the `hello` reply, or a newer one. */
@@ -579,6 +582,15 @@ export interface ChangeEvent {
    readonly raw: JsonObject;
 }
 
+/** An input field value changed while typing. */
+export interface InputEvent {
+   readonly ev: 'input';
+   readonly sf: string;
+   readonly id: string;
+   readonly value?: Json;
+   readonly raw: JsonObject;
+}
+
 /**
  * A `doc` comment: a new one on the selection `quote` (its first character
  * at UTF-16 offset `at` of the source), or, with `comment`, the edited note
@@ -695,6 +707,7 @@ export type TspEvent =
    | ActivateEvent
    | ActionEvent
    | ChangeEvent
+   | InputEvent
    | CommentEvent
    | UncommentEvent
    | EditingEvent
@@ -868,6 +881,10 @@ export function decodeEvent(raw: JsonObject): TspEvent {
                values: formValues(raw),
             }
          );
+      }
+      case 'input': {
+         if (sf === undefined || id === undefined) return unknown();
+         return defined<InputEvent>({ ev, sf, id, raw }, { value: raw['value'] });
       }
       case 'comment': {
          const note = str(raw, 'note');
